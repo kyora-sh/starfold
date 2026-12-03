@@ -113,6 +113,9 @@ fn make(now: SystemTime) -> io::Result<(quinn::ServerConfig, Cert)> {
         .receive_window(VarInt::from_u32(TOKEN_WINDOW))
         .datagram_receive_buffer_size((feedback() == Feedback::Datagram).then_some(1 << 16))
         .keep_alive_interval(Some(Duration::from_secs(5)));
+    if std::env::var("STARFOLD_BENCH_QUIC_CC").as_deref() == Ok("bbr") {
+        transport.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
+    }
     config.transport_config(Arc::new(transport));
     Ok((config, Cert { sha256, made: now }))
 }

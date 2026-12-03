@@ -12,12 +12,14 @@
 # connections, "0/3" only those of the WebSocket. MEDIAS picks the transports (all three by
 # default). With TRACE_DIR the server and each client write their bench traces there
 # (trace_table.py); ARM labels the runs and, as "datagram" or "delivery", turns on the bench
-# feedback of QUIC media (STARFOLD_BENCH_QUIC_FEEDBACK, QUIC_FEEDBACK).
+# feedback of QUIC media (STARFOLD_BENCH_QUIC_FEEDBACK, QUIC_FEEDBACK); as "bbr", it sends QUIC
+# with BBR (STARFOLD_BENCH_QUIC_CC) and the server's TCP with the kernel's bbr.
 set -u
 OUT=$1; SECS=${2:-60}; RUNS=${3:-3}; LOSSES=${4:-0 1 3}
 MEDIAS=${MEDIAS:-ws tcp quic}; ARM=${ARM:-base}; TRACE_DIR=${TRACE_DIR:-}
 [ -n "$TRACE_DIR" ] && mkdir -p "$TRACE_DIR"
 case $ARM in datagram | delivery) FB=$ARM ;; *) FB= ;; esac
+case $ARM in bbr) CC=bbr ;; *) CC= ;; esac
 BIN=${STARFOLD_BIN:-../target/release/starfold}; PY=${PY:-python3}; KBPS=${KBPS:-8000}
 cd "$(dirname "$(readlink -f "$0")")"
 S="ip netns exec sfs"
@@ -29,9 +31,15 @@ python3 tunlink.py sfs 10.77.0.1 sfc 10.77.0.2 "${DELAY_MS:-20}" "$LOSS" >/tmp/n
 link=$!
 for i in $(seq 1 50); do grep -q up /tmp/netem-link.log && break; sleep 0.1; done
 
+if [ -n "$CC" ]; then
+	modprobe tcp_bbr 2>/dev/null
+	$S sysctl -qw net.ipv4.tcp_congestion_control=bbr || echo "no tcp bbr"
+fi
+echo "server tcp cc: $($S sysctl -n net.ipv4.tcp_congestion_control)"
 $S Xvfb :2 -screen 0 2560x1600x24 -nolisten tcp -ac -noreset >/dev/null 2>&1 &
 sleep 2
 DISPLAY=:2 STARFOLD_BENCH_TRACE=${TRACE_DIR:+$TRACE_DIR/server-$ARM.jsonl} STARFOLD_BENCH_QUIC_FEEDBACK=$FB \
+	STARFOLD_BENCH_QUIC_CC=$CC \
 	$S "$BIN" --addr=10.77.0.1 --port=6902 --framerate=60 --preset=ultrafast \
 	--min-kbps="$KBPS" --max-kbps="$KBPS" --audio-enabled=false --enable-basic-auth=false \
 	--listen-media-tcp=10.77.0.1:7002 --listen-quic=10.77.0.1:7003 >/tmp/netem-server.log 2>&1 &
