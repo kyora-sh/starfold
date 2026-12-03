@@ -2948,6 +2948,87 @@ mod tests {
             tasks.iter().for_each(|t| t.abort());
         }
 
+        /// A WebSocket to `port` with `query` and `headers`, or the status it was refused with.
+        async fn ws_with(
+            port: u16,
+            query: &str,
+            headers: &[(&'static str, &str)],
+        ) -> Result<Viewer, u16> {
+            use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+            let mut req = format!("ws://127.0.0.1:{port}/ws{query}")
+                .into_client_request()
+                .unwrap();
+            for (k, v) in headers {
+                req.headers_mut().insert(*k, v.parse().unwrap());
+            }
+            let sock = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            match tokio_tungstenite::client_async(req, sock).await {
+                Ok((ws, _)) => Ok(ws),
+                Err(tokio_tungstenite::tungstenite::Error::Http(r)) => Err(r.status().as_u16()),
+                Err(e) => panic!("{e}"),
+            }
+        }
+
+        #[tokio::test]
+        async fn a_quic_token_goes_only_to_a_viewer_past_the_host_origin_and_login_checks() {
+            let (hub, _input) = wired();
+            let q = crate::quic::Quic::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+            let quic = tokio::spawn(crate::quic::serve(q.clone(), hub.clone()));
+            let mut state = app(&hub, false, None);
+            state.media_quic = Some(q);
+            let login = Arc::new(crate::login::Login::new(None, "sesame-0123".into()));
+            let access = Arc::new(crate::access::Access::new(None, None));
+            let app = axum::ServiceExt::<axum::extract::Request>::into_make_service(
+                crate::base_path::compose(router(state), None, Some(login), access),
+            );
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = l.local_addr().unwrap().port();
+            let http = tokio::spawn(async move {
+                let _ = axum::serve(l, app).into_future().await;
+            });
+            let pw = "?token=sesame-0123";
+            assert_eq!(ws_with(port, "", &[]).await.err(), Some(401));
+            assert_eq!(ws_with(port, "?token=sesame", &[]).await.err(), Some(401));
+            assert_eq!(
+                ws_with(port, pw, &[("host", "elsewhere.example")])
+                    .await
+                    .err(),
+                Some(403)
+            );
+            assert_eq!(
+                ws_with(port, pw, &[("origin", "https://elsewhere.example")])
+                    .await
+                    .err(),
+                Some(403)
+            );
+            assert!(hub.clients.lock().is_empty(), "no session, so no token");
+            let mut ws = ws_with(port, pw, &[]).await.unwrap();
+            assert!(matches!(raw(&mut ws).await, Ws::Text(_)), "the hello first");
+            ws.send(Ws::Text("{}".into())).await.unwrap();
+            let offer = quic_offer(&mut ws).await;
+            assert_eq!(offer["token"].as_str().unwrap().len(), 64);
+            ws.close(None).await.unwrap();
+            gone(&hub).await;
+            quic.abort();
+            http.abort();
+        }
+
+        #[tokio::test]
+        async fn a_viewer_offered_quic_keeps_its_media_on_the_websocket_until_it_connects() {
+            let (hub, port, tasks) = quic_server().await;
+            let mut ws = viewer(port).await;
+            let _offer = quic_offer(&mut ws).await;
+            hub.clients.lock()[0].send_media(Bytes::from_static(&[0x05, 7]));
+            assert_eq!(
+                next(&mut ws).await,
+                Ws::Binary(Bytes::from_static(&[0x05, 7]))
+            );
+            assert_eq!(route_stats(&hub.clients.lock()[0])["media"], "ws");
+            ws.close(None).await.unwrap();
+            gone(&hub).await;
+            tasks.iter().for_each(|t| t.abort());
+        }
+
         #[tokio::test]
         async fn a_closed_quic_connection_sends_media_back_to_the_websocket() {
             let (hub, port, tasks) = quic_server().await;

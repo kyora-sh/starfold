@@ -729,31 +729,24 @@ async fn serve(
             }
         },
     };
-    let media_quic = match a.get("listen-quic").map(String::as_str) {
-        None => None,
-        Some("" | "true") => {
-            log::error!("--listen-quic needs an address, like 0.0.0.0:6903");
-            std::process::exit(2);
-        }
-        Some(at) => {
-            let bound = match tokio::net::lookup_host(at).await.map(|mut a| a.next()) {
-                Ok(Some(addr)) => quic::Quic::bind(addr),
-                Ok(None) => Err(std::io::Error::other("no address")),
-                Err(e) => Err(e),
-            };
-            match bound {
-                Ok(q) => {
-                    log::info!("media on quic, udp port {}: viewers that ask get their video and audio there", q.port());
-                    tokio::spawn(quic::serve(q.clone(), hub.clone()));
-                    Some(q)
-                }
-                Err(e) => {
-                    log::error!("--listen-quic {at}: {e}");
-                    std::process::exit(1);
-                }
+    // A port that can't be had ends the process through `exit`, which removes the unix
+    // socket bound before it.
+    let tcp = match listen.tcp {
+        true => match tokio::net::TcpListener::bind((addr.as_str(), port)).await {
+            Ok(l) => Some(l),
+            Err(e) => {
+                log::error!("listening on {addr}:{port}: {e}");
+                std::process::exit(1);
             }
-        }
+        },
+        false => None,
     };
+    let media_quic = quic::start(
+        quic::Place::from_arg(a.get("listen-quic")),
+        tcp.as_ref().and_then(|l| l.local_addr().ok()),
+        &hub,
+    )
+    .await;
     let state = server::AppState {
         hub: hub.clone(),
         audio: audio_on,
@@ -788,18 +781,6 @@ async fn serve(
         login.as_ref().map(|(l, _)| l.clone()),
         access,
     ));
-    // A port that can't be had ends the process through `exit`, which removes the unix
-    // socket bound before it.
-    let tcp = match listen.tcp {
-        true => match tokio::net::TcpListener::bind((addr.as_str(), port)).await {
-            Ok(l) => Some(l),
-            Err(e) => {
-                log::error!("listening on {addr}:{port}: {e}");
-                std::process::exit(1);
-            }
-        },
-        false => None,
-    };
     #[cfg(target_os = "linux")]
     let unix = match (prebound, &listen.unix) {
         (Some(p), Some((path, mode))) => {

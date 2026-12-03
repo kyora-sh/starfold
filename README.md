@@ -687,11 +687,52 @@ viewer's media connection (`"media": "tcp"`, `"quic"` or `"ws"`).
 
 ### Media on QUIC
 
-`--listen-quic HOST:PORT` lets a viewer take its video and audio onto QUIC, over UDP, where
-a lost packet delays only the frame it belongs to and not the frames behind it. It is off by
-default, and everything else stays on the WebSocket as with TCP. The connection is
-encrypted with a self-signed certificate that the viewer pins by its SHA-256; where UDP does
-not get through, the viewer stays on the WebSocket.
+A viewer can take its video and audio onto QUIC, over UDP, where a lost packet delays only
+the frame it belongs to and not the frames behind it; everything else stays on the WebSocket
+as with TCP. The connection is encrypted with a self-signed certificate that the viewer pins
+by its SHA-256.
+
+Which transport carries what:
+
+- Input, acks, keyframe requests, the clipboard, files and codec negotiation: always the
+  WebSocket.
+- Video and audio: QUIC when the viewer asks for it and its handshake gets through; a TCP
+  connection of their own when the server has `--listen-media-tcp` and the viewer asks for
+  that; the WebSocket otherwise, and until the switch.
+
+The server listens for QUIC by default, on the UDP port with the TCP listener's address and
+number: UDP 6901 beside TCP 6901, loopback only for a server on loopback. Open that UDP port
+beside the TCP one to use it from another machine. `--listen-quic HOST:PORT` moves it,
+`--listen-quic=false` turns it off, and a server with `--listen-tcp=false` (a unix socket
+only) has none unless `--listen-quic` names an address. A UDP port that can't be had leaves
+one line in the log, and the server runs on with the media on the WebSocket.
+
+Behind a reverse proxy, an HTTP tunnel or a preview URL only the WebSocket reaches the
+server: a viewer's QUIC handshake gets no answer and its media stays on the WebSocket, where
+it was all along, so nothing waits for it. `bench/nclient.py` gives QUIC 1.5 s to finish its
+handshake, then keeps the WebSocket for the session and reports the transport it ended on.
+The browser client does not use QUIC yet.
+
+Before a viewer's token the UDP port sends only what QUIC requires, and never more than it
+was sent: a Retry to a first Initial, so a forged source address gets one packet several
+times smaller than the one that asked; the handshake only to an address that answered the
+Retry; a version negotiation to a full-size packet of an unknown version; a stateless reset,
+smaller than its cause, to a packet for a connection that has ended; nothing to anything
+else. The certificate names no one, and a connection without a valid token is closed with
+no reason and no data. A token comes only from a WebSocket that passed the host, origin and
+login checks.
+
+On a link emulator with a 40 ms round trip, 1920x1080 at 60 fps and 8 Mbit/s
+(`bench/netem.sh`, three runs per cell, medians), frame arrival latency and frame rate were:
+
+| loss | transport | p50 ms | p95 ms | unique fps |
+| ---- | --------- | ------ | ------ | ---------- |
+| 0 %  | QUIC      | 33.4   | 36.9   | 60.0       |
+| 0 %  | WebSocket | 32.5   | 36.0   | 60.0       |
+| 1 %  | QUIC      | 32.6   | 73.8   | 59.8       |
+| 1 %  | WebSocket | 145.0  | 441.9  | 28.5       |
+| 3 %  | QUIC      | 42.1   | 91.2   | 56.8       |
+| 3 %  | WebSocket | 517.5  | 1142.4 | 7.5        |
 
 A protocol 2 viewer sends `media,quic` and gets
 `{"t":"media-offer","quic":PORT,"token":"…","cert":"…"}`, with the certificate's SHA-256 as

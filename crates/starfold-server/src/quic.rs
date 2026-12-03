@@ -1,6 +1,20 @@
-//! A viewer's media on QUIC (--listen-quic): its video and audio over UDP, beside the
-//! WebSocket that keeps everything else, so a lost packet delays only the frame it belongs
-//! to and never the frames behind it.
+//! A viewer's media on QUIC: its video and audio over UDP, beside the WebSocket that keeps
+//! everything else, so a lost packet delays only the frame it belongs to and never the
+//! frames behind it.
+//!
+//! The listener is on by default, on the UDP port with the TCP listener's address and
+//! number; `--listen-quic HOST:PORT` moves it and `--listen-quic=false` turns it off. A
+//! server without a TCP listener (`--listen-tcp=false`) has none unless `--listen-quic`
+//! names an address. A UDP port that can't be had leaves one log line and the media on the
+//! WebSocket.
+//!
+//! Before a viewer's valid token the endpoint sends only what QUIC itself must: a Retry to
+//! a first Initial (every address is validated, so a spoofed source gets one packet
+//! smaller than the one it sent), the handshake to an address that answered it, a
+//! version negotiation to a full-size Initial of a version it does not speak, and a
+//! stateless reset, smaller than its cause, to a packet for a connection it no longer
+//! has. Its certificate names no one, and a connection refused closes with code 1 and no
+//! reason.
 //!
 //! A protocol 2 viewer sends `media,quic` on its WebSocket and gets
 //! `{"t":"media-offer","quic":<port>,"token":"<64 hex digits>","cert":"<64 hex digits>"}`,
@@ -91,6 +105,7 @@ fn make(now: SystemTime) -> io::Result<(quinn::ServerConfig, Cert)> {
     };
     let mut params =
         rcgen::CertificateParams::new(vec!["localhost".into()]).map_err(io::Error::other)?;
+    params.distinguished_name = rcgen::DistinguishedName::new();
     params.not_before = date(day);
     params.not_after = date(day + VALID_DAYS);
     let key = rcgen::KeyPair::generate().map_err(io::Error::other)?;
@@ -139,10 +154,6 @@ impl Quic {
         }))
     }
 
-    pub fn port(&self) -> u16 {
-        self.port
-    }
-
     /// A new token for `c`, replacing one it was given before, and the offer that carries it.
     pub fn offer(&self, c: &Arc<Client>) -> String {
         self.offer_at(c, SystemTime::now())
@@ -157,7 +168,7 @@ impl Quic {
                         self.endpoint.set_server_config(Some(config));
                         *cert = new;
                     }
-                    Err(e) => log::warn!("--listen-quic: a new certificate: {e}"),
+                    Err(e) => log::warn!("media on quic: a new certificate: {e}"),
                 }
             }
             cert.sha256.clone()
@@ -171,9 +182,62 @@ impl Quic {
     }
 }
 
+/// Where the QUIC listener goes, from `--listen-quic`.
+#[derive(Debug, PartialEq)]
+pub enum Place {
+    /// The TCP listener's address and port, if there is a TCP listener.
+    BesideTcp,
+    Off,
+    At(String),
+}
+
+impl Place {
+    pub fn from_arg(v: Option<&String>) -> Self {
+        match v.map(String::as_str) {
+            None | Some("" | "true" | "1" | "yes" | "on") => Place::BesideTcp,
+            Some("false" | "0" | "no" | "off") => Place::Off,
+            Some(at) => Place::At(at.into()),
+        }
+    }
+}
+
+/// Binds the listener at `place` (`tcp` is where the TCP listener is) and serves it, or
+/// says in one line why there is none.
+pub async fn start(place: Place, tcp: Option<SocketAddr>, hub: &Arc<Hub>) -> Option<Arc<Quic>> {
+    let (at, named) = match (place, tcp) {
+        (Place::Off, _) | (Place::BesideTcp, None) => return None,
+        (Place::BesideTcp, Some(tcp)) => (Ok(tcp), tcp.to_string()),
+        (Place::At(at), _) => {
+            let addr = match tokio::net::lookup_host(at.as_str()).await {
+                Ok(mut a) => a.next().ok_or_else(|| io::Error::other("no address")),
+                Err(e) => Err(e),
+            };
+            (addr, at)
+        }
+    };
+    match at.and_then(Quic::bind) {
+        Ok(q) => {
+            log::info!(
+                "media on quic, udp {}: viewers that ask get their video and audio there",
+                q.endpoint.local_addr().map_or(named, |a| a.to_string())
+            );
+            tokio::spawn(serve(q.clone(), hub.clone()));
+            Some(q)
+        }
+        Err(e) => {
+            log::warn!("media on quic: udp {named}: {e}; video and audio stay on the WebSocket");
+            None
+        }
+    }
+}
+
 /// Accepts media connections for as long as the server runs.
 pub async fn serve(q: Arc<Quic>, hub: Arc<Hub>) {
     while let Some(incoming) = q.endpoint.accept().await {
+        if !incoming.remote_address_validated() {
+            let _ = incoming.retry();
+            continue;
+        }
         let (q, hub) = (q.clone(), hub.clone());
         tokio::spawn(async move {
             let peer = incoming.remote_address();
@@ -206,12 +270,12 @@ async fn connection(incoming: quinn::Incoming, q: &Quic, hub: &Hub) -> io::Resul
     let token = match token {
         Ok(t) => t,
         Err(e) => {
-            conn.close(VarInt::from_u32(1), b"refused");
+            conn.close(VarInt::from_u32(1), b"");
             return Err(e);
         }
     };
     let Some((c, offer)) = q.tokens.redeem(&token) else {
-        conn.close(VarInt::from_u32(1), b"refused");
+        conn.close(VarInt::from_u32(1), b"");
         return Err(io::Error::other("refused: not a token handed out"));
     };
     let closing = conn.clone();
@@ -677,6 +741,185 @@ mod tests {
                 .is_err(),
             "a second stream from the viewer"
         );
+        serving.abort();
+    }
+
+    #[test]
+    fn listen_quic_moves_or_turns_off_the_listener() {
+        let arg = |v: &str| Place::from_arg(Some(&v.to_string()));
+        assert_eq!(Place::from_arg(None), Place::BesideTcp);
+        assert_eq!(arg("true"), Place::BesideTcp);
+        assert_eq!(arg("false"), Place::Off);
+        assert_eq!(arg("0.0.0.0:7003"), Place::At("0.0.0.0:7003".into()));
+    }
+
+    #[tokio::test]
+    async fn the_listener_takes_the_tcp_listeners_address_and_number_and_needs_one() {
+        let hub = Hub::new();
+        let tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = tcp.local_addr().unwrap();
+        let q = start(Place::BesideTcp, Some(at), &hub).await.unwrap();
+        assert_eq!(
+            q.endpoint.local_addr().unwrap(),
+            at,
+            "loopback stays loopback"
+        );
+        assert!(start(Place::BesideTcp, None, &hub).await.is_none());
+        assert!(start(Place::Off, Some(at), &hub).await.is_none());
+        let unix_only = start(Place::At("127.0.0.1:0".into()), None, &hub).await;
+        assert!(unix_only
+            .unwrap()
+            .endpoint
+            .local_addr()
+            .unwrap()
+            .ip()
+            .is_loopback());
+    }
+
+    #[tokio::test]
+    async fn a_udp_port_that_cannot_be_had_leaves_the_server_running_without_quic() {
+        let hub = Hub::new();
+        let taken = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let at = taken.local_addr().unwrap();
+        let started = tokio::time::timeout(
+            Duration::from_secs(1),
+            start(Place::BesideTcp, Some(at), &hub),
+        );
+        assert!(started.await.expect("at once").is_none());
+        let named = tokio::time::timeout(
+            Duration::from_secs(1),
+            start(Place::At(at.to_string()), None, &hub),
+        );
+        assert!(named.await.expect("at once").is_none());
+    }
+
+    /// A few bytes that look random, the same on every run.
+    fn noise(n: usize, mut x: u64) -> Vec<u8> {
+        (0..n)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                x as u8
+            })
+            .collect()
+    }
+
+    async fn reply(s: &tokio::net::UdpSocket) -> Option<Vec<u8>> {
+        let mut b = vec![0; 2048];
+        let n = tokio::time::timeout(Duration::from_millis(300), s.recv(&mut b))
+            .await
+            .ok()?
+            .unwrap();
+        Some(b[..n].to_vec())
+    }
+
+    #[tokio::test]
+    async fn before_a_handshake_only_what_quic_requires_and_never_more_than_was_sent() {
+        let hub = Hub::new();
+        let q = start(Place::At("127.0.0.1:0".into()), None, &hub)
+            .await
+            .unwrap();
+        let s = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        s.connect(q.endpoint.local_addr().unwrap()).await.unwrap();
+        for (i, n) in [1, 21, 64, 300, 1199, 1200, 1452].into_iter().enumerate() {
+            for first in [0x40, 0x5f, 0xc0, 0xe0] {
+                let mut d = noise(n, 0x9e37_79b9 + i as u64 * 31 + first as u64);
+                d[0] = first;
+                if first >= 0xc0 && n > 5 {
+                    d[1..5].copy_from_slice(&1u32.to_be_bytes());
+                }
+                s.send(&d).await.unwrap();
+                assert_eq!(reply(&s).await, None, "{n} bytes, first {first:#x}");
+            }
+        }
+        let mut unknown = vec![0u8; 1200];
+        unknown[0] = 0xc0;
+        unknown[1..5].copy_from_slice(&0x1a2a_3a4au32.to_be_bytes());
+        unknown[5] = 8;
+        unknown[14] = 8;
+        s.send(&unknown[..1199]).await.unwrap();
+        assert_eq!(reply(&s).await, None, "a short packet of another version");
+        s.send(&unknown).await.unwrap();
+        let vn = reply(&s).await.expect("version negotiation");
+        assert_eq!(vn[1..5], [0, 0, 0, 0]);
+        assert!(vn.len() < 64, "{} bytes", vn.len());
+    }
+
+    #[tokio::test]
+    async fn a_spoofed_source_gets_only_retries_smaller_than_what_it_sent() {
+        let hub = Hub::new();
+        let q = start(Place::At("127.0.0.1:0".into()), None, &hub)
+            .await
+            .unwrap();
+        let server = q.endpoint.local_addr().unwrap();
+        let front = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let back = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let port = front.local_addr().unwrap().port();
+        let cert = q.cert.lock().sha256.clone();
+        let client = tokio::spawn(async move {
+            let _ = receiver::connect(port, &cert, &[b'0'; TOKEN_LEN], 1).await;
+        });
+        let (mut sent, mut got, mut kinds) = (0, 0, Vec::new());
+        let (mut b, mut r) = (vec![0; 2048], vec![0; 2048]);
+        let until = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            tokio::select! {
+                _ = tokio::time::sleep_until(until) => break,
+                n = front.recv_from(&mut b) => {
+                    let (n, _) = n.unwrap();
+                    sent += n;
+                    back.send_to(&b[..n], server).await.unwrap();
+                }
+                n = back.recv(&mut r) => {
+                    let n = n.unwrap();
+                    got += n;
+                    kinds.push(r[0] & 0xf0);
+                }
+            }
+        }
+        client.abort();
+        assert!(sent >= 1200, "{sent}");
+        assert!(!kinds.is_empty());
+        assert!(kinds.iter().all(|k| *k == 0xf0), "only Retry: {kinds:x?}");
+        assert!(got * 5 < sent, "{got} bytes back for {sent}");
+    }
+
+    #[tokio::test]
+    async fn the_handshake_names_no_one_and_a_refusal_carries_no_reason_or_data() {
+        let hub = Hub::new();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let c = hub.add_client(tx);
+        let q = Quic::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let serving = tokio::spawn(serve(q.clone(), hub.clone()));
+        let offer: serde_json::Value = serde_json::from_str(&q.offer(&c)).unwrap();
+        let r = receiver::connect(
+            q.port,
+            offer["cert"].as_str().unwrap(),
+            &[b'0'; TOKEN_LEN],
+            100,
+        )
+        .await
+        .unwrap();
+        let certs = r
+            .conn
+            .peer_identity()
+            .unwrap()
+            .downcast::<Vec<rustls::pki_types::CertificateDer<'static>>>()
+            .unwrap();
+        let der = certs[0].as_ref();
+        for name in [&b"rcgen"[..], b"starfold", b"quinn"] {
+            assert!(!der.windows(name.len()).any(|w| w == name));
+        }
+        match closed(&r).await {
+            quinn::ConnectionError::ApplicationClosed(c) => {
+                assert_eq!(c.error_code, VarInt::from_u32(1));
+                assert!(c.reason.is_empty());
+            }
+            e => panic!("{e:?}"),
+        }
+        let rx = r.conn.stats().frame_rx;
+        assert_eq!((rx.stream, rx.datagram), (0, 0));
         serving.abort();
     }
 

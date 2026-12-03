@@ -3,16 +3,20 @@ pixel marker, reporting unique displayed frames/s and capture->decode latency.
 Usage: nclient.py starfold|selkies <host:port> <secs> [markerX markerY] [--media ws|tcp|quic]
 
 --media speaks protocol 2 to starfold and takes the video over the WebSocket, a TCP media
-connection (--listen-media-tcp) or QUIC (--listen-quic, with aioquic). It also reports the
+connection (--listen-media-tcp) or QUIC (on by default; with aioquic). It also reports the
 frame-arrival latency (the marker drawn -> the part of the frame that carries it received)
-and the transport it ended on.
+and the transport it ended on. QUIC that has not finished its handshake within QUIC_WAIT
+seconds (1.5) is dropped, and the video stays on the WebSocket for the rest of the run:
+the client asks for a media connection once per session.
 
 TRACE=<file> writes a JSON line per frame received in full (`done`; `arrive` when its QUIC
 stream completed, which can be earlier than its release), per ack or keyframe request sent
 (`acktx`, `kftx`), with wall-clock milliseconds; bench/trace_table.py joins them with the
 server's STARFOLD_BENCH_TRACE."""
-import asyncio, hashlib, json, os, ssl, sys, time
+import asyncio, contextlib, hashlib, json, os, ssl, sys, time
 import av, websockets
+
+QUIC_WAIT = float(os.environ.get('QUIC_WAIT', '1.5'))
 
 _trace = open(os.environ['TRACE'], 'w', buffering=1) if os.environ.get('TRACE') else None
 
@@ -226,7 +230,17 @@ async def quic_media(host, offer, inbox, stats):
     from cryptography.hazmat.primitives.serialization import Encoding
     cfg = QuicConfiguration(is_client=True, alpn_protocols=['starfold-media'], verify_mode=ssl.CERT_NONE,
                             server_name='localhost', max_data=64 << 20, max_stream_data=8 << 20)
-    async with connect(host, offer['quic'], configuration=cfg, create_protocol=quic_protocol(inbox)) as p:
+    async with contextlib.AsyncExitStack() as stack:
+        t0 = time.time()
+        try:
+            p = await asyncio.wait_for(stack.enter_async_context(
+                connect(host, offer['quic'], configuration=cfg, create_protocol=quic_protocol(inbox))), QUIC_WAIT)
+        except asyncio.TimeoutError:
+            stats['fallback'] = f'no quic handshake within {QUIC_WAIT} s'
+            return
+        except (ConnectionError, OSError) as e:
+            stats['fallback'] = f'quic after {time.time() - t0:.2f} s: {e!r}'
+            return
         der = p._quic.tls._peer_certificate.public_bytes(Encoding.DER)
         if hashlib.sha256(der).hexdigest() != offer['cert']:
             stats['fallback'] = 'certificate mismatch'
