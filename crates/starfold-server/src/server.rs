@@ -40,6 +40,8 @@ pub struct AppState {
     pub framed: bool,
     /// Video and audio on a TCP connection of their own (--listen-media-tcp, see media.rs).
     pub media_tcp: Option<Arc<crate::media::Tcp>>,
+    /// Video and audio on QUIC (--listen-quic, see quic.rs).
+    pub media_quic: Option<Arc<crate::quic::Quic>>,
 }
 
 /// The directory --listen-unix made and the socket in it, with what shutdown needs to
@@ -1327,10 +1329,7 @@ fn route_stats(c: &Client) -> serde_json::Value {
         "implementation": r.choice.and_then(|c| c.implementation),
         "epoch": r.epoch,
         "phase": phase,
-        "media": match *c.media.lock() {
-            crate::media::Slot::Tcp(_) => "tcp",
-            _ => "ws",
-        },
+        "media": c.media.lock().name(),
     })
 }
 
@@ -1741,8 +1740,9 @@ fn handle_text(s: &AppState, c: &Arc<Client>, t: &str, rtts: &mut std::collectio
         "media" => {
             c.speaks_v2();
             let v2 = c.route.lock().proto == Proto::V2;
-            let offer = match (&s.media_tcp, rest) {
-                (Some(tcp), "tcp") if v2 => tcp.offer(c),
+            let offer = match (&s.media_tcp, &s.media_quic, rest) {
+                (Some(tcp), _, "tcp") if v2 => tcp.offer(c),
+                (_, Some(quic), "quic") if v2 => quic.offer(c),
                 _ => r#"{"t":"media-offer"}"#.into(),
             };
             c.send(Out::Text(offer));
@@ -1987,6 +1987,7 @@ mod tests {
             encoders: Default::default(),
             framed: false,
             media_tcp: None,
+            media_quic: None,
         }
     }
 
@@ -2839,6 +2840,153 @@ mod tests {
             ws.close(None).await.unwrap();
             gone(&hub).await;
             server.abort();
+        }
+
+        /// A server with --listen-quic on loopback: its hub and its port.
+        async fn quic_server() -> (Arc<Hub>, u16, Vec<tokio::task::JoinHandle<()>>) {
+            let (hub, _input) = wired();
+            let q = crate::quic::Quic::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+            let quic = tokio::spawn(crate::quic::serve(q.clone(), hub.clone()));
+            let mut state = app(&hub, false, None);
+            state.media_quic = Some(q);
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = l.local_addr().unwrap().port();
+            let http = tokio::spawn(async move {
+                let _ = axum::serve(l, router(state)).into_future().await;
+            });
+            (hub, port, vec![quic, http])
+        }
+
+        async fn quic_offer(ws: &mut Viewer) -> serde_json::Value {
+            ws.send(Ws::Text("media,quic".into())).await.unwrap();
+            let offer = text(ws).await;
+            assert_eq!(offer["t"], "media-offer");
+            offer
+        }
+
+        /// Connects to what `offer` names and sends `token` (the offered one if None).
+        async fn quic_open(
+            offer: &serde_json::Value,
+            token: Option<&[u8]>,
+        ) -> crate::quic::receiver::Receiver {
+            let offered = offer["token"].as_str().unwrap().as_bytes();
+            crate::quic::receiver::connect(
+                offer["quic"].as_u64().unwrap() as u16,
+                offer["cert"].as_str().unwrap(),
+                token.unwrap_or(offered),
+                100,
+            )
+            .await
+            .unwrap()
+        }
+
+        async fn refused(r: &crate::quic::receiver::Receiver) {
+            let e = tokio::time::timeout(Duration::from_secs(5), r.conn.closed())
+                .await
+                .expect("still open after 5 s");
+            assert!(
+                matches!(&e, quinn::ConnectionError::ApplicationClosed(c) if c.error_code == quinn::VarInt::from_u32(1)),
+                "{e:?}"
+            );
+        }
+
+        #[tokio::test]
+        async fn the_same_frames_arrive_over_a_websocket_and_quic() {
+            let (hub, port, tasks) = quic_server().await;
+            let mut on_ws = viewer(port).await;
+            let mut on_quic = viewer(port).await;
+            let offer = quic_offer(&mut on_quic).await;
+            let mut media = quic_open(&offer, None).await;
+            assert_eq!(text(&mut on_quic).await["on"], "quic");
+            assert_eq!(route_stats(&hub.clients.lock()[1])["media"], "quic");
+            for f in frames() {
+                for c in hub.clients.lock().iter() {
+                    c.send_media(f.clone());
+                }
+            }
+            let mut got = Vec::new();
+            for f in frames() {
+                assert_eq!(next(&mut on_ws).await, Ws::Binary(f.clone()));
+                got.push(media.next().await.unwrap());
+            }
+            let mut want = frames();
+            want.sort();
+            got.sort();
+            assert_eq!(got, want);
+            on_quic.close(None).await.unwrap();
+            assert!(matches!(
+                tokio::time::timeout(Duration::from_secs(5), media.conn.closed())
+                    .await
+                    .expect("still open after 5 s"),
+                quinn::ConnectionError::ApplicationClosed(_)
+            ));
+            on_ws.close(None).await.unwrap();
+            gone(&hub).await;
+            tasks.iter().for_each(|t| t.abort());
+        }
+
+        #[tokio::test]
+        async fn a_wrong_or_spent_quic_token_gets_nothing() {
+            let (hub, port, tasks) = quic_server().await;
+            let mut ws = viewer(port).await;
+            let offer = quic_offer(&mut ws).await;
+            refused(&quic_open(&offer, Some(&[b'0'; 64])).await).await;
+            assert_eq!(route_stats(&hub.clients.lock()[0])["media"], "ws");
+            let mut ok = quic_open(&offer, None).await;
+            assert_eq!(text(&mut ws).await["on"], "quic");
+            refused(&quic_open(&offer, None).await).await;
+            hub.clients.lock()[0].send_media(Bytes::from_static(&[0x05, 3]));
+            assert_eq!(ok.next().await.unwrap(), Bytes::from_static(&[0x05, 3]));
+            ws.close(None).await.unwrap();
+            gone(&hub).await;
+            tasks.iter().for_each(|t| t.abort());
+        }
+
+        #[tokio::test]
+        async fn a_closed_quic_connection_sends_media_back_to_the_websocket() {
+            let (hub, port, tasks) = quic_server().await;
+            let mut ws = viewer(port).await;
+            let c = hub.clients.lock()[0].clone();
+            mid_stream(&c);
+            let offer = quic_offer(&mut ws).await;
+            let media = quic_open(&offer, None).await;
+            assert_eq!(text(&mut ws).await["on"], "quic");
+            starts_over(&c);
+            assert_eq!(route_stats(&c)["media"], "quic");
+            mid_stream(&c);
+            media.conn.close(quinn::VarInt::from_u32(0), b"");
+            assert_eq!(text(&mut ws).await["on"], "ws");
+            starts_over(&c);
+            assert_eq!(route_stats(&c)["media"], "ws");
+            c.send_media(Bytes::from_static(&[0x05, 2]));
+            assert_eq!(
+                next(&mut ws).await,
+                Ws::Binary(Bytes::from_static(&[0x05, 2]))
+            );
+            ws.close(None).await.unwrap();
+            gone(&hub).await;
+            tasks.iter().for_each(|t| t.abort());
+        }
+
+        #[tokio::test]
+        async fn a_quic_token_used_after_its_websocket_ended_gets_nothing() {
+            let (hub, port, tasks) = quic_server().await;
+            let mut ws = viewer(port).await;
+            let offer = quic_offer(&mut ws).await;
+            let held = hub.clients.lock()[0].clone();
+            ws.close(None).await.unwrap();
+            gone(&hub).await;
+            let late = quic_open(&offer, None).await;
+            let e = tokio::time::timeout(Duration::from_secs(5), late.conn.closed())
+                .await
+                .expect("still open after 5 s");
+            assert!(
+                matches!(e, quinn::ConnectionError::ApplicationClosed(_)),
+                "{e:?}"
+            );
+            assert_eq!(route_stats(&held)["media"], "ws");
+            assert!(matches!(*held.media.lock(), crate::media::Slot::Closed));
+            tasks.iter().for_each(|t| t.abort());
         }
 
         #[tokio::test]

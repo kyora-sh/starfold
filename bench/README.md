@@ -25,7 +25,14 @@ settings listed in the script (60 fps cap, JPEG/WebP quality 8-9, video mode up 
 ## Measuring
 
 - `nclient.py starfold|selkies host:port secs [x y]`: native client (FFmpeg decode)
-  that reads the marker at (x, y). Reports unique FPS, latency and Mbps.
+  that reads the marker at (x, y). Reports unique FPS, latency and Mbps. With
+  `--media ws|tcp|quic` it speaks protocol 2 and takes the video over the WebSocket, the
+  TCP media connection or QUIC (aioquic), and also reports the frame-arrival latency and
+  the transport it ended on.
+- `netem.sh out.jsonl [secs] [runs] [losses]`: the three media transports through a link
+  of 40 ms round trip with packet loss, server and client in network namespaces of their
+  own joined by `tunlink.py` (netem in user space, for kernels without `sch_netem`). Needs
+  root. `netem_table.py out.jsonl` prints the percentiles per transport with their spread.
 - `kclient.py host:port secs [x y]`: native KasmVNC client. Speaks RFB over its
   WebSocket the way KasmVNC's web client does (same pixel format and encodings,
   including JPEG, WebP and CopyRect, continuous updates and fences), keeps a full

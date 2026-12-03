@@ -39,8 +39,27 @@ pub enum Slot {
     #[default]
     Ws,
     Tcp(Link),
+    /// On QUIC (quic.rs).
+    Quic(Link),
     /// Its WebSocket has ended: no media connection attaches any more.
     Closed,
+}
+
+impl Slot {
+    pub fn link(&self) -> Option<&Link> {
+        match self {
+            Slot::Tcp(l) | Slot::Quic(l) => Some(l),
+            Slot::Ws | Slot::Closed => None,
+        }
+    }
+
+    pub fn name(&self) -> &'static str {
+        match self {
+            Slot::Tcp(_) => "tcp",
+            Slot::Quic(_) => "quic",
+            Slot::Ws | Slot::Closed => "ws",
+        }
+    }
 }
 
 /// A live media connection as its viewer holds it: dropping it ends the connection at
@@ -58,7 +77,7 @@ impl Link {
 
 pub const TOKEN_LEN: usize = 64;
 const TOKEN_TTL: Duration = Duration::from_secs(10);
-const TOKEN_WAIT: Duration = Duration::from_secs(5);
+pub const TOKEN_WAIT: Duration = Duration::from_secs(5);
 
 struct Pending {
     token: [u8; TOKEN_LEN],
@@ -67,10 +86,16 @@ struct Pending {
     until: Instant,
 }
 
-/// The media listener and the tokens it has handed out.
+/// The tokens a media listener has handed out.
+#[derive(Default)]
+pub struct Tokens {
+    pending: Mutex<Vec<Pending>>,
+}
+
+/// The media listener on TCP and its tokens.
 pub struct Tcp {
     port: u16,
-    pending: Mutex<Vec<Pending>>,
+    tokens: Tokens,
 }
 
 /// Equal without returning early, so a guess learns nothing from the time it took.
@@ -82,12 +107,24 @@ impl Tcp {
     pub fn new(port: u16) -> Arc<Self> {
         Arc::new(Tcp {
             port,
-            pending: Mutex::new(Vec::new()),
+            tokens: Tokens::default(),
         })
     }
 
     /// A new token for `c`, replacing one it was given before, and the offer that carries it.
     pub fn offer(&self, c: &Arc<Client>) -> String {
+        format!(
+            r#"{{"t":"media-offer","tcp":{},"token":"{}"}}"#,
+            self.port,
+            self.tokens.issue(c)
+        )
+    }
+}
+
+impl Tokens {
+    /// A new token for `c`, as 64 hex digits, replacing one it was given before; it is
+    /// `c`'s latest offer from now on, whichever transport made it.
+    pub fn issue(&self, c: &Arc<Client>) -> String {
         let mut raw = [0u8; TOKEN_LEN / 2];
         getrandom::fill(&mut raw).expect("random media token");
         let mut token = [0u8; TOKEN_LEN];
@@ -110,16 +147,12 @@ impl Tcp {
             offer,
             until: now + TOKEN_TTL,
         });
-        format!(
-            r#"{{"t":"media-offer","tcp":{},"token":"{}"}}"#,
-            self.port,
-            std::str::from_utf8(&token).expect("hex")
-        )
+        String::from_utf8(token.to_vec()).expect("hex")
     }
 
     /// The viewer `token` was given to and the offer it came with, if it is still good; the
     /// token is spent either way.
-    fn redeem(&self, token: &[u8]) -> Option<(Arc<Client>, u64)> {
+    pub fn redeem(&self, token: &[u8]) -> Option<(Arc<Client>, u64)> {
         let now = Instant::now();
         let mut p = self.pending.lock();
         let mut found = None;
@@ -137,9 +170,9 @@ impl Tcp {
     }
 }
 
-/// Makes `link` the viewer's media path, unless its WebSocket has ended or it was offered
+/// Makes `slot` the viewer's media path, unless its WebSocket has ended or it was offered
 /// another connection since `offer`.
-fn attach(hub: &Hub, c: &Client, offer: u64, link: Link) -> std::io::Result<()> {
+fn attach(hub: &Hub, c: &Client, offer: u64, slot: Slot) -> std::io::Result<()> {
     let _route = c.route.lock();
     let mut m = c.media.lock();
     if matches!(*m, Slot::Closed) {
@@ -148,9 +181,46 @@ fn attach(hub: &Hub, c: &Client, offer: u64, link: Link) -> std::io::Result<()> 
     if c.media_offer.load(Ordering::Relaxed) != offer {
         return Err(std::io::Error::other("superseded by a newer offer"));
     }
-    *m = Slot::Tcp(link);
-    switched(hub, c, "tcp");
+    let on = slot.name();
+    *m = slot;
+    switched(hub, c, on);
     Ok(())
+}
+
+/// Carries `c`'s media on a connection that redeemed `offer`: attaches it as `wrap` of a
+/// new link, runs `pump` on what the link queues and, when that returns, sends media back
+/// to the WebSocket unless another connection has taken over meanwhile.
+pub async fn carry<F>(
+    hub: &Hub,
+    c: Arc<Client>,
+    offer: u64,
+    wrap: fn(Link) -> Slot,
+    pump: impl FnOnce(mpsc::UnboundedReceiver<Bytes>, oneshot::Receiver<()>) -> F,
+) -> std::io::Result<()>
+where
+    F: std::future::Future<Output = std::io::Result<()>>,
+{
+    let (tx, rx) = mpsc::unbounded_channel::<Bytes>();
+    let (stop_tx, stop) = oneshot::channel();
+    let ours = tx.downgrade();
+    let slot = wrap(Link { tx, _stop: stop_tx });
+    let on = slot.name();
+    attach(hub, &c, offer, slot)?;
+    log::info!("client {} media on {on}", c.id);
+    let id = c.id;
+    let weak = Arc::downgrade(&c);
+    drop(c);
+    let r = pump(rx, stop).await;
+    if let (Some(c), Some(ours)) = (weak.upgrade(), ours.upgrade()) {
+        let _route = c.route.lock();
+        let mut m = c.media.lock();
+        if m.link().is_some_and(|l| l.tx.same_channel(&ours)) {
+            *m = Slot::Ws;
+            switched(hub, &c, "ws");
+        }
+    }
+    log::info!("client {id} media connection closed");
+    r
 }
 
 /// Accepts media connections on `l` for as long as the server runs.
@@ -178,29 +248,11 @@ async fn connection(mut s: TcpStream, tcp: &Tcp, hub: &Hub) -> std::io::Result<(
     tokio::time::timeout(TOKEN_WAIT, s.read_exact(&mut token))
         .await
         .map_err(|_| std::io::Error::other("no token within 5 s"))??;
-    let Some((c, offer)) = tcp.redeem(&token) else {
+    let Some((c, offer)) = tcp.tokens.redeem(&token) else {
         return Err(std::io::Error::other("refused: not a token handed out"));
     };
     s.set_nodelay(true)?;
-    let (tx, rx) = mpsc::unbounded_channel::<Bytes>();
-    let (stop_tx, stop) = oneshot::channel();
-    let ours = tx.downgrade();
-    attach(hub, &c, offer, Link { tx, _stop: stop_tx })?;
-    log::info!("client {} media on tcp", c.id);
-    let id = c.id;
-    let weak = Arc::downgrade(&c);
-    drop(c);
-    let r = pump(s, rx, stop).await;
-    if let (Some(c), Some(ours)) = (weak.upgrade(), ours.upgrade()) {
-        let _route = c.route.lock();
-        let mut m = c.media.lock();
-        if matches!(&*m, Slot::Tcp(l) if l.tx.same_channel(&ours)) {
-            *m = Slot::Ws;
-            switched(hub, &c, "ws");
-        }
-    }
-    log::info!("client {id} media connection closed");
-    r
+    carry(hub, c, offer, Slot::Tcp, |rx, stop| pump(s, rx, stop)).await
 }
 
 /// Writes what the viewer's link queues until the link is dropped (the viewer left, or
@@ -277,10 +329,10 @@ mod tests {
         assert_eq!(t.len(), TOKEN_LEN);
         let mut wrong = t.clone();
         wrong[0] = if wrong[0] == b'0' { b'1' } else { b'0' };
-        assert!(tcp.redeem(&wrong).is_none());
-        assert!(tcp.redeem(&t[..TOKEN_LEN - 1]).is_none());
-        assert!(Arc::ptr_eq(&tcp.redeem(&t).unwrap().0, &c));
-        assert!(tcp.redeem(&t).is_none());
+        assert!(tcp.tokens.redeem(&wrong).is_none());
+        assert!(tcp.tokens.redeem(&t[..TOKEN_LEN - 1]).is_none());
+        assert!(Arc::ptr_eq(&tcp.tokens.redeem(&t).unwrap().0, &c));
+        assert!(tcp.tokens.redeem(&t).is_none());
     }
 
     #[test]
@@ -292,8 +344,8 @@ mod tests {
         let first = token(&tcp.offer(&c));
         let second = token(&tcp.offer(&c));
         assert_ne!(first, second);
-        assert!(tcp.redeem(&first).is_none());
-        assert!(tcp.redeem(&second).is_some());
+        assert!(tcp.tokens.redeem(&first).is_none());
+        assert!(tcp.tokens.redeem(&second).is_some());
     }
 
     #[test]
@@ -305,13 +357,13 @@ mod tests {
         let t = token(&tcp.offer(&c));
         hub.remove_client(c.id);
         drop(c);
-        assert!(tcp.redeem(&t).is_none());
+        assert!(tcp.tokens.redeem(&t).is_none());
 
         let (tx, _rx) = mpsc::unbounded_channel();
         let c = hub.add_client(tx);
         let t = token(&tcp.offer(&c));
-        tcp.pending.lock()[0].until = Instant::now() - Duration::from_millis(1);
-        assert!(tcp.redeem(&t).is_none());
+        tcp.tokens.pending.lock()[0].until = Instant::now() - Duration::from_millis(1);
+        assert!(tcp.tokens.redeem(&t).is_none());
     }
 
     fn link() -> (Link, mpsc::UnboundedSender<Bytes>) {
@@ -327,12 +379,12 @@ mod tests {
         let (tx, _rx) = mpsc::unbounded_channel();
         let c = hub.add_client(tx);
         let tcp = Tcp::new(7000);
-        let (_, older) = tcp.redeem(&token(&tcp.offer(&c))).unwrap();
-        let (_, newer) = tcp.redeem(&token(&tcp.offer(&c))).unwrap();
+        let (_, older) = tcp.tokens.redeem(&token(&tcp.offer(&c))).unwrap();
+        let (_, newer) = tcp.tokens.redeem(&token(&tcp.offer(&c))).unwrap();
         let (l2, tx2) = link();
-        attach(&hub, &c, newer, l2).unwrap();
+        attach(&hub, &c, newer, Slot::Tcp(l2)).unwrap();
         let (l1, _) = link();
-        assert!(attach(&hub, &c, older, l1).is_err());
+        assert!(attach(&hub, &c, older, Slot::Quic(l1)).is_err());
         assert!(matches!(&*c.media.lock(), Slot::Tcp(l) if l.tx.same_channel(&tx2)));
     }
 
