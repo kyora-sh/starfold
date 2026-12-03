@@ -71,6 +71,7 @@ pub const COMMANDS: &[(&str, Kind)] = &[
     ("au", Watch),
     ("kf", Watch),
     ("po", Watch),
+    ("media", Watch),
     ("m", Act),
     ("b", Act),
     ("s", Act),

@@ -3,7 +3,7 @@
 
 use super::ffi::*;
 use super::stream::{self, OutputType};
-use crate::hub::{Hub, Out};
+use crate::hub::Hub;
 use bytes::Bytes;
 use parking_lot::Mutex;
 use std::ffi::{c_int, c_void};
@@ -69,7 +69,7 @@ impl Encoder {
             let b = Bytes::from(m);
             for c in hub.clients.lock().iter() {
                 if c.audio.load(Ordering::Relaxed) {
-                    c.send(Out::Bin(b.clone()));
+                    c.send_media(b.clone());
                 }
             }
         }

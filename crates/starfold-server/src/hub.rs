@@ -111,6 +111,8 @@ pub struct Client {
     pub hz: AtomicU32,
     /// Its decoder fell behind twice within 10 s.
     pub slow: AtomicBool,
+    /// Where its video and audio go instead of its WebSocket (media.rs).
+    pub media: Mutex<Option<mpsc::UnboundedSender<Bytes>>>,
 }
 
 /// Send->ack delay tracking: `base` is the (slowly expiring) minimum, the excess over
@@ -130,6 +132,16 @@ pub struct RateEst {
 impl Client {
     pub fn send(&self, m: Out) {
         let _ = self.tx.send(m);
+    }
+
+    /// Video or audio: on its media connection if it has one, else on its WebSocket.
+    pub fn send_media(&self, b: Bytes) {
+        match self.media.lock().as_ref() {
+            Some(m) => {
+                let _ = m.send(b);
+            }
+            None => self.send(Out::Bin(b)),
+        }
     }
 
     pub fn on_ack(&self, id: u32) {
@@ -588,6 +600,7 @@ impl Hub {
             route: Mutex::new(Route::default()),
             hz: AtomicU32::new(0),
             slow: AtomicBool::new(false),
+            media: Mutex::new(None),
         });
         let mut clients = self.clients.lock();
         if self.closing.load(Ordering::Relaxed) {

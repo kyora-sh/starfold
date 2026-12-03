@@ -44,6 +44,12 @@ Server:
                                 0 (binary) or 1 (text), for hops that carry
                                 binary only; the page needs ?framed=1
                                 (default false)
+  --listen-media-tcp            also listen on this HOST:PORT for media
+                                connections: a viewer that asks gets its
+                                video and audio there, beside its WebSocket.
+                                Unencrypted, and not through a TLS proxy in
+                                front of the WebSocket: for loopback, a LAN
+                                or a tunnel (default: off)
   --title                       the page's title (default: starfold)
   --favicon                     the page's icon: an .ico, .png, .gif, .webp or .svg
                                 file (default: starfold's own)
