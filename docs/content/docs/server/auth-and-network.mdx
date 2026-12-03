@@ -78,3 +78,12 @@ connection with it; the token works once, within 10 s, for that viewer, and the 
 ends with the WebSocket. The connection is not encrypted and does not go through a TLS proxy
 in front of the WebSocket: use it on loopback, a LAN or a tunnel. The repository README's
 section on it describes the messages.
+
+## Media on QUIC
+
+`--listen-quic HOST:PORT` (off by default) lets a viewer receive its video and audio on QUIC,
+over UDP, with the same one-time token from its logged-in WebSocket. The connection is
+encrypted with a self-signed certificate that the server makes and replaces every 6 days;
+the viewer gets its SHA-256 in the offer and accepts no other. Where UDP is not routed, as
+behind many HTTP proxies, the viewer stays on the WebSocket. The repository README's section
+on it describes the streams.

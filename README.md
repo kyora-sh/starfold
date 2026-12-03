@@ -683,7 +683,39 @@ two connections race, so a viewer takes media from the WebSocket until it reads 
 holding what the connection brings meanwhile, and from the connection only after it. When
 the connection closes, the WebSocket says `{"t":"media","on":"ws"}` and media resumes on it
 after that, video again from a keyframe; nothing more from the old connection counts. `/stats` names each
-viewer's media connection (`"media": "tcp"` or `"ws"`).
+viewer's media connection (`"media": "tcp"`, `"quic"` or `"ws"`).
+
+### Media on QUIC
+
+`--listen-quic HOST:PORT` lets a viewer take its video and audio onto QUIC, over UDP, where
+a lost packet delays only the frame it belongs to and not the frames behind it. It is off by
+default, and everything else stays on the WebSocket as with TCP. The connection is
+encrypted with a self-signed certificate that the viewer pins by its SHA-256; where UDP does
+not get through, the viewer stays on the WebSocket.
+
+A protocol 2 viewer sends `media,quic` and gets
+`{"t":"media-offer","quic":PORT,"token":"…","cert":"…"}`, with the certificate's SHA-256 as
+64 hex digits. It connects to UDP `PORT` on the same host with ALPN `starfold-media`,
+accepts the server's certificate only if its SHA-256 matches, opens a unidirectional stream,
+sends the token on it and ends the stream, within 5 s. The server takes nothing else from
+the viewer: no datagrams and no further stream. Tokens, replacement and the `{"t":"media","on":…}`
+notices work as on TCP, with `"on":"quic"`.
+
+The server opens unidirectional streams towards the viewer: each video message (a stripe of
+a frame, as on the WebSocket) on a stream of its own that ends with it, and audio on one
+stream that starts with the byte `0x02` and then carries each audio message as a 4-byte
+big-endian length and the message; audio goes ahead of any video waiting to be sent.
+Streams complete in any order, and the server opens them in the order it sends, so a viewer
+takes a stripe's video in the order of its stream ids. When a stripe's keyframe is sent, the
+server resets that stripe's earlier
+streams that the viewer has not yet acknowledged, and those of an older epoch: the keyframe
+replaces them.
+
+The certificate is made at startup and again on the first offer after it is 6 days old,
+valid for 13 days from the start of the day it was made (WebTransport accepts a pinned
+certificate for at most 14). Open connections keep theirs; a viewer offered the old
+certificate that connects after the change fails the handshake and stays on the WebSocket
+until it asks again. `bench/nclient.py --media quic` is a native viewer that uses it.
 
 ### macOS
 

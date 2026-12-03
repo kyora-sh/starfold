@@ -662,6 +662,7 @@ mod tests {
             encoders: Default::default(),
             framed: false,
             media_tcp: None,
+            media_quic: None,
         };
         (s, seen)
     }

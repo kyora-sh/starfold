@@ -31,6 +31,11 @@
   it calls ships with the user's Intel graphics driver. Licence:
   [third_party/libvpl/LICENSE](third_party/libvpl/LICENSE).
 
+- **quinn** (MIT OR Apache-2.0), **rustls** (Apache-2.0 OR ISC OR MIT), **ring** (Apache-2.0 AND
+  ISC) and **rcgen** (MIT OR Apache-2.0), Rust crates linked into every build: QUIC, TLS 1.3, the
+  cryptography under both, and the self-signed certificate of `--listen-quic`. Like every Rust
+  crate in a release, they are listed with their licence texts in `licenses/rust-crates.txt`.
+
 `starfold --version` lists the encoders a binary includes and its licence.
 
 ## What the published packages carry

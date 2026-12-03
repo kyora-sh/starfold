@@ -140,7 +140,7 @@ impl Client {
     /// nowhere once that has ended.
     pub fn send_media(&self, b: Bytes) {
         match &*self.media.lock() {
-            crate::media::Slot::Tcp(l) => l.send(b),
+            crate::media::Slot::Tcp(l) | crate::media::Slot::Quic(l) => l.send(b),
             crate::media::Slot::Ws => self.send(Out::Bin(b)),
             crate::media::Slot::Closed => {}
         }

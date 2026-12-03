@@ -77,6 +77,20 @@ zip = { version = "7", default-features = false, features = [
 	"deflate-flate2-zlib-rs",
 ] }
 starfold-aom-sys = { path = "../starfold-aom-sys", version = "=0.1.0", optional = true }
+quinn = { version = "0.11.12", default-features = false, features = [
+	"runtime-tokio",
+	"rustls-ring",
+	"log",
+] }
+rustls = { version = "0.23.47", default-features = false, features = [
+	"ring",
+	"std",
+] }
+rcgen = { version = "0.14.10", default-features = false, features = [
+	"crypto",
+	"ring",
+] }
+ring = "0.17.14"
 
 [target.'cfg(unix)'.dependencies]
 nix = { version = "0.31", features = ["dir", "fs", "poll", "time"] }

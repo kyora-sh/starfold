@@ -35,6 +35,7 @@ mod media;
 mod mic;
 mod mp4;
 mod negotiate;
+mod quic;
 mod readonly;
 mod record;
 #[cfg(target_os = "linux")]
@@ -727,6 +728,31 @@ async fn serve(
             }
         },
     };
+    let media_quic = match a.get("listen-quic").map(String::as_str) {
+        None => None,
+        Some("" | "true") => {
+            log::error!("--listen-quic needs an address, like 0.0.0.0:6903");
+            std::process::exit(2);
+        }
+        Some(at) => {
+            let bound = match tokio::net::lookup_host(at).await.map(|mut a| a.next()) {
+                Ok(Some(addr)) => quic::Quic::bind(addr),
+                Ok(None) => Err(std::io::Error::other("no address")),
+                Err(e) => Err(e),
+            };
+            match bound {
+                Ok(q) => {
+                    log::info!("media on quic, udp port {}: viewers that ask get their video and audio there", q.port());
+                    tokio::spawn(quic::serve(q.clone(), hub.clone()));
+                    Some(q)
+                }
+                Err(e) => {
+                    log::error!("--listen-quic {at}: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+    };
     let state = server::AppState {
         hub: hub.clone(),
         audio: audio_on,
@@ -743,6 +769,7 @@ async fn serve(
         encoders,
         framed,
         media_tcp,
+        media_quic,
     };
     // --allowed-hosts and --allowed-origins: the host names and other sites starfold answers
     // besides IP addresses, localhost and its own page (see access.rs).
