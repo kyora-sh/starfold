@@ -31,6 +31,7 @@ mod input;
 mod login;
 #[cfg(target_os = "macos")]
 mod mac;
+mod media;
 mod mic;
 mod mp4;
 mod negotiate;
@@ -706,6 +707,26 @@ async fn serve(
         });
     // --framed: for hops that carry binary WebSocket messages only (see frame.rs).
     let framed = truthy(a.get("framed"), false);
+    let media_tcp = match a.get("listen-media-tcp").map(String::as_str) {
+        None => None,
+        Some("" | "true") => {
+            log::error!("--listen-media-tcp needs an address, like 127.0.0.1:6902");
+            std::process::exit(2);
+        }
+        Some(at) => match tokio::net::TcpListener::bind(at).await {
+            Ok(l) => {
+                let bound = l.local_addr().expect("a bound listener's address");
+                log::info!("media on tcp {bound}, unencrypted: viewers that ask get their video and audio there");
+                let tcp = media::Tcp::new(bound.port());
+                tokio::spawn(media::serve(l, tcp.clone(), hub.clone()));
+                Some(tcp)
+            }
+            Err(e) => {
+                log::error!("--listen-media-tcp {at}: {e}");
+                std::process::exit(1);
+            }
+        },
+    };
     let state = server::AppState {
         hub: hub.clone(),
         audio: audio_on,
@@ -721,6 +742,7 @@ async fn serve(
         favicon_type,
         encoders,
         framed,
+        media_tcp,
     };
     // --allowed-hosts and --allowed-origins: the host names and other sites starfold answers
     // besides IP addresses, localhost and its own page (see access.rs).

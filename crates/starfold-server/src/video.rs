@@ -3373,7 +3373,7 @@ fn deliver(hub: &Hub, cohort: u64, frame_id: u32, all_key: bool, bytes: usize, m
         }
         let Some(e) = epoch else {
             for m in msgs {
-                c.send(Out::Bin(m.clone()));
+                c.send_media(m.clone());
             }
             continue;
         };
@@ -3390,7 +3390,7 @@ fn deliver(hub: &Hub, cohort: u64, frame_id: u32, all_key: bool, bytes: usize, m
             }
         };
         for m in &v2[i].1 {
-            c.send(Out::Bin(m.clone()));
+            c.send_media(m.clone());
         }
     }
 }

@@ -38,6 +38,8 @@ pub struct AppState {
     pub encoders: Arc<crate::encoder::caps::Registry>,
     /// Every WebSocket message is binary with a kind byte (--framed, see frame.rs).
     pub framed: bool,
+    /// Video and audio on a TCP connection of their own (--listen-media-tcp, see media.rs).
+    pub media_tcp: Option<Arc<crate::media::Tcp>>,
 }
 
 /// The directory --listen-unix made and the socket in it, with what shutdown needs to
@@ -1325,6 +1327,10 @@ fn route_stats(c: &Client) -> serde_json::Value {
         "implementation": r.choice.and_then(|c| c.implementation),
         "epoch": r.epoch,
         "phase": phase,
+        "media": match *c.media.lock() {
+            crate::media::Slot::Tcp(_) => "tcp",
+            _ => "ws",
+        },
     })
 }
 
@@ -1497,6 +1503,7 @@ async fn handle_socket(socket: WebSocket, s: AppState) {
         let msg = tokio::select! {
             biased;
             sent = &mut closed_rx => {
+                *client.media.lock() = crate::media::Slot::Closed;
                 if sent.is_ok() {
                     let _ = tokio::time::timeout(CLOSE_GRACE, async {
                         while let Some(Ok(m)) = stream.next().await {
@@ -1542,6 +1549,7 @@ async fn handle_socket(socket: WebSocket, s: AppState) {
         }
     }
     pinger.abort();
+    *client.media.lock() = crate::media::Slot::Closed;
     if let Some(e) = refused {
         log::warn!("client {}: {e}; closing", client.id);
         let _ = close_tx.send(e);
@@ -1729,6 +1737,15 @@ fn handle_text(s: &AppState, c: &Arc<Client>, t: &str, rtts: &mut std::collectio
                     s.hub.wake();
                 }
             }
+        }
+        "media" => {
+            c.speaks_v2();
+            let v2 = c.route.lock().proto == Proto::V2;
+            let offer = match (&s.media_tcp, rest) {
+                (Some(tcp), "tcp") if v2 => tcp.offer(c),
+                _ => r#"{"t":"media-offer"}"#.into(),
+            };
+            c.send(Out::Text(offer));
         }
         "m" => {
             if let (Some(x), Some(y)) = (num(&mut it), num(&mut it)) {
@@ -1969,6 +1986,7 @@ mod tests {
             favicon_type: "image/x-icon",
             encoders: Default::default(),
             framed: false,
+            media_tcp: None,
         }
     }
 
@@ -2594,6 +2612,313 @@ mod tests {
             stop.store(true, std::sync::atomic::Ordering::Release);
             engine.join().unwrap();
             server.abort();
+        }
+    }
+
+    mod media_tcp {
+        use super::close::{gone, raw, wired};
+        use super::*;
+        use futures_util::SinkExt;
+        use std::future::IntoFuture;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpStream;
+        use tokio_tungstenite::tungstenite::Message as Ws;
+        use tokio_tungstenite::WebSocketStream;
+
+        type Viewer = WebSocketStream<TcpStream>;
+
+        /// A server with --listen-media-tcp on loopback: its hub, its port and the media port.
+        async fn server() -> (Arc<Hub>, u16, u16, Vec<tokio::task::JoinHandle<()>>) {
+            let (hub, _input) = wired();
+            let ml = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mport = ml.local_addr().unwrap().port();
+            let tcp = crate::media::Tcp::new(mport);
+            let media = tokio::spawn(crate::media::serve(ml, tcp.clone(), hub.clone()));
+            let mut state = app(&hub, false, None);
+            state.media_tcp = Some(tcp);
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = l.local_addr().unwrap().port();
+            let http = tokio::spawn(async move {
+                let _ = axum::serve(l, router(state)).into_future().await;
+            });
+            (hub, port, mport, vec![media, http])
+        }
+
+        /// A viewer with its hello read that has sent `first`, if any.
+        async fn viewer_on(port: u16, first: Option<&str>) -> Viewer {
+            let sock = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            let (mut ws, _) =
+                tokio_tungstenite::client_async(format!("ws://127.0.0.1:{port}/ws"), sock)
+                    .await
+                    .unwrap();
+            assert!(matches!(raw(&mut ws).await, Ws::Text(_)), "the hello first");
+            if let Some(first) = first {
+                ws.send(Ws::Text(first.into())).await.unwrap();
+            }
+            ws
+        }
+
+        /// A protocol 2 viewer: a JSON message first.
+        async fn viewer(port: u16) -> Viewer {
+            viewer_on(port, Some("{}")).await
+        }
+
+        /// The next message that is not a ping or a hello.
+        async fn next(ws: &mut Viewer) -> Ws {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let m = raw(ws).await;
+                    match &m {
+                        Ws::Text(t) if t.starts_with(r#"{"t":"ping""#) => {}
+                        Ws::Text(t) if t.starts_with(r#"{"t":"hello""#) => {}
+                        _ => return m,
+                    }
+                }
+            })
+            .await
+            .expect("nothing but pings within 5 s")
+        }
+
+        /// What a frame sent on the old path leaves behind, for a switch to clear.
+        fn mid_stream(c: &Client) {
+            c.started.store(true, Ordering::Relaxed);
+            c.needs_keyframe.store(false, Ordering::Relaxed);
+            c.inflight.lock().push_back(crate::hub::Inflight {
+                id: 1,
+                sent: Instant::now(),
+                bytes: 10,
+            });
+        }
+
+        fn starts_over(c: &Client) {
+            assert!(!c.started.load(Ordering::Relaxed));
+            assert!(c.needs_keyframe.load(Ordering::Relaxed));
+            assert!(c.inflight.lock().is_empty());
+        }
+
+        async fn text(ws: &mut Viewer) -> serde_json::Value {
+            match next(ws).await {
+                Ws::Text(t) => serde_json::from_str(t.as_str()).unwrap(),
+                m => panic!("expected text, got {m:?}"),
+            }
+        }
+
+        /// Asks for the media connection, opens it with `token` (the offered one if None)
+        /// and returns it with the offer.
+        async fn open(
+            ws: &mut Viewer,
+            mport: u16,
+            token: Option<&[u8]>,
+        ) -> (TcpStream, serde_json::Value) {
+            ws.send(Ws::Text("media,tcp".into())).await.unwrap();
+            let offer = text(ws).await;
+            assert_eq!(offer["t"], "media-offer");
+            assert_eq!(offer["tcp"], mport);
+            let mut s = TcpStream::connect(("127.0.0.1", mport)).await.unwrap();
+            let offered = offer["token"].as_str().unwrap().as_bytes().to_vec();
+            s.write_all(token.unwrap_or(&offered)).await.unwrap();
+            (s, offer)
+        }
+
+        async fn read_media(s: &mut TcpStream) -> Bytes {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                let n = s.read_u32().await.unwrap() as usize;
+                let mut b = vec![0; n];
+                s.read_exact(&mut b).await.unwrap();
+                Bytes::from(b)
+            })
+            .await
+            .expect("no media message within 5 s")
+        }
+
+        async fn closed(s: &mut TcpStream) {
+            let mut b = [0u8; 1];
+            let n = tokio::time::timeout(Duration::from_secs(5), s.read(&mut b))
+                .await
+                .expect("still open after 5 s");
+            assert!(matches!(n, Ok(0) | Err(_)), "{n:?}");
+        }
+
+        fn frames() -> Vec<Bytes> {
+            let big: Vec<u8> = (0..(3 << 20)).map(|i| (i * 7 % 251) as u8).collect();
+            vec![
+                Bytes::from_static(&[0x05, 1, 0, 0, 0, 7]),
+                Bytes::from_static(&[0x02, 9, 9]),
+                Bytes::from([&[0x05u8][..], &big].concat()),
+                Bytes::from_static(&[0x05]),
+            ]
+        }
+
+        #[tokio::test]
+        async fn the_same_frames_arrive_over_a_websocket_and_a_media_connection() {
+            let (hub, port, mport, tasks) = server().await;
+            let mut on_ws = viewer(port).await;
+            let mut on_tcp = viewer(port).await;
+            let (mut media, _) = open(&mut on_tcp, mport, None).await;
+            assert_eq!(text(&mut on_tcp).await["on"], "tcp");
+            for f in frames() {
+                for c in hub.clients.lock().iter() {
+                    c.send_media(f.clone());
+                }
+            }
+            for f in frames() {
+                assert_eq!(next(&mut on_ws).await, Ws::Binary(f.clone()));
+                assert_eq!(read_media(&mut media).await, f);
+            }
+            hub.clients.lock()[1].send(Out::Bin(Bytes::from_static(&[0x03, 1])));
+            assert_eq!(
+                next(&mut on_tcp).await,
+                Ws::Binary(Bytes::from_static(&[0x03, 1]))
+            );
+            on_tcp.close(None).await.unwrap();
+            closed(&mut media).await;
+            on_ws.close(None).await.unwrap();
+            gone(&hub).await;
+            tasks.iter().for_each(|t| t.abort());
+        }
+
+        #[tokio::test]
+        async fn a_closed_media_connection_sends_media_back_to_the_websocket() {
+            let (hub, port, mport, tasks) = server().await;
+            let mut ws = viewer(port).await;
+            let c = hub.clients.lock()[0].clone();
+            mid_stream(&c);
+            let (media, _) = open(&mut ws, mport, None).await;
+            assert_eq!(text(&mut ws).await["on"], "tcp");
+            starts_over(&c);
+            assert_eq!(route_stats(&c)["media"], "tcp");
+            mid_stream(&c);
+            drop(media);
+            assert_eq!(text(&mut ws).await["on"], "ws");
+            starts_over(&c);
+            assert_eq!(route_stats(&c)["media"], "ws");
+            c.send_media(Bytes::from_static(&[0x05, 2]));
+            assert_eq!(
+                next(&mut ws).await,
+                Ws::Binary(Bytes::from_static(&[0x05, 2]))
+            );
+            ws.close(None).await.unwrap();
+            gone(&hub).await;
+            tasks.iter().for_each(|t| t.abort());
+        }
+
+        #[tokio::test]
+        async fn a_wrong_or_spent_token_gets_nothing() {
+            let (hub, port, mport, tasks) = server().await;
+            let mut ws = viewer(port).await;
+            let (mut wrong, _) = open(&mut ws, mport, Some(&[b'0'; 64])).await;
+            closed(&mut wrong).await;
+            let mut short = TcpStream::connect(("127.0.0.1", mport)).await.unwrap();
+            short.write_all(b"0123").await.unwrap();
+            short.shutdown().await.unwrap();
+            closed(&mut short).await;
+            assert_eq!(route_stats(&hub.clients.lock()[0])["media"], "ws");
+            let (mut ok, offer) = open(&mut ws, mport, None).await;
+            assert_eq!(text(&mut ws).await["on"], "tcp");
+            let token = offer["token"].as_str().unwrap().as_bytes().to_vec();
+            let mut again = TcpStream::connect(("127.0.0.1", mport)).await.unwrap();
+            again.write_all(&token).await.unwrap();
+            closed(&mut again).await;
+            hub.clients.lock()[0].send_media(Bytes::from_static(&[0x05, 3]));
+            assert_eq!(read_media(&mut ok).await, Bytes::from_static(&[0x05, 3]));
+            ws.close(None).await.unwrap();
+            closed(&mut ok).await;
+            gone(&hub).await;
+            tasks.iter().for_each(|t| t.abort());
+        }
+
+        #[tokio::test]
+        async fn without_the_listener_the_offer_is_empty() {
+            let (hub, _input) = wired();
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = l.local_addr().unwrap().port();
+            let server = tokio::spawn(axum::serve(l, router(app(&hub, false, None))).into_future());
+            let mut ws = viewer(port).await;
+            ws.send(Ws::Text("media,tcp".into())).await.unwrap();
+            assert_eq!(text(&mut ws).await, serde_json::json!({"t": "media-offer"}));
+            ws.close(None).await.unwrap();
+            gone(&hub).await;
+            server.abort();
+        }
+
+        #[tokio::test]
+        async fn a_protocol_1_viewer_gets_no_offer() {
+            let (hub, port, _, tasks) = server().await;
+            let mut ws = viewer_on(port, Some("v,1")).await;
+            ws.send(Ws::Text("media,tcp".into())).await.unwrap();
+            assert_eq!(text(&mut ws).await, serde_json::json!({"t": "media-offer"}));
+            ws.close(None).await.unwrap();
+            gone(&hub).await;
+            tasks.iter().for_each(|t| t.abort());
+        }
+
+        #[tokio::test]
+        async fn asking_first_makes_a_protocol_2_viewer() {
+            let (hub, port, mport, tasks) = server().await;
+            let mut ws = viewer_on(port, None).await;
+            let (mut media, _) = open(&mut ws, mport, None).await;
+            assert_eq!(text(&mut ws).await["on"], "tcp");
+            assert_eq!(hub.clients.lock()[0].route.lock().proto, Proto::V2);
+            hub.clients.lock()[0].send_media(Bytes::from_static(&[0x02, 4]));
+            assert_eq!(read_media(&mut media).await, Bytes::from_static(&[0x02, 4]));
+            ws.close(None).await.unwrap();
+            closed(&mut media).await;
+            gone(&hub).await;
+            tasks.iter().for_each(|t| t.abort());
+        }
+
+        #[tokio::test]
+        async fn a_token_used_after_its_websocket_ended_gets_nothing() {
+            let (hub, port, mport, tasks) = server().await;
+            let mut ws = viewer(port).await;
+            ws.send(Ws::Text("media,tcp".into())).await.unwrap();
+            let offer = text(&mut ws).await;
+            let held = hub.clients.lock()[0].clone();
+            ws.close(None).await.unwrap();
+            gone(&hub).await;
+            let mut late = TcpStream::connect(("127.0.0.1", mport)).await.unwrap();
+            late.write_all(offer["token"].as_str().unwrap().as_bytes())
+                .await
+                .unwrap();
+            closed(&mut late).await;
+            assert_eq!(route_stats(&held)["media"], "ws");
+            assert!(matches!(*held.media.lock(), crate::media::Slot::Closed));
+            tasks.iter().for_each(|t| t.abort());
+        }
+
+        #[tokio::test]
+        async fn a_stalled_media_connection_ends_with_its_websocket() {
+            let (hub, port, mport, tasks) = server().await;
+            let mut ws = viewer(port).await;
+            let (mut media, _) = open(&mut ws, mport, None).await;
+            assert_eq!(text(&mut ws).await["on"], "tcp");
+            let big = Bytes::from(vec![0x05u8; 8 << 20]);
+            for _ in 0..8 {
+                hub.clients.lock()[0].send_media(big.clone());
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            ws.close(None).await.unwrap();
+            gone(&hub).await;
+            let mut got = 0usize;
+            let mut b = vec![0u8; 1 << 20];
+            let drained = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    match media.read(&mut b).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => got += n,
+                    }
+                }
+            })
+            .await;
+            assert!(
+                drained.is_ok(),
+                "the media connection outlived its WebSocket"
+            );
+            assert!(
+                got < 64 << 20,
+                "got all {got} bytes queued: nothing was dropped"
+            );
+            tasks.iter().for_each(|t| t.abort());
         }
     }
 

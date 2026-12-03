@@ -661,6 +661,7 @@ mod tests {
             favicon_type: "image/x-icon",
             encoders: Default::default(),
             framed: false,
+            media_tcp: None,
         };
         (s, seen)
     }

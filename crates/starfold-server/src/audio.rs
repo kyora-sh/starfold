@@ -1,6 +1,6 @@
 //! Desktop audio: PulseAudio monitor capture -> Opus (10 ms frames) -> clients.
 
-use crate::hub::{Hub, Out};
+use crate::hub::Hub;
 use bytes::Bytes;
 use std::ffi::{c_char, c_int, c_void, CString};
 use std::sync::atomic::Ordering;
@@ -145,7 +145,7 @@ pub fn spawn(device: String, bitrate: i32, hub: Arc<Hub>) {
                     let b = Bytes::from(m);
                     for c in hub.clients.lock().iter() {
                         if c.audio.load(Ordering::Relaxed) {
-                            c.send(Out::Bin(b.clone()));
+                            c.send_media(b.clone());
                         }
                     }
                 }

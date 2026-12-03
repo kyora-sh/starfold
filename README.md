@@ -660,6 +660,31 @@ moment.
 binary messages only; the page then needs `?framed=1`. Framed, a message from the page is
 at most 64 MiB, kind byte included; the page doesn't send a larger one.
 
+### Media on its own TCP connection
+
+`--listen-media-tcp HOST:PORT` lets a viewer take its video and audio off its WebSocket
+onto a TCP connection of their own, without WebSocket framing or an HTTP upgrade; input,
+acks, keyframe requests, the clipboard and codec negotiation stay on the WebSocket. It is
+off by default. The connection is not encrypted and does not go through a TLS proxy in
+front of the WebSocket, so use it on loopback, a LAN or a tunnel.
+
+A viewer sends `media,tcp` on its WebSocket (which makes it a protocol 2 viewer if it hasn't
+said yet) and gets `{"t":"media-offer","tcp":PORT,"token":"…"}` with a token of 64 hex
+digits, or `{"t":"media-offer"}` from a server without the listener and on protocol 1. It
+connects to `PORT` on the same host and sends the 64 bytes of the token within 5 s. A token
+works once, within 10 s, for that viewer, and the connection ends with the viewer's
+WebSocket. A connection with the token of a newer offer replaces the one before it, which
+the server closes; one with the token of an older offer is refused.
+
+On the switch the WebSocket says `{"t":"media","on":"tcp"}`, after whatever media it had
+queued, and audio at once and video from a keyframe arrive on the connection, each message
+as a 4-byte big-endian length followed by the message (without `--framed`'s kind byte). The
+two connections race, so a viewer takes media from the WebSocket until it reads that notice,
+holding what the connection brings meanwhile, and from the connection only after it. When
+the connection closes, the WebSocket says `{"t":"media","on":"ws"}` and media resumes on it
+after that, video again from a keyframe; nothing more from the old connection counts. `/stats` names each
+viewer's media connection (`"media": "tcp"` or `"ws"`).
+
 ### macOS
 
 starfold also streams a Mac's own screen (ScreenCaptureKit capture, CGEvent input,

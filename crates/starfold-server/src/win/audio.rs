@@ -2,7 +2,7 @@
 //! play, no driver needed) -> Opus (10 ms frames) -> clients, while any client wants
 //! audio.
 
-use crate::hub::{Hub, Out};
+use crate::hub::Hub;
 use bytes::Bytes;
 use std::ffi::{c_int, c_void};
 use std::sync::atomic::Ordering;
@@ -80,7 +80,7 @@ impl Encoder {
             let b = Bytes::from(m);
             for c in hub.clients.lock().iter() {
                 if c.audio.load(Ordering::Relaxed) {
-                    c.send(Out::Bin(b.clone()));
+                    c.send_media(b.clone());
                 }
             }
         }
