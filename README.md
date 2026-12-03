@@ -709,7 +709,9 @@ Streams complete in any order, and the server opens them in the order it sends, 
 takes a stripe's video in the order of its stream ids. When a stripe's keyframe is sent, the
 server resets that stripe's earlier
 streams that the viewer has not yet acknowledged, and those of an older epoch: the keyframe
-replaces them.
+replaces them. The server paces these connections with BBR, which on a lossy link keeps the
+frame rate and lowers frame latency compared with a loss-based controller, and makes no
+difference on a link without loss (`bench/netem.sh`).
 
 The certificate is made at startup and again on the first offer after it is 6 days old,
 valid for 13 days from the start of the day it was made (WebTransport accepts a pinned

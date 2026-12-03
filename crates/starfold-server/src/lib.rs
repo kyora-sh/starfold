@@ -41,6 +41,7 @@ mod record;
 #[cfg(target_os = "linux")]
 mod screen;
 mod server;
+mod trace;
 mod video;
 mod wait;
 #[cfg(windows)]

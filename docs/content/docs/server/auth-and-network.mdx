@@ -85,5 +85,7 @@ section on it describes the messages.
 over UDP, with the same one-time token from its logged-in WebSocket. The connection is
 encrypted with a self-signed certificate that the server makes and replaces every 6 days;
 the viewer gets its SHA-256 in the offer and accepts no other. Where UDP is not routed, as
-behind many HTTP proxies, the viewer stays on the WebSocket. The repository README's section
+behind many HTTP proxies, the viewer stays on the WebSocket. The server paces the QUIC
+connection with BBR, which on a lossy link keeps the frame rate and lowers frame latency
+compared with a loss-based controller. The repository README's section
 on it describes the streams.
