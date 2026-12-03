@@ -21,7 +21,7 @@ fail() {
 }
 commit=b35605ace3ddf7c1a5d67a2eb553f034aef41d55
 # Homebrew's Formula/x/x264.rb that builds $commit from upstream's git with no patches.
-formula_sha256=4422aa0dc15b342f13ff629d935f377e0e36d84acbe3e2474270899753fd2fb5
+formula_sha256=49cb2dc55377d0c7afea7735442ed792286f37868eb02b44ab6d75b6ee31843e
 tarball_sha512() {
 	local want got
 	want=$(sed -n 's/^ *SHA512 \([0-9a-f]\{128\}\)$/\1/p' "$x264/vcpkg-2026.10.16-ports-x264/portfile.cmake")
