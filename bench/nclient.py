@@ -5,9 +5,23 @@ Usage: nclient.py starfold|selkies <host:port> <secs> [markerX markerY] [--media
 --media speaks protocol 2 to starfold and takes the video over the WebSocket, a TCP media
 connection (--listen-media-tcp) or QUIC (--listen-quic, with aioquic). It also reports the
 frame-arrival latency (the marker drawn -> the part of the frame that carries it received)
-and the transport it ended on."""
+and the transport it ended on.
+
+TRACE=<file> writes a JSON line per frame received in full (`done`; `arrive` when its QUIC
+stream completed, which can be earlier than its release), per ack or keyframe request sent
+(`acktx`, `kftx`), with wall-clock milliseconds; bench/trace_table.py joins them with the
+server's STARFOLD_BENCH_TRACE. QUIC_FEEDBACK=datagram sends the acks and keyframe requests
+of QUIC media as datagrams on its connection instead of on the WebSocket."""
 import asyncio, hashlib, json, os, ssl, sys, time
 import av, websockets
+
+_trace = open(os.environ['TRACE'], 'w', buffering=1) if os.environ.get('TRACE') else None
+DGRAM = os.environ.get('QUIC_FEEDBACK') == 'datagram'
+
+
+def tr(**kw):
+    if _trace:
+        _trace.write(json.dumps(kw) + '\n')
 
 args = sys.argv[1:]
 media = None
@@ -164,6 +178,8 @@ def quic_protocol(inbox):
                 s['buf'] += ev.data
                 if ev.end_stream:
                     s['state'] = 'done'
+                    if len(s['buf']) >= 6:
+                        tr(e='arrive', f=int.from_bytes(s['buf'][2:6], 'big'), at=now * 1000)
             self.release(now)
 
         def hear(self, sid, data, now):
@@ -211,7 +227,8 @@ async def quic_media(host, offer, inbox, stats):
     from aioquic.quic.configuration import QuicConfiguration
     from cryptography.hazmat.primitives.serialization import Encoding
     cfg = QuicConfiguration(is_client=True, alpn_protocols=['starfold-media'], verify_mode=ssl.CERT_NONE,
-                            server_name='localhost', max_data=64 << 20, max_stream_data=8 << 20)
+                            server_name='localhost', max_data=64 << 20, max_stream_data=8 << 20,
+                            max_datagram_frame_size=65536 if DGRAM else None)
     async with connect(host, offer['quic'], configuration=cfg, create_protocol=quic_protocol(inbox)) as p:
         der = p._quic.tls._peer_certificate.public_bytes(Encoding.DER)
         if hashlib.sha256(der).hexdigest() != offer['cert']:
@@ -251,6 +268,16 @@ async def main_v2():
 
         reader = asyncio.create_task(ws_reader())
 
+        async def feedback(dgram, msg, **kw):
+            p = stats.get('quic')
+            via = 'quic' if DGRAM and on == 'quic' and p else 'ws'
+            tr(at=time.time() * 1000, via=via, **kw)
+            if via == 'quic':
+                p._quic.send_datagram_frame(dgram)
+                p.transmit()
+            else:
+                await ws.send(json.dumps(msg))
+
         async def video(msg, trecv):
             nonlocal last, sec0, t_start, nbytes, decode_errors, audio
             if msg[0] == AUDIO:
@@ -263,13 +290,15 @@ async def main_v2():
             got[fid] = got.get(fid, 0) + 1
             if got[fid] >= parts:
                 del got[fid]
-                await ws.send(json.dumps({'t': 'ack', 'epoch': epoch, 'frame': fid}))
+                tr(e='done', f=fid, at=trecv * 1000)
+                await feedback(b'a' + epoch.to_bytes(4, 'big') + fid.to_bytes(4, 'big'),
+                               {'t': 'ack', 'epoch': epoch, 'frame': fid}, e='acktx', f=fid)
             ctx = ctxs.setdefault(si, make_ctx())
             try:
                 frames = ctx.decode(av.Packet(msg[HDR:]))
             except av.error.FFmpegError:
                 decode_errors += 1
-                await ws.send(json.dumps({'t': 'keyframe', 'epoch': epoch}))
+                await feedback(b'k' + epoch.to_bytes(4, 'big'), {'t': 'keyframe', 'epoch': epoch}, e='kftx')
                 return
             for fr in frames:
                 if not (sy <= my and my + 48 <= sy + fr.height):

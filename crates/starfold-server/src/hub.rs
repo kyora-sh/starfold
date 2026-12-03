@@ -155,6 +155,12 @@ impl Client {
             if wrapping_le(f.id, id) {
                 retired = true;
                 acked += f.bytes;
+                if crate::trace::on() {
+                    let now = crate::trace::wall_ms();
+                    let sent = now - f.sent.elapsed().as_secs_f64() * 1000.0;
+                    crate::trace::emit(serde_json::json!({"e": "ack", "c": self.id, "f": f.id,
+                        "sent": sent, "at": now, "own": f.id == id}));
+                }
                 if f.id == id {
                     sample = Some(f.sent.elapsed().as_secs_f64() * 1000.0);
                 }

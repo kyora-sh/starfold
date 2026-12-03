@@ -1,8 +1,10 @@
 """tunlink.py <ns_a> <addr_a> <ns_b> <addr_b> <delay_ms> <loss_file>: netem in user space, for
 a kernel without it. Joins two network namespaces by a TUN device in each and forwards every IP
 packet between them, delayed by delay_ms and lost with the probability in percent that
-loss_file holds, independently in each direction. Prints "up" once both ends are configured;
-re-reads loss_file on SIGHUP. Runs as root until killed."""
+loss_file holds, independently in each direction. loss_file may hold two values, "media/control":
+then a TCP or UDP packet to or from CONTROL_PORT (6902 by default) is lost with the second and
+every other packet with the first. Prints "up" once both ends are configured; re-reads loss_file
+on SIGHUP. Runs as root until killed."""
 import fcntl, heapq, os, random, select, signal, struct, subprocess, sys, time
 
 TUNSETIFF, IFF_TUN, IFF_NO_PI = 0x400454CA, 0x0001, 0x1000
@@ -16,9 +18,21 @@ def tun(name):
     return fd
 
 
+CONTROL = int(os.environ.get('CONTROL_PORT', '6902'))
+
+
 def read_loss(*_):
     global loss
-    loss = float(open(loss_file).read()) / 100
+    v = [float(x) / 100 for x in open(loss_file).read().strip().split('/')]
+    loss = (v[0], v[-1])
+
+
+def chance(p):
+    if len(p) >= 20 and p[0] >> 4 == 4 and p[9] in (6, 17):
+        o = (p[0] & 15) * 4
+        if len(p) >= o + 4 and CONTROL in struct.unpack_from('!HH', p, o):
+            return loss[1]
+    return loss[0]
 
 
 read_loss()
@@ -44,7 +58,7 @@ while True:
                 p = os.read(fd, 65536)
             except BlockingIOError:
                 break
-            if rng.random() >= loss:
+            if rng.random() >= chance(p):
                 heapq.heappush(queue, (now + delay, seq, other[fd], p))
                 seq += 1
     while queue and queue[0][0] <= time.monotonic():

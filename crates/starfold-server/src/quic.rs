@@ -111,7 +111,7 @@ fn make(now: SystemTime) -> io::Result<(quinn::ServerConfig, Cert)> {
         .max_concurrent_uni_streams(VarInt::from_u32(1))
         .stream_receive_window(VarInt::from_u32(TOKEN_WINDOW))
         .receive_window(VarInt::from_u32(TOKEN_WINDOW))
-        .datagram_receive_buffer_size(None)
+        .datagram_receive_buffer_size((feedback() == Feedback::Datagram).then_some(1 << 16))
         .keep_alive_interval(Some(Duration::from_secs(5)));
     config.transport_config(Arc::new(transport));
     Ok((config, Cert { sha256, made: now }))
@@ -210,9 +210,78 @@ async fn connection(incoming: quinn::Incoming, q: &Quic, hub: &Hub) -> io::Resul
         return Err(io::Error::other("refused: not a token handed out"));
     };
     let closing = conn.clone();
-    let r = carry(hub, c, offer, Slot::Quic, |rx, stop| pump(conn, rx, stop)).await;
+    let (done, delivered) = mpsc::unbounded_channel();
+    let done = (feedback() == Feedback::Delivery).then_some(done);
+    let heard = hear(conn.clone(), c.clone(), hub, delivered);
+    let r = tokio::select! {
+        r = carry(hub, c, offer, Slot::Quic, |rx, stop| pump(conn, rx, stop, done)) => r,
+        _ = heard => Ok(()),
+    };
     closing.close(VarInt::from_u32(0), b"");
     r
+}
+
+/// Bench only (STARFOLD_BENCH_QUIC_FEEDBACK): where the media's feedback comes from besides
+/// the WebSocket. `datagram`: the viewer sends acks (`a`, epoch, frame) and keyframe
+/// requests (`k`, epoch) as datagrams on this connection. `delivery`: a video stream the
+/// viewer has acknowledged in full counts as an ack of its frame.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Feedback {
+    Off,
+    Datagram,
+    Delivery,
+}
+
+fn feedback() -> Feedback {
+    static F: std::sync::LazyLock<Feedback> = std::sync::LazyLock::new(|| {
+        match std::env::var("STARFOLD_BENCH_QUIC_FEEDBACK").as_deref() {
+            Ok("datagram") => Feedback::Datagram,
+            Ok("delivery") => Feedback::Delivery,
+            _ => Feedback::Off,
+        }
+    });
+    *F
+}
+
+/// Takes the feedback `feedback()` allows until the connection ends; never returns.
+async fn hear(
+    conn: quinn::Connection,
+    c: Arc<Client>,
+    hub: &Hub,
+    mut delivered: mpsc::UnboundedReceiver<u32>,
+) {
+    let be = |b: &[u8]| u32::from_be_bytes([b[0], b[1], b[2], b[3]]);
+    loop {
+        tokio::select! {
+            d = conn.read_datagram(), if feedback() == Feedback::Datagram => {
+                let Ok(d) = d else { break };
+                let at = crate::trace::wall_ms();
+                let woke = match (d.first(), d.len()) {
+                    (Some(b'a'), 9) => {
+                        crate::trace::emit(serde_json::json!({"e": "ackmsg", "c": c.id,
+                            "f": be(&d[5..9]), "at": at, "via": "quic"}));
+                        c.ack(Some(be(&d[1..5])), be(&d[5..9]))
+                    }
+                    (Some(b'k'), 5) => {
+                        crate::trace::emit(serde_json::json!({"e": "kfmsg", "c": c.id,
+                            "at": at, "via": "quic"}));
+                        c.request_keyframe(Some(be(&d[1..5])))
+                    }
+                    _ => false,
+                };
+                if woke {
+                    hub.wake();
+                }
+            }
+            f = delivered.recv(), if feedback() == Feedback::Delivery => {
+                let Some(f) = f else { break };
+                c.on_ack(f);
+                hub.wake();
+            }
+            else => break,
+        }
+    }
+    std::future::pending::<()>().await
 }
 
 /// A video stream still being sent or retransmitted.
@@ -227,11 +296,12 @@ async fn pump(
     conn: quinn::Connection,
     mut rx: mpsc::UnboundedReceiver<Bytes>,
     mut stop: oneshot::Receiver<()>,
+    done: Option<mpsc::UnboundedSender<u32>>,
 ) -> io::Result<()> {
     let mut audio: Option<mpsc::UnboundedSender<Bytes>> = None;
     let mut live: Vec<Live> = Vec::new();
     let (open, opening) = mpsc::unbounded_channel();
-    let opener = tokio::spawn(open_in_order(conn.clone(), opening));
+    let opener = tokio::spawn(open_in_order(conn.clone(), opening, done));
     loop {
         let m = tokio::select! {
             biased;
@@ -281,8 +351,13 @@ async fn pump(
 async fn open_in_order(
     conn: quinn::Connection,
     mut opening: mpsc::UnboundedReceiver<(Bytes, oneshot::Receiver<()>)>,
+    done: Option<mpsc::UnboundedSender<u32>>,
 ) {
     while let Some((m, gone)) = opening.recv().await {
+        let done = done
+            .clone()
+            .filter(|_| m.len() >= HDR_V2 && m[0] == VIDEO_V2)
+            .map(|d| (d, u32::from_be_bytes([m[2], m[3], m[4], m[5]])));
         let mut gone = Some(gone);
         let s = tokio::select! {
             biased;
@@ -292,7 +367,7 @@ async fn open_in_order(
         let Ok(s) = s else {
             return;
         };
-        tokio::spawn(send(s, m, gone));
+        tokio::spawn(send(s, m, gone, done));
     }
 }
 
@@ -308,7 +383,12 @@ async fn fired(gone: &mut Option<oneshot::Receiver<()>>) {
 }
 
 /// One message on its own stream, reset if `gone` fires before the viewer has it all.
-async fn send(mut s: quinn::SendStream, m: Bytes, mut gone: Option<oneshot::Receiver<()>>) {
+async fn send(
+    mut s: quinn::SendStream,
+    m: Bytes,
+    mut gone: Option<oneshot::Receiver<()>>,
+    done: Option<(mpsc::UnboundedSender<u32>, u32)>,
+) {
     let reset = fired(&mut gone);
     tokio::pin!(reset);
     let sent = tokio::select! {
@@ -325,7 +405,11 @@ async fn send(mut s: quinn::SendStream, m: Bytes, mut gone: Option<oneshot::Rece
         _ = &mut reset => {
             let _ = s.reset(VarInt::from_u32(0));
         }
-        _ = s.stopped() => {}
+        r = s.stopped() => {
+            if let (Ok(None), Some((d, f))) = (r, done) {
+                let _ = d.send(f);
+            }
+        }
     }
 }
 

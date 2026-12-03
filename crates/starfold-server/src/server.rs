@@ -1683,11 +1683,15 @@ fn handle_json(s: &AppState, c: &Arc<Client>, m: ClientMsg) {
             }
         }
         ClientMsg::Ack { epoch, frame } => {
+            crate::trace::emit(serde_json::json!({"e": "ackmsg", "c": c.id, "f": frame,
+                "at": crate::trace::wall_ms(), "via": "ws"}));
             if c.ack(Some(epoch), frame) {
                 s.hub.wake();
             }
         }
         ClientMsg::Keyframe { epoch } => {
+            crate::trace::emit(serde_json::json!({"e": "kfmsg", "c": c.id,
+                "at": crate::trace::wall_ms(), "via": "ws"}));
             if c.request_keyframe(Some(epoch)) {
                 s.hub.wake();
             }
