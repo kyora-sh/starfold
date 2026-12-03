@@ -2,14 +2,16 @@
 //! of their own, beside the WebSocket that keeps everything else (input, acks, keyframe
 //! requests, the clipboard, negotiation).
 //!
-//! A viewer sends `media,tcp` on its WebSocket and gets `{"t":"media-offer","tcp":<port>,
-//! "token":"<64 hex digits>"}` back, or `{"t":"media-offer"}` from a server without the
-//! listener. It connects to that port and sends the token, 64 bytes, within 5 s. A token is
-//! good once, for 10 s, for that viewer only, and the connection lasts no longer than the
-//! viewer's WebSocket. From then on every video and audio message the WebSocket would have
-//! carried comes on the connection as a 4-byte big-endian length and the message, and the
-//! WebSocket says `{"t":"media","on":"tcp"}`; when the connection ends the media goes back
-//! to the WebSocket, from a keyframe, with `{"t":"media","on":"ws"}`.
+//! A protocol 2 viewer sends `media,tcp` on its WebSocket and gets `{"t":"media-offer",
+//! "tcp":<port>,"token":"<64 hex digits>"}` back, or `{"t":"media-offer"}` from a server
+//! without the listener (and on protocol 1, whose frames carry no epoch to line them up with
+//! the hellos on the WebSocket). It connects to that port and sends the token, 64 bytes,
+//! within 5 s. A token is good once, for 10 s, for that viewer only, and the connection
+//! lasts no longer than the viewer's WebSocket. The WebSocket then says
+//! `{"t":"media","on":"tcp"}`, and every video and audio message from the next keyframe on
+//! comes on the connection as a 4-byte big-endian length and the message (without
+//! --framed's kind byte). When the connection ends the media goes back to the WebSocket,
+//! again from a keyframe, after `{"t":"media","on":"ws"}`.
 //!
 //! The connection is not encrypted and does not pass through a TLS proxy in front of the
 //! WebSocket: it is for loopback, a LAN or a tunnel.
@@ -22,7 +24,30 @@ use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufWriter};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
+
+/// Where a viewer's video and audio go.
+#[derive(Default)]
+pub enum Slot {
+    #[default]
+    Ws,
+    Tcp(Link),
+    /// Its WebSocket has ended: no media connection attaches any more.
+    Closed,
+}
+
+/// A live media connection as its viewer holds it: dropping it ends the connection at
+/// once, whatever it is writing, and what was queued for it with it.
+pub struct Link {
+    tx: mpsc::UnboundedSender<Bytes>,
+    _stop: oneshot::Sender<()>,
+}
+
+impl Link {
+    pub fn send(&self, b: Bytes) {
+        let _ = self.tx.send(b);
+    }
+}
 
 pub const TOKEN_LEN: usize = 64;
 const TOKEN_TTL: Duration = Duration::from_secs(10);
@@ -125,64 +150,77 @@ async fn connection(mut s: TcpStream, tcp: &Tcp, hub: &Hub) -> std::io::Result<(
     };
     s.set_nodelay(true)?;
     let (tx, rx) = mpsc::unbounded_channel::<Bytes>();
+    let (stop_tx, stop) = oneshot::channel();
     let ours = tx.downgrade();
-    *c.media.lock() = Some(tx);
-    if !hub.clients.lock().iter().any(|x| Arc::ptr_eq(x, &c)) {
-        c.media.lock().take();
-        return Err(std::io::Error::other("its viewer has gone"));
+    {
+        let _route = c.route.lock();
+        let mut m = c.media.lock();
+        if matches!(*m, Slot::Closed) {
+            return Err(std::io::Error::other("its viewer has gone"));
+        }
+        *m = Slot::Tcp(Link { tx, _stop: stop_tx });
+        switched(hub, &c, "tcp");
     }
     log::info!("client {} media on tcp", c.id);
-    c.send(Out::Text(r#"{"t":"media","on":"tcp"}"#.into()));
     let id = c.id;
     let weak = Arc::downgrade(&c);
     drop(c);
-    let r = pump(s, rx).await;
+    let r = pump(s, rx, stop).await;
     if let (Some(c), Some(ours)) = (weak.upgrade(), ours.upgrade()) {
+        let _route = c.route.lock();
         let mut m = c.media.lock();
-        if m.as_ref().is_some_and(|m| m.same_channel(&ours)) {
-            *m = None;
-            drop(m);
-            back_to_websocket(hub, &c);
+        if matches!(&*m, Slot::Tcp(l) if l.tx.same_channel(&ours)) {
+            *m = Slot::Ws;
+            switched(hub, &c, "ws");
         }
     }
     log::info!("client {id} media connection closed");
     r
 }
 
-/// Writes what the viewer's media sender queues until the sender is dropped (the viewer
-/// left, or another media connection took its place) or the peer closes.
-async fn pump(s: TcpStream, mut rx: mpsc::UnboundedReceiver<Bytes>) -> std::io::Result<()> {
+/// Writes what the viewer's link queues until the link is dropped (the viewer left, or
+/// another media connection took its place) or the peer closes.
+async fn pump(
+    s: TcpStream,
+    mut rx: mpsc::UnboundedReceiver<Bytes>,
+    stop: oneshot::Receiver<()>,
+) -> std::io::Result<()> {
     let (mut r, w) = s.into_split();
     let mut w = BufWriter::new(w);
-    let mut sink = [0u8; 256];
-    loop {
-        let m = tokio::select! {
-            m = rx.recv() => match m {
-                Some(m) => m,
-                None => break,
-            },
-            n = r.read(&mut sink) => match n {
-                Ok(0) | Err(_) => break,
-                Ok(_) => continue,
-            },
-        };
-        w.write_all(&(m.len() as u32).to_be_bytes()).await?;
-        w.write_all(&m).await?;
-        if rx.is_empty() {
-            w.flush().await?;
+    let write = async {
+        let mut sink = [0u8; 256];
+        loop {
+            let m = tokio::select! {
+                m = rx.recv() => match m {
+                    Some(m) => m,
+                    None => return Ok(()),
+                },
+                n = r.read(&mut sink) => match n {
+                    Ok(0) | Err(_) => return Ok(()),
+                    Ok(_) => continue,
+                },
+            };
+            w.write_all(&(m.len() as u32).to_be_bytes()).await?;
+            w.write_all(&m).await?;
+            if rx.is_empty() {
+                w.flush().await?;
+            }
         }
+    };
+    tokio::select! {
+        r = write => r,
+        _ = stop => Ok(()),
     }
-    let _ = w.shutdown().await;
-    Ok(())
 }
 
-/// Frames that were on the closed connection are lost: the viewer starts over from a
-/// keyframe on its WebSocket.
-fn back_to_websocket(hub: &Hub, c: &Client) {
+/// Called with the viewer's route locked, which [`crate::video`] holds while it sends a
+/// frame's stripes, so no frame is split between the two paths: the viewer starts over
+/// from a keyframe on the new one, and frames in flight on the old one no longer count.
+fn switched(hub: &Hub, c: &Client, on: &str) {
     c.inflight.lock().clear();
     c.started.store(false, Ordering::Relaxed);
     c.needs_keyframe.store(true, Ordering::Relaxed);
-    c.send(Out::Text(r#"{"t":"media","on":"ws"}"#.into()));
+    c.send(Out::Text(format!(r#"{{"t":"media","on":"{on}"}}"#)));
     hub.wake();
 }
 

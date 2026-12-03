@@ -1327,7 +1327,10 @@ fn route_stats(c: &Client) -> serde_json::Value {
         "implementation": r.choice.and_then(|c| c.implementation),
         "epoch": r.epoch,
         "phase": phase,
-        "media": if c.media.lock().is_some() { "tcp" } else { "ws" },
+        "media": match *c.media.lock() {
+            crate::media::Slot::Tcp(_) => "tcp",
+            _ => "ws",
+        },
     })
 }
 
@@ -1500,6 +1503,7 @@ async fn handle_socket(socket: WebSocket, s: AppState) {
         let msg = tokio::select! {
             biased;
             sent = &mut closed_rx => {
+                *client.media.lock() = crate::media::Slot::Closed;
                 if sent.is_ok() {
                     let _ = tokio::time::timeout(CLOSE_GRACE, async {
                         while let Some(Ok(m)) = stream.next().await {
@@ -1545,7 +1549,7 @@ async fn handle_socket(socket: WebSocket, s: AppState) {
         }
     }
     pinger.abort();
-    client.media.lock().take();
+    *client.media.lock() = crate::media::Slot::Closed;
     if let Some(e) = refused {
         log::warn!("client {}: {e}; closing", client.id);
         let _ = close_tx.send(e);
@@ -1735,8 +1739,9 @@ fn handle_text(s: &AppState, c: &Arc<Client>, t: &str, rtts: &mut std::collectio
             }
         }
         "media" => {
+            let v2 = c.route.lock().proto == Proto::V2;
             let offer = match (&s.media_tcp, rest) {
-                (Some(tcp), "tcp") => tcp.offer(c),
+                (Some(tcp), "tcp") if v2 => tcp.offer(c),
                 _ => r#"{"t":"media-offer"}"#.into(),
             };
             c.send(Out::Text(offer));
@@ -2638,26 +2643,54 @@ mod tests {
             (hub, port, mport, vec![media, http])
         }
 
-        async fn viewer(port: u16) -> Viewer {
+        /// A viewer with its hello read, on protocol 2 (a JSON message first) unless `v1`.
+        async fn viewer_on(port: u16, v1: bool) -> Viewer {
             let sock = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
             let (mut ws, _) =
                 tokio_tungstenite::client_async(format!("ws://127.0.0.1:{port}/ws"), sock)
                     .await
                     .unwrap();
             assert!(matches!(raw(&mut ws).await, Ws::Text(_)), "the hello first");
+            let first = if v1 { "v,1" } else { "{}" };
+            ws.send(Ws::Text(first.into())).await.unwrap();
             ws
+        }
+
+        async fn viewer(port: u16) -> Viewer {
+            viewer_on(port, false).await
         }
 
         /// The next message that is not a ping or a hello.
         async fn next(ws: &mut Viewer) -> Ws {
-            loop {
-                let m = raw(ws).await;
-                match &m {
-                    Ws::Text(t) if t.starts_with(r#"{"t":"ping""#) => {}
-                    Ws::Text(t) if t.starts_with(r#"{"t":"hello""#) => {}
-                    _ => return m,
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let m = raw(ws).await;
+                    match &m {
+                        Ws::Text(t) if t.starts_with(r#"{"t":"ping""#) => {}
+                        Ws::Text(t) if t.starts_with(r#"{"t":"hello""#) => {}
+                        _ => return m,
+                    }
                 }
-            }
+            })
+            .await
+            .expect("nothing but pings within 5 s")
+        }
+
+        /// What a frame sent on the old path leaves behind, for a switch to clear.
+        fn mid_stream(c: &Client) {
+            c.started.store(true, Ordering::Relaxed);
+            c.needs_keyframe.store(false, Ordering::Relaxed);
+            c.inflight.lock().push_back(crate::hub::Inflight {
+                id: 1,
+                sent: Instant::now(),
+                bytes: 10,
+            });
+        }
+
+        fn starts_over(c: &Client) {
+            assert!(!c.started.load(Ordering::Relaxed));
+            assert!(c.needs_keyframe.load(Ordering::Relaxed));
+            assert!(c.inflight.lock().is_empty());
         }
 
         async fn text(ws: &mut Viewer) -> serde_json::Value {
@@ -2745,14 +2778,16 @@ mod tests {
         async fn a_closed_media_connection_sends_media_back_to_the_websocket() {
             let (hub, port, mport, tasks) = server().await;
             let mut ws = viewer(port).await;
+            let c = hub.clients.lock()[0].clone();
+            mid_stream(&c);
             let (media, _) = open(&mut ws, mport, None).await;
             assert_eq!(text(&mut ws).await["on"], "tcp");
-            let stats = route_stats(&hub.clients.lock()[0]);
-            assert_eq!(stats["media"], "tcp");
+            starts_over(&c);
+            assert_eq!(route_stats(&c)["media"], "tcp");
+            mid_stream(&c);
             drop(media);
             assert_eq!(text(&mut ws).await["on"], "ws");
-            let c = hub.clients.lock()[0].clone();
-            assert!(c.needs_keyframe.load(Ordering::Relaxed));
+            starts_over(&c);
             assert_eq!(route_stats(&c)["media"], "ws");
             c.send_media(Bytes::from_static(&[0x05, 2]));
             assert_eq!(
@@ -2774,7 +2809,7 @@ mod tests {
             short.write_all(b"0123").await.unwrap();
             short.shutdown().await.unwrap();
             closed(&mut short).await;
-            assert!(hub.clients.lock()[0].media.lock().is_none());
+            assert_eq!(route_stats(&hub.clients.lock()[0])["media"], "ws");
             let (mut ok, offer) = open(&mut ws, mport, None).await;
             assert_eq!(text(&mut ws).await["on"], "tcp");
             let token = offer["token"].as_str().unwrap().as_bytes().to_vec();
@@ -2801,6 +2836,71 @@ mod tests {
             ws.close(None).await.unwrap();
             gone(&hub).await;
             server.abort();
+        }
+
+        #[tokio::test]
+        async fn a_protocol_1_viewer_gets_no_offer() {
+            let (hub, port, _, tasks) = server().await;
+            let mut ws = viewer_on(port, true).await;
+            ws.send(Ws::Text("media,tcp".into())).await.unwrap();
+            assert_eq!(text(&mut ws).await, serde_json::json!({"t": "media-offer"}));
+            ws.close(None).await.unwrap();
+            gone(&hub).await;
+            tasks.iter().for_each(|t| t.abort());
+        }
+
+        #[tokio::test]
+        async fn a_token_used_after_its_websocket_ended_gets_nothing() {
+            let (hub, port, mport, tasks) = server().await;
+            let mut ws = viewer(port).await;
+            ws.send(Ws::Text("media,tcp".into())).await.unwrap();
+            let offer = text(&mut ws).await;
+            let held = hub.clients.lock()[0].clone();
+            ws.close(None).await.unwrap();
+            gone(&hub).await;
+            let mut late = TcpStream::connect(("127.0.0.1", mport)).await.unwrap();
+            late.write_all(offer["token"].as_str().unwrap().as_bytes())
+                .await
+                .unwrap();
+            closed(&mut late).await;
+            assert_eq!(route_stats(&held)["media"], "ws");
+            assert!(matches!(*held.media.lock(), crate::media::Slot::Closed));
+            tasks.iter().for_each(|t| t.abort());
+        }
+
+        #[tokio::test]
+        async fn a_stalled_media_connection_ends_with_its_websocket() {
+            let (hub, port, mport, tasks) = server().await;
+            let mut ws = viewer(port).await;
+            let (mut media, _) = open(&mut ws, mport, None).await;
+            assert_eq!(text(&mut ws).await["on"], "tcp");
+            let big = Bytes::from(vec![0x05u8; 8 << 20]);
+            for _ in 0..8 {
+                hub.clients.lock()[0].send_media(big.clone());
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            ws.close(None).await.unwrap();
+            gone(&hub).await;
+            let mut got = 0usize;
+            let mut b = vec![0u8; 1 << 20];
+            let drained = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    match media.read(&mut b).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => got += n,
+                    }
+                }
+            })
+            .await;
+            assert!(
+                drained.is_ok(),
+                "the media connection outlived its WebSocket"
+            );
+            assert!(
+                got < 64 << 20,
+                "got all {got} bytes queued: nothing was dropped"
+            );
+            tasks.iter().for_each(|t| t.abort());
         }
     }
 

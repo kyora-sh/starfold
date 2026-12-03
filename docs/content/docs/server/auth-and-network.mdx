@@ -68,3 +68,13 @@ curl -u ":$STARFOLD_PASSWORD" --unix-socket /run/sf/view/s http://localhost/stat
 ```
 
 The repository README's section on the unix socket lists every check and what is not claimed.
+
+## Media on its own TCP connection
+
+`--listen-media-tcp HOST:PORT` (off by default) lets a viewer receive its video and audio on a
+plain TCP connection beside its WebSocket, which keeps input, acks, the clipboard and codec
+negotiation. A viewer gets a one-time token on its logged-in WebSocket and opens the
+connection with it; the token works once, within 10 s, for that viewer, and the connection
+ends with the WebSocket. The connection is not encrypted and does not go through a TLS proxy
+in front of the WebSocket: use it on loopback, a LAN or a tunnel. The repository README's
+section on it describes the messages.

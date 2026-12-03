@@ -668,14 +668,15 @@ acks, keyframe requests, the clipboard and codec negotiation stay on the WebSock
 off by default. The connection is not encrypted and does not go through a TLS proxy in
 front of the WebSocket, so use it on loopback, a LAN or a tunnel.
 
-A viewer sends `media,tcp` on its WebSocket and gets
+A protocol 2 viewer sends `media,tcp` on its WebSocket and gets
 `{"t":"media-offer","tcp":PORT,"token":"…"}` with a token of 64 hex digits, or
-`{"t":"media-offer"}` from a server without the listener. It connects to `PORT` on the same host and sends the 64 bytes of the token within
-5 s. A token works once, within 10 s, for that viewer, and the connection ends with the
-viewer's WebSocket. Every video and audio message then arrives on the connection as a 4-byte
-big-endian length followed by the message the WebSocket would have carried, and the
-WebSocket says `{"t":"media","on":"tcp"}`. When the connection closes, the media comes back
-on the WebSocket from a keyframe, with `{"t":"media","on":"ws"}`. `/stats` names each
+`{"t":"media-offer"}` from a server without the listener (and on protocol 1). It connects to
+`PORT` on the same host and sends the 64 bytes of the token within 5 s. A token works once,
+within 10 s, for that viewer, and the connection ends with the viewer's WebSocket. The
+WebSocket then says `{"t":"media","on":"tcp"}`, and from the next keyframe every video and
+audio message arrives on the connection as a 4-byte big-endian length followed by the
+message (without `--framed`'s kind byte). When the connection closes, the media comes back
+on the WebSocket from a keyframe, after `{"t":"media","on":"ws"}`. `/stats` names each
 viewer's media connection (`"media": "tcp"` or `"ws"`).
 
 ### macOS
