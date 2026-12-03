@@ -113,6 +113,8 @@ pub struct Client {
     pub slow: AtomicBool,
     /// Where its video and audio go (media.rs). Locked after `route` when both are.
     pub media: Mutex<crate::media::Slot>,
+    /// Counts its media offers, so only a connection with the latest one attaches.
+    pub media_offer: AtomicU64,
 }
 
 /// Send->ack delay tracking: `base` is the (slowly expiring) minimum, the excess over
@@ -134,11 +136,13 @@ impl Client {
         let _ = self.tx.send(m);
     }
 
-    /// Video or audio: on its media connection if it has one, else on its WebSocket.
+    /// Video or audio: on its media connection if it has one, else on its WebSocket, and
+    /// nowhere once that has ended.
     pub fn send_media(&self, b: Bytes) {
         match &*self.media.lock() {
             crate::media::Slot::Tcp(l) => l.send(b),
-            _ => self.send(Out::Bin(b)),
+            crate::media::Slot::Ws => self.send(Out::Bin(b)),
+            crate::media::Slot::Closed => {}
         }
     }
 
@@ -599,6 +603,7 @@ impl Hub {
             hz: AtomicU32::new(0),
             slow: AtomicBool::new(false),
             media: Mutex::new(Default::default()),
+            media_offer: AtomicU64::new(0),
         });
         let mut clients = self.clients.lock();
         if self.closing.load(Ordering::Relaxed) {

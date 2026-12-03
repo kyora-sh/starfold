@@ -673,7 +673,8 @@ said yet) and gets `{"t":"media-offer","tcp":PORT,"token":"…"}` with a token o
 digits, or `{"t":"media-offer"}` from a server without the listener and on protocol 1. It
 connects to `PORT` on the same host and sends the 64 bytes of the token within 5 s. A token
 works once, within 10 s, for that viewer, and the connection ends with the viewer's
-WebSocket; a second connection replaces the first, which the server closes.
+WebSocket. A connection with the token of a newer offer replaces the one before it, which
+the server closes; one with the token of an older offer is refused.
 
 On the switch the WebSocket says `{"t":"media","on":"tcp"}`, after whatever media it had
 queued, and audio at once and video from a keyframe arrive on the connection, each message
