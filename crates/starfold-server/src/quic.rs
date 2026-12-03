@@ -756,8 +756,14 @@ mod tests {
     #[tokio::test]
     async fn the_listener_takes_the_tcp_listeners_address_and_number_and_needs_one() {
         let hub = Hub::new();
-        let tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let at = tcp.local_addr().unwrap();
+        let (_tcp, at) = loop {
+            let free = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            let at = free.local_addr().unwrap();
+            drop(free);
+            if let Ok(tcp) = std::net::TcpListener::bind(at) {
+                break (tcp, at);
+            }
+        };
         let q = start(Place::BesideTcp, Some(at), &hub).await.unwrap();
         assert_eq!(
             q.endpoint.local_addr().unwrap(),
@@ -765,7 +771,8 @@ mod tests {
             "loopback stays loopback"
         );
         assert!(start(Place::BesideTcp, None, &hub).await.is_none());
-        assert!(start(Place::Off, Some(at), &hub).await.is_none());
+        let anywhere = "127.0.0.1:0".parse().unwrap();
+        assert!(start(Place::Off, Some(anywhere), &hub).await.is_none());
         let unix_only = start(Place::At("127.0.0.1:0".into()), None, &hub).await;
         assert!(unix_only
             .unwrap()
@@ -805,9 +812,9 @@ mod tests {
             .collect()
     }
 
-    async fn reply(s: &tokio::net::UdpSocket) -> Option<Vec<u8>> {
+    async fn reply(s: &tokio::net::UdpSocket, within: Duration) -> Option<Vec<u8>> {
         let mut b = vec![0; 2048];
-        let n = tokio::time::timeout(Duration::from_millis(300), s.recv(&mut b))
+        let n = tokio::time::timeout(within, s.recv(&mut b))
             .await
             .ok()?
             .unwrap();
@@ -830,7 +837,8 @@ mod tests {
                     d[1..5].copy_from_slice(&1u32.to_be_bytes());
                 }
                 s.send(&d).await.unwrap();
-                assert_eq!(reply(&s).await, None, "{n} bytes, first {first:#x}");
+                let quiet = reply(&s, Duration::from_millis(300)).await;
+                assert_eq!(quiet, None, "{n} bytes, first {first:#x}");
             }
         }
         let mut unknown = vec![0u8; 1200];
@@ -839,9 +847,12 @@ mod tests {
         unknown[5] = 8;
         unknown[14] = 8;
         s.send(&unknown[..1199]).await.unwrap();
-        assert_eq!(reply(&s).await, None, "a short packet of another version");
+        let quiet = reply(&s, Duration::from_millis(300)).await;
+        assert_eq!(quiet, None, "a short packet of another version");
         s.send(&unknown).await.unwrap();
-        let vn = reply(&s).await.expect("version negotiation");
+        let vn = reply(&s, Duration::from_secs(5))
+            .await
+            .expect("version negotiation");
         assert_eq!(vn[1..5], [0, 0, 0, 0]);
         assert!(vn.len() < 64, "{} bytes", vn.len());
     }
@@ -855,33 +866,44 @@ mod tests {
         let server = q.endpoint.local_addr().unwrap();
         let front = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let back = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        back.connect(server).await.unwrap();
         let port = front.local_addr().unwrap().port();
         let cert = q.cert.lock().sha256.clone();
         let client = tokio::spawn(async move {
             let _ = receiver::connect(port, &cert, &[b'0'; TOKEN_LEN], 1).await;
         });
-        let (mut sent, mut got, mut kinds) = (0, 0, Vec::new());
+        let (mut sent, mut packets, mut got, mut replies) = (0, 0, 0, Vec::new());
         let (mut b, mut r) = (vec![0; 2048], vec![0; 2048]);
-        let until = tokio::time::Instant::now() + Duration::from_secs(3);
+        let mut until = tokio::time::Instant::now() + Duration::from_secs(3);
+        let mut forwarding = true;
         loop {
             tokio::select! {
-                _ = tokio::time::sleep_until(until) => break,
-                n = front.recv_from(&mut b) => {
+                _ = tokio::time::sleep_until(until) => match forwarding {
+                    true => {
+                        forwarding = false;
+                        client.abort();
+                        until = tokio::time::Instant::now() + Duration::from_millis(500);
+                    }
+                    false => break,
+                },
+                n = front.recv_from(&mut b), if forwarding => {
                     let (n, _) = n.unwrap();
                     sent += n;
-                    back.send_to(&b[..n], server).await.unwrap();
+                    packets += 1;
+                    back.send(&b[..n]).await.unwrap();
                 }
                 n = back.recv(&mut r) => {
                     let n = n.unwrap();
                     got += n;
-                    kinds.push(r[0] & 0xf0);
+                    replies.push(r[..n.min(5)].to_vec());
                 }
             }
         }
-        client.abort();
         assert!(sent >= 1200, "{sent}");
-        assert!(!kinds.is_empty());
-        assert!(kinds.iter().all(|k| *k == 0xf0), "only Retry: {kinds:x?}");
+        assert!(!replies.is_empty());
+        assert!(replies.len() <= packets, "{} for {packets}", replies.len());
+        let retry = |p: &Vec<u8>| p.len() == 5 && p[0] & 0xf0 == 0xf0 && p[1..5] == [0, 0, 0, 1];
+        assert!(replies.iter().all(retry), "only Retry: {replies:x?}");
         assert!(got * 5 < sent, "{got} bytes back for {sent}");
     }
 

@@ -713,10 +713,10 @@ it was all along, so nothing waits for it. `bench/nclient.py` gives QUIC 1.5 s t
 handshake, then keeps the WebSocket for the session and reports the transport it ended on.
 The browser client does not use QUIC yet.
 
-Before a viewer's token the UDP port sends only what QUIC requires, and never more than it
-was sent: a Retry to a first Initial, so a forged source address gets one packet several
-times smaller than the one that asked; the handshake only to an address that answered the
-Retry; a version negotiation to a full-size packet of an unknown version; a stateless reset,
+Before a viewer's token the UDP port sends only what QUIC requires, and to an address that
+has not answered it, never more than it was sent: a Retry to a first Initial, so a forged
+source address gets one packet several times smaller than the one that asked; the handshake
+only to an address that answered the Retry, which a forged one can't; a version negotiation to a full-size packet of an unknown version; a stateless reset,
 smaller than its cause, to a packet for a connection that has ended; nothing to anything
 else. The certificate names no one, and a connection without a valid token is closed with
 no reason and no data. A token comes only from a WebSocket that passed the host, origin and
