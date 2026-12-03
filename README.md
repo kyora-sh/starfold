@@ -668,15 +668,20 @@ acks, keyframe requests, the clipboard and codec negotiation stay on the WebSock
 off by default. The connection is not encrypted and does not go through a TLS proxy in
 front of the WebSocket, so use it on loopback, a LAN or a tunnel.
 
-A protocol 2 viewer sends `media,tcp` on its WebSocket and gets
-`{"t":"media-offer","tcp":PORT,"token":"…"}` with a token of 64 hex digits, or
-`{"t":"media-offer"}` from a server without the listener (and on protocol 1). It connects to
-`PORT` on the same host and sends the 64 bytes of the token within 5 s. A token works once,
-within 10 s, for that viewer, and the connection ends with the viewer's WebSocket. The
-WebSocket then says `{"t":"media","on":"tcp"}`, and from the next keyframe every video and
-audio message arrives on the connection as a 4-byte big-endian length followed by the
-message (without `--framed`'s kind byte). When the connection closes, the media comes back
-on the WebSocket from a keyframe, after `{"t":"media","on":"ws"}`. `/stats` names each
+A viewer sends `media,tcp` on its WebSocket (which makes it a protocol 2 viewer if it hasn't
+said yet) and gets `{"t":"media-offer","tcp":PORT,"token":"…"}` with a token of 64 hex
+digits, or `{"t":"media-offer"}` from a server without the listener and on protocol 1. It
+connects to `PORT` on the same host and sends the 64 bytes of the token within 5 s. A token
+works once, within 10 s, for that viewer, and the connection ends with the viewer's
+WebSocket; a second connection replaces the first, which the server closes.
+
+On the switch the WebSocket says `{"t":"media","on":"tcp"}`, after whatever media it had
+queued, and audio at once and video from a keyframe arrive on the connection, each message
+as a 4-byte big-endian length followed by the message (without `--framed`'s kind byte). The
+two connections race, so a viewer takes media from the WebSocket until it reads that notice,
+holding what the connection brings meanwhile, and from the connection only after it. When
+the connection closes, the WebSocket says `{"t":"media","on":"ws"}` and media resumes on it
+after that, video again from a keyframe; nothing more from the old connection counts. `/stats` names each
 viewer's media connection (`"media": "tcp"` or `"ws"`).
 
 ### macOS

@@ -1739,6 +1739,7 @@ fn handle_text(s: &AppState, c: &Arc<Client>, t: &str, rtts: &mut std::collectio
             }
         }
         "media" => {
+            c.speaks_v2();
             let v2 = c.route.lock().proto == Proto::V2;
             let offer = match (&s.media_tcp, rest) {
                 (Some(tcp), "tcp") if v2 => tcp.offer(c),
@@ -2643,21 +2644,23 @@ mod tests {
             (hub, port, mport, vec![media, http])
         }
 
-        /// A viewer with its hello read, on protocol 2 (a JSON message first) unless `v1`.
-        async fn viewer_on(port: u16, v1: bool) -> Viewer {
+        /// A viewer with its hello read that has sent `first`, if any.
+        async fn viewer_on(port: u16, first: Option<&str>) -> Viewer {
             let sock = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
             let (mut ws, _) =
                 tokio_tungstenite::client_async(format!("ws://127.0.0.1:{port}/ws"), sock)
                     .await
                     .unwrap();
             assert!(matches!(raw(&mut ws).await, Ws::Text(_)), "the hello first");
-            let first = if v1 { "v,1" } else { "{}" };
-            ws.send(Ws::Text(first.into())).await.unwrap();
+            if let Some(first) = first {
+                ws.send(Ws::Text(first.into())).await.unwrap();
+            }
             ws
         }
 
+        /// A protocol 2 viewer: a JSON message first.
         async fn viewer(port: u16) -> Viewer {
-            viewer_on(port, false).await
+            viewer_on(port, Some("{}")).await
         }
 
         /// The next message that is not a ping or a hello.
@@ -2841,10 +2844,25 @@ mod tests {
         #[tokio::test]
         async fn a_protocol_1_viewer_gets_no_offer() {
             let (hub, port, _, tasks) = server().await;
-            let mut ws = viewer_on(port, true).await;
+            let mut ws = viewer_on(port, Some("v,1")).await;
             ws.send(Ws::Text("media,tcp".into())).await.unwrap();
             assert_eq!(text(&mut ws).await, serde_json::json!({"t": "media-offer"}));
             ws.close(None).await.unwrap();
+            gone(&hub).await;
+            tasks.iter().for_each(|t| t.abort());
+        }
+
+        #[tokio::test]
+        async fn asking_first_makes_a_protocol_2_viewer() {
+            let (hub, port, mport, tasks) = server().await;
+            let mut ws = viewer_on(port, None).await;
+            let (mut media, _) = open(&mut ws, mport, None).await;
+            assert_eq!(text(&mut ws).await["on"], "tcp");
+            assert_eq!(hub.clients.lock()[0].route.lock().proto, Proto::V2);
+            hub.clients.lock()[0].send_media(Bytes::from_static(&[0x02, 4]));
+            assert_eq!(read_media(&mut media).await, Bytes::from_static(&[0x02, 4]));
+            ws.close(None).await.unwrap();
+            closed(&mut media).await;
             gone(&hub).await;
             tasks.iter().for_each(|t| t.abort());
         }
