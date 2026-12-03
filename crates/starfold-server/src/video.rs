@@ -1856,6 +1856,7 @@ fn flow_ok(clients: &[Arc<Client>], interval_ms: f64) -> bool {
     for c in clients {
         let (n, age) = c.backlog();
         if n == 0 {
+            crate::trace::gate(c, false, "", n, age);
             continue;
         }
         let rtt = match c.min_rtt_ms.load(Ordering::Relaxed) {
@@ -1879,7 +1880,10 @@ fn flow_ok(clients: &[Arc<Client>], interval_ms: f64) -> bool {
             c.started.store(false, Ordering::Relaxed);
             continue;
         }
-        if n >= max_n || age > max_age {
+        let refused = n >= max_n || age > max_age;
+        let cause = if n >= max_n { "count" } else { "age" };
+        crate::trace::gate(c, refused, cause, n, age);
+        if refused {
             return false;
         }
     }

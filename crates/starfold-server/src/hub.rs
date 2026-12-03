@@ -155,6 +155,12 @@ impl Client {
             if wrapping_le(f.id, id) {
                 retired = true;
                 acked += f.bytes;
+                crate::trace::emit(|| {
+                    let now = crate::trace::wall_ms();
+                    let sent = now - f.sent.elapsed().as_secs_f64() * 1000.0;
+                    serde_json::json!({"e": "ack", "c": self.id, "f": f.id,
+                        "sent": sent, "at": now, "own": f.id == id})
+                });
                 if f.id == id {
                     sample = Some(f.sent.elapsed().as_secs_f64() * 1000.0);
                 }
@@ -616,6 +622,7 @@ impl Hub {
 
     pub fn remove_client(&self, id: u64) {
         self.clients.lock().retain(|c| c.id != id);
+        crate::trace::gone(id);
         self.replan();
     }
 

@@ -21,6 +21,10 @@
 //! keyframe is sent, every stream still unacknowledged for that stripe, or from an older
 //! epoch, is reset: the keyframe replaces it, so a retransmission never delays it.
 //!
+//! The server paces these connections with BBR rather than quinn's default, loss-based
+//! controller: on a lossy link a loss-based window shrinks at every lost packet and holds
+//! the frame rate down, where BBR follows the measured bandwidth and round-trip time.
+//!
 //! The certificate is self-signed, made at startup and again on the first offer after it
 //! is 6 days old, valid for 13 days from the start of the day it was made in (WebTransport
 //! accepts a pinned certificate for at most 14). Open connections keep theirs; a viewer
@@ -112,7 +116,8 @@ fn make(now: SystemTime) -> io::Result<(quinn::ServerConfig, Cert)> {
         .stream_receive_window(VarInt::from_u32(TOKEN_WINDOW))
         .receive_window(VarInt::from_u32(TOKEN_WINDOW))
         .datagram_receive_buffer_size(None)
-        .keep_alive_interval(Some(Duration::from_secs(5)));
+        .keep_alive_interval(Some(Duration::from_secs(5)))
+        .congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
     config.transport_config(Arc::new(transport));
     Ok((config, Cert { sha256, made: now }))
 }
@@ -591,6 +596,25 @@ mod tests {
         c.send_media(Bytes::from_static(&[0x05, 2]));
         assert_eq!(new.next().await.unwrap(), Bytes::from_static(&[0x05, 2]));
         serving.abort();
+    }
+
+    #[tokio::test]
+    async fn media_connections_use_bbr() {
+        let q = Quic::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let accepting = {
+            let q = q.clone();
+            tokio::spawn(async move { q.endpoint.accept().await.unwrap().await.unwrap() })
+        };
+        let cert = q.cert.lock().sha256.clone();
+        let _r = receiver::connect(q.port, &cert, &[b'0'; TOKEN_LEN], 1)
+            .await
+            .unwrap();
+        let conn = accepting.await.unwrap();
+        assert!(conn
+            .congestion_state()
+            .into_any()
+            .downcast::<quinn::congestion::Bbr>()
+            .is_ok());
     }
 
     #[tokio::test]
