@@ -13,17 +13,31 @@
 //! smaller than the one it sent), the handshake to an address that answered it, a
 //! version negotiation to a full-size Initial of a version it does not speak, and a
 //! stateless reset, smaller than its cause, to a packet for a connection it no longer
-//! has. Its certificate names no one, and a connection refused closes with code 1 and no
-//! reason.
+//! has; on ALPN `h3`, also its HTTP/3 settings and the 200 below. Its certificate names no
+//! one, and a connection refused closes with code 1 and no reason, also when HTTP/3 itself
+//! gives up on it.
 //!
 //! A protocol 2 viewer sends `media,quic` on its WebSocket and gets
 //! `{"t":"media-offer","quic":<port>,"token":"<64 hex digits>","cert":"<64 hex digits>"}`,
 //! or `{"t":"media-offer"}` from a server without the listener. It connects to that UDP
 //! port with ALPN `starfold-media`, accepts the server's certificate only if its SHA-256
 //! is `cert`, opens one unidirectional stream, sends the token on it and ends the stream,
-//! within 5 s. That stream is all the server takes from the viewer: no datagrams, no
-//! other stream. The token follows the same rules as on TCP (media.rs), and so do the
-//! switch notices on the WebSocket, with `"on":"quic"`.
+//! within 5 s. That stream is all the server reads from the viewer. A browser needs room
+//! for three streams and for datagrams from the handshake on, so a viewer may open two
+//! more streams, never read, within the 1 KiB it may send in all, and up to 1200 bytes of
+//! datagrams are held, never read, and dropped. The token follows the same rules as on TCP
+//! (media.rs), and so do the switch notices on the WebSocket, with `"on":"quic"`.
+//!
+//! A browser reaches the same port through WebTransport: ALPN `h3`, its HTTP/3 settings,
+//! then one extended CONNECT with `:protocol` `webtransport` and `:path` `/media`; the
+//! server answers 200, and the browser's first unidirectional stream of that session
+//! carries the token, under the same rules and the same 5 s. Before the token the server
+//! sends only its HTTP/3 settings and that 200. Any other request, a client without
+//! WebTransport in its settings, or a wrong token, and the connection closes with code 1
+//! and no reason. Each stream the server opens then starts with the WebTransport stream
+//! header, and each video stream ends with 4 more bytes: a big-endian count of the video
+//! messages of that stripe sent before it on this connection, since a browser does not
+//! see stream ids. A browser takes a stripe's video in that order, and a keyframe at once.
 //!
 //! The server then opens unidirectional streams towards the viewer:
 //! - each video message (a stripe of a frame) on a stream of its own, which ends with it;
@@ -58,6 +72,16 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::{mpsc, oneshot};
 
 pub const ALPN: &[u8] = b"starfold-media";
+/// A browser's WebTransport session.
+pub const H3: &[u8] = b"h3";
+const PATH: &str = "/media";
+/// The streams a viewer may open before the server knows its ALPN: a browser refuses a
+/// handshake with room for fewer than its HTTP/3 control and two QPACK streams. The server
+/// reads only the first on `starfold-media`.
+const FIRST_UNI: u32 = 3;
+/// A browser's control stream, its two QPACK streams, and the token's stream.
+const H3_UNI: u32 = 4;
+const DATAGRAM_ROOM: usize = 1200;
 const AUDIO: u8 = 0x02;
 const DAY: u64 = 86_400;
 const VALID_DAYS: u64 = 13;
@@ -120,17 +144,17 @@ fn make(now: SystemTime) -> io::Result<(quinn::ServerConfig, Cert)> {
         .with_no_client_auth()
         .with_single_cert(vec![der], key.into())
         .map_err(io::Error::other)?;
-    tls.alpn_protocols = vec![ALPN.to_vec()];
+    tls.alpn_protocols = vec![ALPN.to_vec(), H3.to_vec()];
     let crypto =
         quinn::crypto::rustls::QuicServerConfig::try_from(tls).map_err(io::Error::other)?;
     let mut config = quinn::ServerConfig::with_crypto(Arc::new(crypto));
     let mut transport = quinn::TransportConfig::default();
     transport
         .max_concurrent_bidi_streams(VarInt::from_u32(0))
-        .max_concurrent_uni_streams(VarInt::from_u32(1))
+        .max_concurrent_uni_streams(VarInt::from_u32(FIRST_UNI))
         .stream_receive_window(VarInt::from_u32(TOKEN_WINDOW))
         .receive_window(VarInt::from_u32(TOKEN_WINDOW))
-        .datagram_receive_buffer_size(None)
+        .datagram_receive_buffer_size(Some(DATAGRAM_ROOM))
         .keep_alive_interval(Some(Duration::from_secs(5)))
         .congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
     config.transport_config(Arc::new(transport));
@@ -255,6 +279,13 @@ async fn connection(incoming: quinn::Incoming, q: &Quic, hub: &Hub) -> io::Resul
         .await
         .map_err(late)?
         .map_err(io::Error::other)?;
+    let alpn = conn
+        .handshake_data()
+        .and_then(|h| h.downcast::<quinn::crypto::rustls::HandshakeData>().ok())
+        .and_then(|h| h.protocol);
+    if alpn.as_deref() == Some(H3) {
+        return webtransport(conn, by, q, hub).await;
+    }
     let token = tokio::time::timeout_at(by, async {
         let mut r = conn.accept_uni().await.map_err(io::Error::other)?;
         conn.set_max_concurrent_uni_streams(VarInt::from_u32(0));
@@ -279,9 +310,191 @@ async fn connection(incoming: quinn::Incoming, q: &Quic, hub: &Hub) -> io::Resul
         return Err(io::Error::other("refused: not a token handed out"));
     };
     let closing = conn.clone();
-    let r = carry(hub, c, offer, Slot::Quic, |rx, stop| pump(conn, rx, stop)).await;
+    let r = carry(hub, c, offer, Slot::Quic, |rx, stop| {
+        pump(conn, rx, stop, None)
+    })
+    .await;
     closing.close(VarInt::from_u32(0), b"");
     r
+}
+
+/// Closes `conn` as a refusal: code 1, no reason. Done before any HTTP/3 state is dropped,
+/// whose own close would carry a reason.
+fn refuse(conn: &quinn::Connection, why: impl Into<String>) -> io::Error {
+    conn.close(VarInt::from_u32(1), b"");
+    io::Error::other(why.into())
+}
+
+/// `f` by `by`, or the connection refused.
+async fn by_or_refuse<T, E: std::fmt::Display>(
+    conn: &quinn::Connection,
+    by: tokio::time::Instant,
+    f: impl std::future::Future<Output = Result<T, E>>,
+) -> io::Result<T> {
+    match tokio::time::timeout_at(by, f).await {
+        Ok(Ok(t)) => Ok(t),
+        Ok(Err(e)) => Err(refuse(conn, e.to_string())),
+        Err(_) => Err(refuse(conn, "no token within 5 s")),
+    }
+}
+
+/// A browser's media connection: HTTP/3, the WebTransport session at `/media` and, on the
+/// first stream the browser opens in it, the token.
+async fn webtransport(
+    conn: quinn::Connection,
+    by: tokio::time::Instant,
+    q: &Quic,
+    hub: &Hub,
+) -> io::Result<()> {
+    use h3::ConnectionState;
+    use tokio::io::AsyncReadExt;
+    conn.set_max_concurrent_bi_streams(VarInt::from_u32(1));
+    conn.set_max_concurrent_uni_streams(VarInt::from_u32(H3_UNI));
+    let mut h3: h3::server::Connection<Quiet<h3_quinn::Connection>, Bytes> = by_or_refuse(
+        &conn,
+        by,
+        h3::server::builder()
+            .enable_webtransport(true)
+            .enable_extended_connect(true)
+            .enable_datagram(true)
+            .max_webtransport_sessions(1)
+            .send_grease(false)
+            .build(Quiet(h3_quinn::Connection::new(conn.clone()))),
+    )
+    .await?;
+    let Some(resolver) = by_or_refuse(&conn, by, h3.accept()).await? else {
+        return Err(refuse(&conn, "no request"));
+    };
+    let (req, stream) = by_or_refuse(&conn, by, resolver.resolve_request()).await?;
+    conn.set_max_concurrent_bi_streams(VarInt::from_u32(0));
+    while matches!(h3.inner.shared.settings(), std::borrow::Cow::Owned(_)) {
+        by_or_refuse(
+            &conn,
+            by,
+            std::future::poll_fn(|cx| h3.inner.poll_control(cx)),
+        )
+        .await?;
+    }
+    let peer = h3.inner.shared.settings();
+    let wt = h3::ext::Protocol::WEB_TRANSPORT;
+    if req.method() != http::Method::CONNECT
+        || req.extensions().get::<h3::ext::Protocol>() != Some(&wt)
+        || req.uri().path() != PATH
+        || !peer.enable_webtransport()
+        || !peer.enable_datagram()
+    {
+        return Err(refuse(&conn, "not the media session"));
+    }
+    let head = wt_head(stream.id().into_inner());
+    let session = by_or_refuse(
+        &conn,
+        by,
+        h3_webtransport::server::WebTransportSession::accept(req, stream, h3),
+    )
+    .await?;
+    let token = by_or_refuse(&conn, by, async {
+        let (_, r) = session
+            .accept_uni()
+            .await
+            .map_err(io::Error::other)?
+            .ok_or_else(|| io::Error::other("no stream"))?;
+        conn.set_max_concurrent_uni_streams(VarInt::from_u32(0));
+        let mut t = Vec::with_capacity(TOKEN_LEN);
+        r.take(TOKEN_LEN as u64 + 1).read_to_end(&mut t).await?;
+        match t.len() == TOKEN_LEN {
+            true => Ok(t),
+            false => Err(io::Error::other("not a token")),
+        }
+    })
+    .await?;
+    let Some((c, offer)) = q.tokens.redeem(&token) else {
+        return Err(refuse(&conn, "refused: not a token handed out"));
+    };
+    let closing = conn.clone();
+    let r = carry(hub, c, offer, Slot::Quic, |rx, stop| {
+        pump(conn, rx, stop, Some(head))
+    })
+    .await;
+    closing.close(VarInt::from_u32(0), b"");
+    drop(session);
+    r
+}
+
+/// h3 over quinn, except that every close h3 makes on its own (a malformed frame, a second
+/// control stream) is a refusal like ours: code 1 and no reason.
+struct Quiet<C>(C);
+
+impl<B: bytes::Buf, C: h3::quic::Connection<B>> h3::quic::Connection<B> for Quiet<C> {
+    type RecvStream = C::RecvStream;
+    type OpenStreams = Quiet<C::OpenStreams>;
+
+    fn poll_accept_recv(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<Self::RecvStream, h3::quic::ConnectionErrorIncoming>> {
+        self.0.poll_accept_recv(cx)
+    }
+
+    fn poll_accept_bidi(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<Self::BidiStream, h3::quic::ConnectionErrorIncoming>> {
+        self.0.poll_accept_bidi(cx)
+    }
+
+    fn opener(&self) -> Self::OpenStreams {
+        Quiet(self.0.opener())
+    }
+}
+
+impl<B: bytes::Buf, O: h3::quic::OpenStreams<B>> h3::quic::OpenStreams<B> for Quiet<O> {
+    type BidiStream = O::BidiStream;
+    type SendStream = O::SendStream;
+
+    fn poll_open_bidi(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<Self::BidiStream, h3::quic::StreamErrorIncoming>> {
+        self.0.poll_open_bidi(cx)
+    }
+
+    fn poll_open_send(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<Self::SendStream, h3::quic::StreamErrorIncoming>> {
+        self.0.poll_open_send(cx)
+    }
+
+    fn close(&mut self, _code: h3::error::Code, _reason: &[u8]) {
+        self.0.close(h3::error::Code::from(1), b"");
+    }
+}
+
+impl<B: bytes::Buf, C: h3_datagram::quic_traits::DatagramConnectionExt<B>>
+    h3_datagram::quic_traits::DatagramConnectionExt<B> for Quiet<C>
+{
+    type SendDatagramHandler = C::SendDatagramHandler;
+    type RecvDatagramHandler = C::RecvDatagramHandler;
+
+    fn send_datagram_handler(&self) -> Self::SendDatagramHandler {
+        self.0.send_datagram_handler()
+    }
+
+    fn recv_datagram_handler(&self) -> Self::RecvDatagramHandler {
+        self.0.recv_datagram_handler()
+    }
+}
+
+/// The start of each stream the server opens in WebTransport session `id`.
+fn wt_head(id: u64) -> Bytes {
+    let mut b = vec![0x40, 0x54];
+    match id {
+        0..=63 => b.push(id as u8),
+        64..=16_383 => b.extend_from_slice(&(id as u16 | 0x4000).to_be_bytes()),
+        16_384..=1_073_741_823 => b.extend_from_slice(&(id as u32 | 0x8000_0000).to_be_bytes()),
+        _ => b.extend_from_slice(&(id | 0xc000_0000_0000_0000).to_be_bytes()),
+    }
+    Bytes::from(b)
 }
 
 /// A video stream still being sent or retransmitted.
@@ -291,12 +504,17 @@ struct Live {
     reset: oneshot::Sender<()>,
 }
 
-/// Sends what the viewer's link queues until the link is dropped or the peer closes.
+/// Sends what the viewer's link queues until the link is dropped or the peer closes. In a
+/// WebTransport session, `wt` is the start of each stream, and video streams end with
+/// their stripe's count.
 async fn pump(
     conn: quinn::Connection,
     mut rx: mpsc::UnboundedReceiver<Bytes>,
     mut stop: oneshot::Receiver<()>,
+    wt: Option<Bytes>,
 ) -> io::Result<()> {
+    let head = wt.clone().unwrap_or_default();
+    let mut counts = wt.map(|_| [0u32; 256]);
     let mut audio: Option<mpsc::UnboundedSender<Bytes>> = None;
     let mut live: Vec<Live> = Vec::new();
     let (open, opening) = mpsc::unbounded_channel();
@@ -313,15 +531,20 @@ async fn pump(
         };
         if m.first() == Some(&AUDIO) {
             audio
-                .get_or_insert_with(|| audio_stream(conn.clone()))
+                .get_or_insert_with(|| audio_stream(conn.clone(), head.clone()))
                 .send(m)
                 .ok();
             continue;
         }
         live.retain(|l| !l.reset.is_closed());
         let (reset, gone) = oneshot::channel();
+        let mut tail = Bytes::new();
         if m.len() >= HDR_V2 && m[0] == VIDEO_V2 {
             let stripe = m[10];
+            if let Some(n) = counts.as_mut().map(|c| &mut c[stripe as usize]) {
+                tail = Bytes::copy_from_slice(&n.to_be_bytes());
+                *n = n.wrapping_add(1);
+            }
             let epoch = u32::from_be_bytes([m[16], m[17], m[18], m[19]]);
             if m[1] & 1 != 0 {
                 let (old, keep) = std::mem::take(&mut live)
@@ -338,7 +561,7 @@ async fn pump(
                 reset,
             });
         }
-        let _ = open.send((m, gone));
+        let _ = open.send(([head.clone(), m, tail], gone));
     }
     opener.abort();
     Ok(())
@@ -349,7 +572,7 @@ async fn pump(
 /// stream credit.
 async fn open_in_order(
     conn: quinn::Connection,
-    mut opening: mpsc::UnboundedReceiver<(Bytes, oneshot::Receiver<()>)>,
+    mut opening: mpsc::UnboundedReceiver<([Bytes; 3], oneshot::Receiver<()>)>,
 ) {
     while let Some((m, gone)) = opening.recv().await {
         let mut gone = Some(gone);
@@ -377,13 +600,17 @@ async fn fired(gone: &mut Option<oneshot::Receiver<()>>) {
 }
 
 /// One message on its own stream, reset if `gone` fires before the viewer has it all.
-async fn send(mut s: quinn::SendStream, m: Bytes, mut gone: Option<oneshot::Receiver<()>>) {
+async fn send(
+    mut s: quinn::SendStream,
+    mut m: [Bytes; 3],
+    mut gone: Option<oneshot::Receiver<()>>,
+) {
     let reset = fired(&mut gone);
     tokio::pin!(reset);
     let sent = tokio::select! {
         biased;
         _ = &mut reset => false,
-        r = s.write_all(&m) => r.is_ok(),
+        r = s.write_all_chunks(&mut m) => r.is_ok(),
     };
     if !sent || s.finish().is_err() {
         let _ = s.reset(VarInt::from_u32(0));
@@ -398,15 +625,15 @@ async fn send(mut s: quinn::SendStream, m: Bytes, mut gone: Option<oneshot::Rece
     }
 }
 
-/// The audio stream: its marker, then each message as it comes.
-fn audio_stream(conn: quinn::Connection) -> mpsc::UnboundedSender<Bytes> {
+/// The audio stream: `head`, its marker, then each message as it comes.
+fn audio_stream(conn: quinn::Connection, head: Bytes) -> mpsc::UnboundedSender<Bytes> {
     let (tx, mut rx) = mpsc::unbounded_channel::<Bytes>();
     tokio::spawn(async move {
         let Ok(mut s) = conn.open_uni().await else {
             return;
         };
         let _ = s.set_priority(1);
-        if s.write_all(&[AUDIO]).await.is_err() {
+        if s.write_all(&head).await.is_err() || s.write_all(&[AUDIO]).await.is_err() {
             return;
         }
         while let Some(m) = rx.recv().await {
@@ -485,14 +712,14 @@ pub mod receiver {
         rx: mpsc::UnboundedReceiver<Result<Bytes, quinn::ReadError>>,
     }
 
-    /// Connects to `port` pinning `cert`, lets the server open up to `streams` streams at
-    /// once, and sends `token`.
-    pub async fn connect(
+    /// A connection to `port` with ALPN `alpn`, pinning `cert`, on which the server may
+    /// open up to `streams` streams at once.
+    pub async fn dial(
         port: u16,
         cert: &str,
-        token: &[u8],
+        alpn: &[u8],
         streams: u32,
-    ) -> io::Result<Receiver> {
+    ) -> io::Result<(quinn::Endpoint, quinn::Connection)> {
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let mut tls = rustls::ClientConfig::builder_with_provider(provider.clone())
             .with_protocol_versions(&[&rustls::version::TLS13])
@@ -500,7 +727,7 @@ pub mod receiver {
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(Pinned(cert.into(), provider)))
             .with_no_client_auth();
-        tls.alpn_protocols = vec![ALPN.to_vec()];
+        tls.alpn_protocols = vec![alpn.to_vec()];
         let crypto =
             quinn::crypto::rustls::QuicClientConfig::try_from(tls).map_err(io::Error::other)?;
         let mut config = quinn::ClientConfig::new(Arc::new(crypto));
@@ -516,6 +743,18 @@ pub mod receiver {
             .map_err(io::Error::other)?
             .await
             .map_err(io::Error::other)?;
+        Ok((endpoint, conn))
+    }
+
+    /// Connects to `port` pinning `cert`, lets the server open up to `streams` streams at
+    /// once, and sends `token`.
+    pub async fn connect(
+        port: u16,
+        cert: &str,
+        token: &[u8],
+        streams: u32,
+    ) -> io::Result<Receiver> {
+        let (endpoint, conn) = dial(port, cert, ALPN, streams).await?;
         let mut s = conn.open_uni().await.map_err(io::Error::other)?;
         s.write_all(token).await.map_err(io::Error::other)?;
         s.finish().map_err(io::Error::other)?;
@@ -601,6 +840,149 @@ pub mod receiver {
         /// Whether any message or stream reset arrives within `d`.
         pub async fn more_within(&mut self, d: Duration) -> bool {
             tokio::time::timeout(d, self.rx.recv()).await.is_ok()
+        }
+    }
+}
+
+/// A browser's side of a WebTransport media session, for tests: just enough HTTP/3 to
+/// ask for a session, and the streams the server opens in it.
+#[cfg(test)]
+pub mod browser {
+    use super::*;
+
+    pub struct Request<'a> {
+        pub method_connect: bool,
+        pub path: &'a str,
+        /// Whether its settings say it speaks WebTransport.
+        pub webtransport: bool,
+        /// `:protocol`, or none if empty.
+        pub protocol: &'a str,
+        /// Whether its control stream starts with a frame HTTP/3 forbids there.
+        pub broken: bool,
+        /// Whether its settings go out only after its request.
+        pub late: bool,
+    }
+
+    pub const MEDIA: Request<'static> = Request {
+        method_connect: true,
+        path: PATH,
+        webtransport: true,
+        protocol: "webtransport",
+        broken: false,
+        late: false,
+    };
+
+    pub struct Browser {
+        pub conn: quinn::Connection,
+        _endpoint: quinn::Endpoint,
+        _control: quinn::SendStream,
+        pub response: Vec<u8>,
+        pub rx: mpsc::UnboundedReceiver<Bytes>,
+    }
+
+    fn string(b: &mut Vec<u8>, s: &[u8]) {
+        assert!(s.len() < 0x7f);
+        b.push(s.len() as u8);
+        b.extend_from_slice(s);
+    }
+
+    /// Connects to `port` pinning `cert`, sends `req` and, if a 200 comes back, `token` on
+    /// a stream of the session.
+    pub async fn connect(
+        port: u16,
+        cert: &str,
+        req: Request<'_>,
+        token: &[u8],
+    ) -> io::Result<Browser> {
+        let (endpoint, conn) = super::receiver::dial(port, cert, H3, 100).await?;
+        let mut control = conn.open_uni().await.map_err(io::Error::other)?;
+        let settings: &[u8] = match req.webtransport {
+            true => &[0x33, 0x01, 0xab, 0x60, 0x37, 0x42, 0x01],
+            false => &[],
+        };
+        let mut c = match req.broken {
+            true => vec![0x00, 0x01, 0x00],
+            false => vec![0x00],
+        };
+        c.extend_from_slice(&[0x04, settings.len() as u8]);
+        c.extend_from_slice(settings);
+        if !req.late {
+            control.write_all(&c).await.map_err(io::Error::other)?;
+        }
+        let method = if req.method_connect { 0xcf } else { 0xd1 };
+        let mut f = vec![0x00, 0x00, method, 0xd7, 0x50];
+        string(&mut f, b"localhost");
+        f.push(0x51);
+        string(&mut f, req.path.as_bytes());
+        if !req.protocol.is_empty() {
+            f.extend_from_slice(&[0x27, 0x02]);
+            f.extend_from_slice(b":protocol");
+            string(&mut f, req.protocol.as_bytes());
+        }
+        assert!(f.len() < 64);
+        let mut headers = vec![0x01, f.len() as u8];
+        headers.extend_from_slice(&f);
+        let mut response = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(5), async {
+            let Ok((mut send, mut recv)) = conn.open_bi().await else {
+                return;
+            };
+            if send.write_all(&headers).await.is_err() {
+                return;
+            }
+            if req.late {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                let _ = control.write_all(&c).await;
+            }
+            let mut b = [0u8; 64];
+            while response.len() < 2 || response.len() < 2 + response[1] as usize {
+                match recv.read(&mut b).await {
+                    Ok(Some(n)) => response.extend_from_slice(&b[..n]),
+                    _ => return,
+                }
+            }
+        })
+        .await;
+        let (tx, rx) = mpsc::unbounded_channel();
+        let accepting = conn.clone();
+        tokio::spawn(async move {
+            while let Ok(mut s) = accepting.accept_uni().await {
+                let tx = tx.clone();
+                tokio::spawn(async move {
+                    let mut head = [0u8; 3];
+                    let ours = s.read_exact(&mut head).await.is_ok() && head == [0x40, 0x54, 0];
+                    match s.read_to_end(64 << 20).await {
+                        Ok(b) if ours => {
+                            let _ = tx.send(Bytes::from(b));
+                        }
+                        _ => {}
+                    }
+                });
+            }
+        });
+        if response.get(2..4) == Some(&[0x00, 0x00]) && response.get(4) == Some(&0xd9) {
+            let mut s = conn.open_uni().await.map_err(io::Error::other)?;
+            let mut first = vec![0x40, 0x54, 0x00];
+            first.extend_from_slice(token);
+            s.write_all(&first).await.map_err(io::Error::other)?;
+            s.finish().map_err(io::Error::other)?;
+        }
+        Ok(Browser {
+            conn,
+            _endpoint: endpoint,
+            _control: control,
+            response,
+            rx,
+        })
+    }
+
+    impl Browser {
+        /// The next stream of the session, after its header, read to its end.
+        pub async fn next(&mut self) -> Bytes {
+            tokio::time::timeout(Duration::from_secs(5), self.rx.recv())
+                .await
+                .expect("no stream within 5 s")
+                .expect("the connection ended")
         }
     }
 }
@@ -734,13 +1116,18 @@ mod tests {
         .await
         .unwrap();
         on_quic(&c).await;
-        assert!(r.conn.send_datagram(Bytes::from_static(b"x")).is_err());
+        r.conn.send_datagram(Bytes::from_static(b"x")).unwrap();
+        for _ in 1..FIRST_UNI {
+            let mut s = r.conn.open_uni().await.unwrap();
+            s.write_all(&[0; 256]).await.unwrap();
+        }
         assert!(
             tokio::time::timeout(Duration::from_millis(500), r.conn.open_uni())
                 .await
                 .is_err(),
-            "a second stream from the viewer"
+            "a stream past the first {FIRST_UNI}"
         );
+        on_quic(&c).await;
         serving.abort();
     }
 
@@ -1099,5 +1486,134 @@ mod tests {
                 _ws: ws,
             },
         )
+    }
+
+    fn counted(m: Bytes, n: u32) -> Bytes {
+        let mut b = m.to_vec();
+        b.extend_from_slice(&n.to_be_bytes());
+        Bytes::from(b)
+    }
+
+    #[tokio::test]
+    async fn a_browser_whose_settings_arrive_after_its_request_still_gets_its_session() {
+        let hub = Hub::new();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let c = hub.add_client(tx);
+        let q = Quic::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let serving = tokio::spawn(serve(q.clone(), hub.clone()));
+        let offer: serde_json::Value = serde_json::from_str(&q.offer(&c)).unwrap();
+        let late = browser::Request {
+            late: true,
+            ..browser::MEDIA
+        };
+        let b = browser::connect(
+            q.port,
+            offer["cert"].as_str().unwrap(),
+            late,
+            offer["token"].as_str().unwrap().as_bytes(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(b.response.get(4), Some(&0xd9), "{:02x?}", b.response);
+        on_quic(&c).await;
+        serving.abort();
+    }
+
+    #[tokio::test]
+    async fn a_browser_session_takes_the_token_and_ends_each_video_stream_with_its_stripes_count() {
+        let hub = Hub::new();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let c = hub.add_client(tx);
+        let q = Quic::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let serving = tokio::spawn(serve(q.clone(), hub.clone()));
+        let offer: serde_json::Value = serde_json::from_str(&q.offer(&c)).unwrap();
+        let mut b = browser::connect(
+            q.port,
+            offer["cert"].as_str().unwrap(),
+            browser::MEDIA,
+            offer["token"].as_str().unwrap().as_bytes(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(b.response.get(4), Some(&0xd9), "{:02x?}", b.response);
+        on_quic(&c).await;
+        let sent = [video(0, 1, 1, 10), video(0, 2, 0, 10), video(1, 2, 0, 10)];
+        sent.iter().for_each(|m| c.send_media(m.clone()));
+        let mut got = vec![b.next().await, b.next().await, b.next().await];
+        got.sort();
+        let mut want = vec![
+            counted(sent[0].clone(), 0),
+            counted(sent[1].clone(), 1),
+            counted(sent[2].clone(), 0),
+        ];
+        want.sort();
+        assert_eq!(got, want);
+        serving.abort();
+    }
+
+    #[tokio::test]
+    async fn a_browser_asking_for_anything_else_is_refused_with_no_reason_and_no_media() {
+        let hub = Hub::new();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let c = hub.add_client(tx);
+        let q = Quic::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let serving = tokio::spawn(serve(q.clone(), hub.clone()));
+        let ask = |method_connect, path, webtransport, protocol| browser::Request {
+            method_connect,
+            path,
+            webtransport,
+            protocol,
+            broken: false,
+            late: false,
+        };
+        let broken = browser::Request {
+            broken: true,
+            ..browser::MEDIA
+        };
+        let asks = [
+            ("a GET", ask(false, PATH, true, "webtransport")),
+            ("another path", ask(true, "/", true, "webtransport")),
+            ("a longer path", ask(true, "/media/x", true, "webtransport")),
+            ("no WebTransport", ask(true, PATH, false, "webtransport")),
+            ("no :protocol", ask(true, PATH, true, "")),
+            ("another :protocol", ask(true, PATH, true, "connect-udp")),
+            ("a HEADERS frame on the control stream", broken),
+            ("a wrong token", browser::MEDIA),
+        ];
+        for (what, req) in asks {
+            let answered = what == "a wrong token";
+            let offer: serde_json::Value = serde_json::from_str(&q.offer(&c)).unwrap();
+            let token = match answered {
+                false => offer["token"].as_str().unwrap().as_bytes().to_vec(),
+                true => vec![b'0'; TOKEN_LEN],
+            };
+            let t0 = std::time::Instant::now();
+            let mut b = browser::connect(q.port, offer["cert"].as_str().unwrap(), req, &token)
+                .await
+                .unwrap();
+            let e = tokio::time::timeout(Duration::from_secs(2), b.conn.closed())
+                .await
+                .unwrap_or_else(|_| panic!("{what}: still open"));
+            assert!(
+                t0.elapsed() < Duration::from_secs(2),
+                "{what}: {:?}",
+                t0.elapsed()
+            );
+            match e {
+                quinn::ConnectionError::ApplicationClosed(e) => {
+                    assert_eq!(e.error_code, VarInt::from_u32(1), "{what}");
+                    assert!(e.reason.is_empty(), "{what}: {:?}", e.reason);
+                }
+                e => panic!("{what}: {e:?}"),
+            }
+            match answered {
+                true => assert_eq!(b.response.get(2..5), Some(&[0, 0, 0xd9][..]), "{what}"),
+                false => assert!(b.response.is_empty(), "{what}: {:02x?}", b.response),
+            }
+            c.send_media(video(0, 1, 1, 10));
+            assert!(b.rx.try_recv().is_err(), "{what}");
+            assert!(matches!(*c.media.lock(), Slot::Ws), "{what}");
+        }
+        serving.abort();
     }
 }

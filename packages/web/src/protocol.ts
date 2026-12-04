@@ -104,6 +104,10 @@ export type ServerMessage =
 	| { t: 'ping'; s: number }
 	| { t: 'clip'; d: string }
 	| { t: 'mic'; on: boolean }
+	/** The answer to `media,quic`; without `quic`, the server has no QUIC listener. */
+	| { t: 'media-offer'; quic?: number; token?: string; cert?: string }
+	/** Video and audio come on `on` from here. */
+	| { t: 'media'; on: string }
 	| { t: 'close' };
 
 /** Text commands to the server. */
@@ -123,6 +127,8 @@ export const cmd = {
 	resize: (w: number, h: number) => `sz,${w},${h}`,
 	keyframe: 'kf',
 	pong: (sent: number) => `po,${sent}`,
+	/** Ask for video and audio on a connection of their own. */
+	media: (on: 'quic') => `media,${on}`,
 } as const;
 
 /** Protocol 2 messages to the server (JSON; acks and keyframe requests carry the epoch). */
@@ -206,6 +212,8 @@ export interface Stats {
 	stripes: number;
 	dropped: number;
 	queue: number;
+	/** Where the video and audio come: the WebSocket, or QUIC through WebTransport. */
+	media: 'ws' | 'quic';
 }
 
 /** Worker -> page. Server messages other than ping and close are forwarded as is. */

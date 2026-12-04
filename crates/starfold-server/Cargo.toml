@@ -91,6 +91,11 @@ rcgen = { version = "0.14.10", default-features = false, features = [
 	"ring",
 ] }
 ring = "0.17.14"
+h3 = "0.0.8"
+h3-quinn = { version = "0.0.10", features = ["datagram"] }
+h3-datagram = "0.0.2"
+h3-webtransport = "0.1.2"
+http = "1"
 
 [target.'cfg(unix)'.dependencies]
 nix = { version = "0.31", features = ["dir", "fs", "poll", "time"] }
