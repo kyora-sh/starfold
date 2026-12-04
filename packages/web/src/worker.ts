@@ -9,6 +9,11 @@
 //
 // Decoders are WebCodecs, or dav1d-wasm for AV1 when WebCodecs decodes no offer (Safari
 // and iOS without AV1 hardware, for one); dav1d.js and dav1d.wasm are fetched only then.
+//
+// On a protocol 2 server, a browser whose WebTransport can pin a certificate hash asks once
+// per socket for its video and audio on QUIC (quic.ts). Until the server's notice of the
+// switch the media stays on the socket and what QUIC brings is held; after a failed try, or
+// the notice that media is back on the socket, it stays there until the next socket.
 import { FrameQueue, Percentiles } from './assembly';
 import type { Part } from './assembly';
 import { avcCodec, familyOf, keyframeCodec } from './codecs';
@@ -23,6 +28,8 @@ import type { LinkMode } from './link';
 import { FellBehind, StreamRate } from './pace';
 import { configKey, dav1dDecodes, decoderConfig, probe } from './probe';
 import type { Accepted } from './probe';
+import { canPin, QuicMedia } from './quic';
+import type { QuicOffer } from './quic';
 import {
 	Bin,
 	cmd,
@@ -78,6 +85,13 @@ let proto = 0;
 /** `v,` waits for the capability hello, so the server doesn't take this for an old client. */
 let videoSent = false;
 let helloSeq = 0;
+/** Whether this socket asked for media on QUIC. */
+let quicAsked = false;
+let quic: QuicMedia | null = null;
+/** Where the server sends this socket's video and audio. */
+let mediaOn: 'ws' | 'quic' = 'ws';
+/** What QUIC brought before the server's notice of the switch. */
+let quicHeld: ArrayBuffer[] = [];
 
 // Firefox throws if getContext('2d') is called twice on one canvas; reuse it.
 // Fall back to default attrs if the ones below are rejected.
@@ -201,6 +215,8 @@ function makeLink(mode: LinkMode) {
 		opening(sock) {
 			ws = sock;
 			conn++;
+			mediaOnWs();
+			quicAsked = false;
 			rate = new StreamRate();
 			behind = new FellBehind();
 			hzOwed = false;
@@ -219,6 +235,7 @@ function makeLink(mode: LinkMode) {
 			else post({ t: 'status', s: 'closed' });
 			proto = 0;
 			videoSent = false;
+			mediaOnWs();
 			epoch = 0;
 			ready = false;
 			encoder = null;
@@ -293,8 +310,58 @@ function onText(s: string) {
 		onCodec(m);
 		return;
 	}
+	if (m.t === 'media-offer') {
+		if (quicAsked && !quic && m.quic && m.token && m.cert)
+			onQuicOffer(m as QuicOffer);
+		return;
+	}
+	if (m.t === 'media') {
+		if (m.on === 'quic' && quic) {
+			mediaOn = 'quic';
+			const held = quicHeld;
+			quicHeld = [];
+			for (const b of held) onMessage(b);
+		} else mediaOnWs();
+		return;
+	}
 	if (m.t === 'hello') onHello(m);
 	post(m);
+}
+
+/** Media back on the socket: a QUIC session is closed and nothing more from it counts. */
+function mediaOnWs() {
+	quic?.close();
+	quic = null;
+	mediaOn = 'ws';
+	quicHeld = [];
+}
+
+function onQuicOffer(o: QuicOffer) {
+	const q = new QuicMedia(WebTransport);
+	quic = q;
+	const c = conn;
+	const take = (m: Uint8Array) => {
+		if (quic !== q || c !== conn) return;
+		const b = m.slice().buffer;
+		if (mediaOn !== 'quic') {
+			quicHeld.push(b);
+			return;
+		}
+		try {
+			onMessage(b);
+		} catch (e) {
+			protocolFailure(e);
+		}
+	};
+	void q.open(new URL(url).hostname, o, take).then((ok) => {
+		if (ok || quic !== q) return ok;
+		mediaOnWs();
+		post({
+			t: 'log',
+			s: 'media on quic: no session; it stays on the WebSocket',
+		});
+		return ok;
+	});
 }
 
 function setLayout(w: number, h: number, list: Stripe[]) {
@@ -328,6 +395,10 @@ function onHello(m: Hello) {
 	// at its sizes; the last picture stays up until the server's next `codec`.
 	proto = 2;
 	answer(conn, ++helloSeq, m.offer, m.videoOffers).catch(failureOf(conn));
+	if (!quicAsked && canPin()) {
+		quicAsked = true;
+		send(cmd.media('quic'));
+	}
 }
 
 async function supported(c: VideoDecoderConfig): Promise<boolean> {
@@ -722,6 +793,7 @@ setInterval(() => {
 		stripes: layout.length,
 		dropped: st.dropped,
 		queue: frames.size,
+		media: mediaOn,
 	};
 	post(stats);
 	st.frames = 0;

@@ -5,6 +5,7 @@
 ### Features
 
 - Video and audio on QUIC are on by default: the server listens on the UDP port with its TCP listener's address and number, `--listen-quic HOST:PORT` moves it and `--listen-quic=false` turns it off; a UDP port that can't be had leaves the media on the WebSocket, and the port answers a first packet with a Retry only
+- The browser client takes its video and audio on QUIC through WebTransport when its WebTransport can pin a certificate hash (Chrome and Edge 100+, Firefox 125+, Safari 26.4+) and the page is in a secure context; after any error, or 1.5 s without a session, the media stays on the WebSocket for that socket. The page's stats say which transport it ended on
 
 ## 0.4.0
 

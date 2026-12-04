@@ -35,6 +35,10 @@
   ISC) and **rcgen** (MIT OR Apache-2.0), Rust crates linked into every build: QUIC, TLS 1.3, the
   cryptography under both, and the self-signed certificate of `--listen-quic`. Like every Rust
   crate in a release, they are listed with their licence texts in `licenses/rust-crates.txt`.
+- **h3**, **h3-quinn**, **h3-datagram** and **h3-webtransport** (MIT), Rust crates linked into every
+  build: the HTTP/3 and WebTransport handshake that a browser's media session on `--listen-quic`
+  starts with. They are listed the same way in `licenses/rust-crates.txt`, and add about 270 KB
+  (2 %) to the stripped x86_64 Linux release binary.
 
 `starfold --version` lists the encoders a binary includes and its licence.
 

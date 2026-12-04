@@ -711,19 +711,32 @@ Behind a reverse proxy, an HTTP tunnel or a preview URL only the WebSocket reach
 server: a viewer's QUIC handshake gets no answer and its media stays on the WebSocket, where
 it was all along, so nothing waits for it. `bench/nclient.py` gives QUIC 1.5 s to finish its
 handshake, then keeps the WebSocket for the session and reports the transport it ended on.
-The browser client does not use QUIC yet.
+
+The browser client reaches QUIC through WebTransport. It asks for it when the server speaks
+protocol 2 and the browser's WebTransport can pin a certificate hash
+(`serverCertificateHashes`): Chrome and Edge 100 and later, Firefox 125 and later, Safari
+26.4 and later ([MDN browser compatibility data](https://github.com/mdn/browser-compat-data/blob/main/api/WebTransport.json)).
+WebTransport exists only in a secure context, so a page on `https://`, `localhost` or
+`127.0.0.1`; a page on plain `http://` from another address, an older browser, or one whose
+WebTransport ignores the hash never tries and stays on the WebSocket. A session that is not
+ready and holding the token within 1.5 s, or any error before that (UDP not routed, a
+certificate that does not match), is closed and the media stays on the WebSocket until the
+page opens a new socket; it never left it meanwhile. The page's stats (`media`) say which
+one it ended on.
 
 Before a viewer's token the UDP port sends only what QUIC requires, and to an address that
 has not answered it, never more than it was sent: a Retry to a first Initial, so a forged
 source address gets one packet several times smaller than the one that asked; the handshake
 only to an address that answered the Retry, which a forged one can't; a version negotiation to a full-size packet of an unknown version; a stateless reset,
 smaller than its cause, to a packet for a connection that has ended; nothing to anything
-else. The certificate names no one, and a connection without a valid token is closed with
-no reason and no data. A token comes only from a WebSocket that passed the host, origin and
-login checks.
+else. A browser's connection (ALPN `h3`, below) also gets the server's HTTP/3 settings and
+the 200 that opens its session. The certificate names no one, and a connection without a
+valid token is closed with code 1, no reason and no media, including one that breaks HTTP/3.
+A token comes only from a WebSocket that passed the host, origin and login checks.
 
 On a link emulator with a 40 ms round trip, 1920x1080 at 60 fps and 8 Mbit/s
-(`bench/netem.sh`, three runs per cell, medians), frame arrival latency and frame rate were:
+(`bench/netem.sh` with the native viewer `bench/nclient.py`, three runs per cell, medians),
+frame arrival latency and frame rate were:
 
 | loss | transport | p50 ms | p95 ms | unique fps |
 | ---- | --------- | ------ | ------ | ---------- |
@@ -738,9 +751,22 @@ A protocol 2 viewer sends `media,quic` and gets
 `{"t":"media-offer","quic":PORT,"token":"…","cert":"…"}`, with the certificate's SHA-256 as
 64 hex digits. It connects to UDP `PORT` on the same host with ALPN `starfold-media`,
 accepts the server's certificate only if its SHA-256 matches, opens a unidirectional stream,
-sends the token on it and ends the stream, within 5 s. The server takes nothing else from
-the viewer: no datagrams and no further stream. Tokens, replacement and the `{"t":"media","on":…}`
-notices work as on TCP, with `"on":"quic"`.
+sends the token on it and ends the stream, within 5 s. The server reads nothing else from
+the viewer. A browser needs room for three streams and for datagrams from the handshake
+on, so a viewer may open two more streams, which are never read and share the 1 KiB the
+viewer may send in all, and up to 1200 bytes of datagrams are held, never read, then
+dropped. Tokens,
+replacement and the `{"t":"media","on":…}` notices work as on TCP, with `"on":"quic"`.
+
+A browser connects to the same port with ALPN `h3` and opens one WebTransport session with
+an extended CONNECT to `/media`. Before the token the server sends only its HTTP/3 settings
+and the 200 that opens the session; the first unidirectional stream of the session carries
+the token, with the same rules and the same 5 s. Any other request, a client whose settings
+lack WebTransport, or a wrong token, and the connection is closed with code 1 and no reason.
+The streams the server opens in the session start with the WebTransport stream header, and
+each video stream ends with 4 more bytes: a big-endian count of the earlier video messages
+of its stripe on this connection. A browser sees no stream ids, so it takes a stripe's video
+in that order instead, and a keyframe at once.
 
 The server opens unidirectional streams towards the viewer: each video message (a stripe of
 a frame, as on the WebSocket) on a stream of its own that ends with it, and audio on one
@@ -758,7 +784,8 @@ The certificate is made at startup and again on the first offer after it is 6 da
 valid for 13 days from the start of the day it was made (WebTransport accepts a pinned
 certificate for at most 14). Open connections keep theirs; a viewer offered the old
 certificate that connects after the change fails the handshake and stays on the WebSocket
-until it asks again. `bench/nclient.py --media quic` is a native viewer that uses it.
+until it asks again; the browser asks once per socket, so its next socket pins the new
+certificate. `bench/nclient.py --media quic` is a native viewer that uses it.
 
 ### macOS
 
