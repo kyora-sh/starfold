@@ -81,11 +81,42 @@ section on it describes the messages.
 
 ## Media on QUIC
 
-`--listen-quic HOST:PORT` (off by default) lets a viewer receive its video and audio on QUIC,
-over UDP, with the same one-time token from its logged-in WebSocket. The connection is
-encrypted with a self-signed certificate that the server makes and replaces every 6 days;
-the viewer gets its SHA-256 in the offer and accepts no other. Where UDP is not routed, as
-behind many HTTP proxies, the viewer stays on the WebSocket. The server paces the QUIC
-connection with BBR, which on a lossy link keeps the frame rate and lowers frame latency
-compared with a loss-based controller. The repository README's section
-on it describes the streams.
+A viewer can receive its video and audio on QUIC, over UDP, with the same one-time token from
+its logged-in WebSocket; input, acks, the clipboard and codec negotiation stay on the
+WebSocket. The server listens for it by default on the UDP port with the TCP listener's
+address and number (UDP 6901 beside TCP 6901), so a server on loopback listens on loopback
+only. To use it from another machine, open that UDP port beside the TCP one.
+`--listen-quic HOST:PORT` moves it, `--listen-quic=false` turns it off, and a server with
+`--listen-tcp=false` has none unless `--listen-quic` names an address. A UDP port that can't
+be had leaves one line in the log, and the server runs on with the media on the WebSocket.
+
+Behind a reverse proxy, an HTTP tunnel or a preview URL, only the WebSocket reaches the
+server: the viewer's QUIC handshake gets no answer and its media stays on the WebSocket,
+where it was all along. The native bench viewer gives QUIC 1.5 s to finish its handshake and
+then keeps the WebSocket for the session. The browser client does not use QUIC yet.
+
+Before a viewer's token the UDP port sends only what QUIC requires, and to an address that
+has not answered it, never more than it was sent: a Retry to a first Initial, so a forged
+source address gets one packet several times smaller than the one that asked; the handshake
+only to an address that answered the Retry, which a forged one can't; a version negotiation
+to a full-size packet of an unknown version; a stateless reset, smaller than its cause, to a
+packet for a connection that has ended; nothing to anything else. The certificate names no
+one, and a connection without a valid token is closed with no reason and no data. A token comes only from a WebSocket that passed the host, origin and
+login checks.
+
+The connection is encrypted with a self-signed certificate that the server makes and
+replaces every 6 days; the viewer gets its SHA-256 in the offer and accepts no other. The
+server paces the QUIC connection with BBR. On a link emulator with a 40 ms round trip and
+1920x1080 at 60 fps at 8 Mbit/s (`bench/netem.sh`, three runs per cell), frame arrival
+latency and frame rate were:
+
+| loss | transport | p50 ms | p95 ms | unique fps |
+| ---- | --------- | ------ | ------ | ---------- |
+| 0 %  | QUIC      | 33.4   | 36.9   | 60.0       |
+| 0 %  | WebSocket | 32.5   | 36.0   | 60.0       |
+| 1 %  | QUIC      | 32.6   | 73.8   | 59.8       |
+| 1 %  | WebSocket | 145.0  | 441.9  | 28.5       |
+| 3 %  | QUIC      | 42.1   | 91.2   | 56.8       |
+| 3 %  | WebSocket | 517.5  | 1142.4 | 7.5        |
+
+The repository README's section on it describes the streams.

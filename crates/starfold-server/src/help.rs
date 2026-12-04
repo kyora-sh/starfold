@@ -50,11 +50,15 @@ Server:
                                 Unencrypted, and not through a TLS proxy in
                                 front of the WebSocket: for loopback, a LAN
                                 or a tunnel (default: off)
-  --listen-quic                 also listen on this HOST:PORT (UDP) for media
-                                on QUIC: a viewer that asks gets its video
-                                and audio there, each frame on a stream of
-                                its own, encrypted with a self-signed
-                                certificate it pins (default: off)
+  --listen-quic                 where to listen (UDP) for media on QUIC: a
+                                viewer that asks gets its video and audio
+                                there, each frame on a stream of its own,
+                                encrypted with a self-signed certificate it
+                                pins. Default: the UDP port with --addr and
+                                the TCP port's number, none without a TCP
+                                listener; HOST:PORT moves it, false turns it
+                                off. A port that can't be had leaves the
+                                media on the WebSocket
   --title                       the page's title (default: starfold)
   --favicon                     the page's icon: an .ico, .png, .gif, .webp or .svg
                                 file (default: starfold's own)

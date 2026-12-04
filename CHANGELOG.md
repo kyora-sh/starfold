@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Features
+
+- Video and audio on QUIC are on by default: the server listens on the UDP port with its TCP listener's address and number, `--listen-quic HOST:PORT` moves it and `--listen-quic=false` turns it off; a UDP port that can't be had leaves the media on the WebSocket, and the port answers a first packet with a Retry only
+
 ## 0.4.0
 
 The client and the server are separate packages on npm and PyPI. `starfold` is the client alone,
