@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Breaking: the Python package's dependencies
+
+- `starfold-server` on PyPI depends on nothing: `pip install starfold-server` installs the binary and the `starfold` command alone, and the command imports only Python's standard library before it execs the binary. The client (`starfold` at the same version, and httpx) moved to an extra: `pip install "starfold-server[client]"`. Code that calls `start_server()` or `LocalServer.client()`, or imports `starfold`, through a plain `starfold-server` install needs the extra; without it they raise an `ImportError` that names it. `binary_path()`, `check_libraries()` and their errors work without it (the errors are `starfold.StarfoldError`s when the client is installed, plain `Exception`s otherwise)
+
 ### Features
 
 - Video and audio on QUIC are on by default: the server listens on the UDP port with its TCP listener's address and number, `--listen-quic HOST:PORT` moves it and `--listen-quic=false` turns it off; a UDP port that can't be had leaves the media on the WebSocket, and the port answers a first packet with a Retry only

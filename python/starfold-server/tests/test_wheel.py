@@ -28,8 +28,8 @@ BINARY = os.environ.get("STARFOLD_WHEEL_BIN", "")
 pytestmark = [
     pytest.mark.wheel,
     pytest.mark.skipif(
-        not (WHEEL and CLIENT_WHEEL and BINARY) or not sys.platform.startswith("linux") or not shutil.which("Xvfb"),
-        reason="set STARFOLD_WHEEL, STARFOLD_CLIENT_WHEEL and STARFOLD_WHEEL_BIN, on Linux with Xvfb",
+        not (WHEEL and CLIENT_WHEEL and BINARY),
+        reason="set STARFOLD_WHEEL, STARFOLD_CLIENT_WHEEL and STARFOLD_WHEEL_BIN (Linux, with uv and Xvfb)",
     ),
 ]
 
@@ -107,14 +107,22 @@ def test_version_and_attach_help(base):
 
 @pytest.mark.parametrize("module", ["starfold_server._native", "starfold_server"])
 def test_imports_only_the_standard_library(base, module):
-    r = _run(base / "bin" / "python", "-I", "-X", "importtime", "-c", f"import {module}")
-    imported = set()
-    for line in r.stderr.splitlines():
-        if line.startswith("import time:") and not line.rstrip().endswith("imported package"):
-            imported.add(line.rsplit("|", 1)[1].strip().partition(".")[0])
-    assert imported & {"httpx", "starfold"} == set()
-    assert imported - set(sys.stdlib_module_names) - {"starfold_server"} == set()
-    assert "starfold_server" in imported
+    python = base / "bin" / "python"
+    r = _run(python, "-I", "-X", "importtime", "-c", f"import {module}")
+    attempted = {
+        line.rsplit("|", 1)[1].strip().partition(".")[0]
+        for line in r.stderr.splitlines()
+        if line.startswith("import time:") and not line.rstrip().endswith("imported package")
+    }
+    assert attempted & {"httpx", "starfold"} == set()
+    code = f"""
+import sys
+before = set(sys.modules)
+import {module}
+new = {{m.partition(".")[0] for m in set(sys.modules) - before}}
+print(*sorted(new - set(sys.stdlib_module_names)))
+"""
+    assert _run(python, "-I", "-c", code).stdout.split() == ["starfold_server"]
 
 
 def _free_port() -> int:

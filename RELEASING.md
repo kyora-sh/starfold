@@ -18,7 +18,8 @@ The npm binary packages and `starfold-server`'s platform wheels carry the defaul
 from the release's own archives, byte for byte (`native` compares each one's sha256 with its
 archive's); `@starfold/server` on npm and `starfold-server` on PyPI pick the one for their
 platform. The server packages pin the client exactly: `@starfold/server` depends on
-`starfold@<version>`, `starfold-server` requires `starfold==<version>`. The clients carry no
+`starfold@<version>`, and `starfold-server`'s `client` extra requires `starfold==<version>` (its
+base install requires nothing). The clients carry no
 binary and no `starfold` command. `starfold-server`'s pure wheel, which its platform wheels are
 made from, is attached to the GitHub release but never published.
 
@@ -34,7 +35,7 @@ A version a registry has already is skipped rather than published again, so a jo
 and `starfold-aom-sys` keeps its version until libaom or its bindings change. npm's job reads the
 package's version list from the registry first and fails if the registry doesn't give one.
 `pypi-server-publish` runs after `pypi-publish` and waits until PyPI lists `starfold` at the
-version, so `starfold-server` never appears without the client it requires.
+version, so `starfold-server[client]` never appears without the client it requires.
 
 ## Before the first release (once)
 
@@ -155,7 +156,7 @@ server is in `@starfold/server` and `starfold-server` (CHANGELOG.md has the tabl
    `python/starfold/pyproject.toml`, `python/starfold-server/pyproject.toml`,
    `packages/starfold/package.json` and `packages/server/package.json`, and the server packages'
    exact pin on the client to it: `"starfold==<version>"` in
-   `python/starfold-server/pyproject.toml`'s `dependencies` and `"starfold": "<version>"` in
+   `python/starfold-server/pyproject.toml`'s `client` extra (`[project.optional-dependencies]`) and `"starfold": "<version>"` in
    `packages/server/package.json`'s `dependencies` (the release's `version` job fails if one
    differs), and `default.nix`'s `version`. Bump `crates/starfold-aom-sys/Cargo.toml` (and the `=` version
    `crates/starfold-server/Cargo.toml` asks of it) only when it changed. Refresh the lock files

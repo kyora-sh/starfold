@@ -16,9 +16,10 @@ Kinds:
   sdist <.tar.gz>             the first Version header of <name>-<version>/PKG-INFO
   dsc <.dsc>                  the Version field of the source package's paragraph
 
-Pins, the dependency on <name> as exactly one version (`<name>==<version>`, or a bare version in a
-package.json; a range, a second requirement on <name> or none fails):
-  pyproject <pyproject.toml>  [project] dependencies
+Pins, the dependency on <name> as exactly one version (`<name>==<version>`, with or without an
+environment marker such as `; extra == "client"`, or a bare version in a package.json; a range, a
+second requirement on <name> or none fails):
+  pyproject <pyproject.toml>  [project] dependencies and optional-dependencies
   package-json <tarball>      package/package.json's "dependencies"
   package-json-file <file>    a package.json's "dependencies"
   wheel <.whl>                the .dist-info/METADATA's Requires-Dist headers
@@ -116,7 +117,7 @@ def python_pin(requirements, dep, where):
     on_dep = [r for r in requirements if normalized(re.match(r"\s*([A-Za-z0-9._-]*)", r).group(1)) == normalized(dep)]
     if len(on_dep) != 1:
         fail(f"{where}: {len(on_dep)} requirements on {dep}, not one: {on_dep}")
-    m = re.fullmatch(r"\s*[A-Za-z0-9._-]+\s*==\s*([^\s;,\[\]]+)\s*", on_dep[0])
+    m = re.fullmatch(r"\s*[A-Za-z0-9._-]+\s*==\s*([^\s;,\[\]]+)\s*(?:;.*)?", on_dep[0])
     if not m:
         fail(f"{where}: {on_dep[0]!r} isn't an exact pin ({dep}==<version>)")
     return m.group(1)
@@ -125,7 +126,10 @@ def python_pin(requirements, dep, where):
 def read_pin(kind, path, dep):
     if kind == "pyproject":
         with open(path, "rb") as f:
-            deps = tomllib.load(f)["project"].get("dependencies", [])
+            project = tomllib.load(f)["project"]
+        deps = [*project.get("dependencies", [])]
+        for extra in project.get("optional-dependencies", {}).values():
+            deps += extra
         return python_pin(deps, dep, path)
     if kind in ("package-json", "package-json-file"):
         deps = package_json(kind, path).get("dependencies") or {}

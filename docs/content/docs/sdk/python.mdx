@@ -46,11 +46,18 @@ Keys for `key()` follow the [input actions](/server/http-api#input).
 
 <Pkg path="server.pypi" /> has the server: its binary, the `starfold` command,
 and `start_server()`, which starts a server on this machine and hands you a
-client signed in to it. Installing it installs the client too, at the same
-version. There are wheels for Linux x86_64 and aarch64 (glibc 2.39+), macOS
-arm64 and Windows x86_64.
+client signed in to it. On its own it depends on nothing; its `client` extra
+installs the client, at the same version, which `start_server()` needs. There
+are wheels for Linux x86_64 and aarch64 (glibc 2.39+), macOS arm64 and Windows
+x86_64.
 
-<Install which="server" />
+```sh
+pip install "starfold-server[client]"   # or: uv add "starfold-server[client]"
+```
+
+Without the extra, `start_server()` and `LocalServer`'s clients raise an
+`ImportError` that names it. Up to <Release />, `pip install starfold-server`
+installed the client too.
 
 ```python
 from starfold_server import start_server
