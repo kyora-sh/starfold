@@ -63,7 +63,7 @@ sudo apt install libyuv0 libopus0 libpulse0
 
 Without them, `start_server()` and `starfold` say which libraries are missing.
 
-## From 0.4.0
+## From the release that follows 0.4.0
 
 Up to 0.4.0, `pip install starfold-server` also installed the client (`starfold` and httpx).
 Now that takes `pip install "starfold-server[client]"`; without it, `from starfold import ...`
@@ -73,7 +73,7 @@ fails and `start_server()` raises an `ImportError` naming the extra. The `starfo
 ## From 0.3.2
 
 Up to 0.3.2 all of this was in the `starfold` package: `pip install starfold` and
-`starfold.start_server(...)` become `pip install "starfold-server[client]"` and
+`starfold.start_server(...)` become `pip install starfold-server` and
 `starfold_server.start_server(...)`, and `LocalServer`, `binary_path`, `check_libraries`,
 `BinaryNotFoundError`, `MissingLibrariesError` and `ServerStartError` are imported from
 `starfold_server`. `pip install "starfold[pillow]"` with the server becomes

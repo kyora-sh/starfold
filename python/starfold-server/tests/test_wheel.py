@@ -33,7 +33,7 @@ pytestmark = [
         reason="set STARFOLD_WHEEL, STARFOLD_CLIENT_WHEEL and STARFOLD_WHEEL_BIN (Linux, with uv and Xvfb)",
     ),
 ]
-CLIENT_EXTRA = re.compile(r"""\s*extra\s*==\s*["']client["']\s*""")
+CLIENT_EXTRA = re.compile(r"""\s*extra\s*==\s*(["'])client\1\s*""")
 
 
 def test_all_three_inputs_are_files():

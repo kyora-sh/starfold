@@ -16,13 +16,13 @@ Kinds:
   sdist <.tar.gz>             the first Version header of <name>-<version>/PKG-INFO
   dsc <.dsc>                  the Version field of the source package's paragraph
 
-Pins, the dependency on <name> as exactly one version (`<name>==<version>`, bare or with the marker
-`; extra == "client"` and no other, or a bare version in a package.json; a range, another marker, a
-second requirement on <name> or none fails):
-  pyproject <pyproject.toml>  [project] dependencies and the `client` extra
+Pins, the dependency on <name> as exactly one version (`<name>==<version>`, or a bare version in a
+package.json; a range, a marker it doesn't allow, a second requirement on <name> or none fails):
+  pyproject <pyproject.toml>  [project] dependencies and the `client` extra, with no marker
   package-json <tarball>      package/package.json's "dependencies"
   package-json-file <file>    a package.json's "dependencies"
-  wheel <.whl>                the .dist-info/METADATA's Requires-Dist headers
+  wheel <.whl>                the .dist-info/METADATA's Requires-Dist headers, bare or with the marker
+                              `extra == "client"` (either quotes, matching) when Provides-Extra declares client
 
 A version must be one line of letters, digits and . + ~ : - (anything else, a newline included,
 fails), so a value can't hide behind a shell's trimming.
@@ -112,16 +112,19 @@ def normalized(name):
     return re.sub(r"[-_.]+", "-", name).lower()
 
 
-def python_pin(requirements, dep, where):
-    """The version of the one requirement on `dep` among PEP 508 strings, which must be `dep==<version>`."""
+def python_pin(requirements, dep, where, extras=()):
+    """The version of the one requirement on `dep` among PEP 508 strings, which must be `dep==<version>`,
+    with no marker or, when `extras` declares client, exactly `extra == "client"`."""
     on_dep = [r for r in requirements if normalized(re.match(r"\s*([A-Za-z0-9._-]*)", r).group(1)) == normalized(dep)]
     if len(on_dep) != 1:
         fail(f"{where}: {len(on_dep)} requirements on {dep}, not one: {on_dep}")
     m = re.fullmatch(
-        r"""\s*[A-Za-z0-9._-]+\s*==\s*([^\s;,\[\]]+)\s*(?:;\s*extra\s*==\s*["']client["']\s*)?""", on_dep[0]
+        r"""\s*[A-Za-z0-9._-]+\s*==\s*([^\s;,\[\]]+)\s*(;\s*extra\s*==\s*(["'])client\3\s*)?""", on_dep[0]
     )
     if not m:
-        fail(f"{where}: {on_dep[0]!r} isn't an exact pin ({dep}==<version>)")
+        fail(f"{where}: {on_dep[0]!r} isn't an exact pin ({dep}==<version>), bare or for the client extra")
+    if m.group(2) and "client" not in extras:
+        fail(f"{where}: {on_dep[0]!r} is for the client extra, which isn't declared")
     return m.group(1)
 
 
@@ -138,7 +141,9 @@ def read_pin(kind, path, dep):
         return deps[dep]
     if kind == "wheel":
         text, where = wheel_metadata(path)
-        return python_pin(HeaderParser().parsestr(text).get_all("Requires-Dist") or [], dep, where)
+        meta = HeaderParser().parsestr(text)
+        extras = [e.strip() for e in meta.get_all("Provides-Extra") or []]
+        return python_pin(meta.get_all("Requires-Dist") or [], dep, where, extras)
     fail(f"no pins for kind {kind}")
 
 

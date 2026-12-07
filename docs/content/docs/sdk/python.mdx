@@ -46,18 +46,14 @@ Keys for `key()` follow the [input actions](/server/http-api#input).
 
 <Pkg path="server.pypi" /> has the server: its binary, the `starfold` command,
 and `start_server()`, which starts a server on this machine and hands you a
-client signed in to it. On its own it depends on nothing; its `client` extra
-installs the client, at the same version, which `start_server()` needs. There
-are wheels for Linux x86_64 and aarch64 (glibc 2.39+), macOS arm64 and Windows
-x86_64.
+client signed in to it. Installing it installs the client too, at the same
+version. There are wheels for Linux x86_64 and aarch64 (glibc 2.39+), macOS
+arm64 and Windows x86_64.
 
-```sh
-pip install "starfold-server[client]"   # or: uv add "starfold-server[client]"
-```
+<Install which="server" />
 
-Without the extra, `start_server()` and `LocalServer`'s clients raise an
-`ImportError` that names it. Up to <Release />, `pip install starfold-server`
-installed the client too.
+From the release that follows <Release />, the client is an extra: see
+[below](#from-the-release-that-follows-040).
 
 ```python
 from starfold_server import start_server
@@ -71,13 +67,27 @@ with start_server() as server:  # loopback, a free port, a generated password
 
 If the server exits, doesn't answer in time or can't have its port, it raises `ServerStartError` with the server's last output in `output`. On Linux it needs a display (`DISPLAY`, for example from Xvfb); it doesn't start one, and it needs the libraries under [Install the server](/install/server#what-each-platform-needs). `binary_path()` is the binary: `$STARFOLD_BIN` if set, else the wheel's.
 
+## From the release that follows 0.4.0
+
+<Pkg path="server.pypi" /> on its own depends on nothing: the binary and the
+`starfold` command, which imports only Python's standard library before it runs
+the binary. `start_server()` and `LocalServer`'s clients need the client, which
+the `client` extra installs at the same version:
+
+```sh
+pip install "starfold-server[client]"   # or: uv add "starfold-server[client]"
+```
+
+Without the extra they raise an `ImportError` that names it. Up to <Release />,
+`pip install starfold-server` installed the client too.
+
 ## Upgrading from 0.3.2
 
 Up to <Release previous />, <Pkg path="client.pypi" /> also carried the server. From <Release />:
 
 | <Release previous />                                                                                                                                                  | <Release />                                                                        |
 | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------- |
-| `pip install starfold` (for the command or server)                                                                                                                    | `pip install "starfold-server[client]"`                                            |
+| `pip install starfold` (for the command or server)                                                                                                                    | `pip install starfold-server`                                                      |
 | `from starfold import start_server`, and likewise `LocalServer`, `binary_path`, `check_libraries`, `BinaryNotFoundError`, `MissingLibrariesError`, `ServerStartError` | the same names from `starfold_server`                                              |
 | `pip install "starfold[pillow]"` with the server                                                                                                                      | `pip install starfold-server "starfold[pillow]"`                                   |
 | `uvx starfold` / `pipx run starfold`                                                                                                                                  | `uvx --from starfold-server starfold` / `pipx run --spec starfold-server starfold` |
