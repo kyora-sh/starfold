@@ -37,6 +37,6 @@ select = ["E", "F", "I", "UP", "B", "SIM"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 markers = [
-    "integration: starts the server on Xvfb (set STARFOLD_BIN to run)",
-    "wheel: installs the built wheel in fresh environments (set STARFOLD_WHEEL, STARFOLD_CLIENT_WHEEL and STARFOLD_WHEEL_BIN)",
+	"integration: starts the server on Xvfb (set STARFOLD_BIN to run)",
+	"wheel: installs the built wheel in fresh environments (set STARFOLD_WHEEL, STARFOLD_CLIENT_WHEEL and STARFOLD_WHEEL_BIN)",
 ]
