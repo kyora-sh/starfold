@@ -7,6 +7,7 @@ server's libraries."""
 
 import json
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -28,10 +29,20 @@ BINARY = os.environ.get("STARFOLD_WHEEL_BIN", "")
 pytestmark = [
     pytest.mark.wheel,
     pytest.mark.skipif(
-        not (WHEEL and CLIENT_WHEEL and BINARY),
+        not (WHEEL or CLIENT_WHEEL or BINARY),
         reason="set STARFOLD_WHEEL, STARFOLD_CLIENT_WHEEL and STARFOLD_WHEEL_BIN (Linux, with uv and Xvfb)",
     ),
 ]
+CLIENT_EXTRA = re.compile(r"""\s*extra\s*==\s*["']client["']\s*""")
+
+
+def test_all_three_inputs_are_files():
+    for name, value in (
+        ("STARFOLD_WHEEL", WHEEL),
+        ("STARFOLD_CLIENT_WHEEL", CLIENT_WHEEL),
+        ("STARFOLD_WHEEL_BIN", BINARY),
+    ):
+        assert value and Path(value).is_file(), f"{name} is {value!r}, not a file"
 
 
 def _run(*args: str | Path, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
@@ -86,10 +97,10 @@ def test_the_wheel_requires_nothing_outside_an_extra():
     with zipfile.ZipFile(WHEEL) as z:
         (name,) = [n for n in z.namelist() if n.endswith(".dist-info/METADATA")]
         meta = HeaderParser().parsestr(z.read(name).decode())
-    requires = meta.get_all("Requires-Dist") or []
-    assert requires, "the wheel declares no requirements at all, not even its client extra"
-    assert [r for r in requires if "extra ==" not in r] == []
-    assert "client" in (meta.get_all("Provides-Extra") or [])
+    requires = [r.partition(";") for r in meta.get_all("Requires-Dist") or []]
+    assert [r for r, _, marker in requires if not CLIENT_EXTRA.fullmatch(marker)] == []
+    assert sorted(r.replace(" ", "") for r, _, _ in requires) == ["httpx>=0.27", f"starfold=={meta['Version']}"]
+    assert meta.get_all("Provides-Extra") == ["client"]
 
 
 def test_installs_alone(base):
@@ -102,7 +113,7 @@ def test_version_and_attach_help(base):
     version = _run(base / "bin" / "starfold", "--version", env=_env())
     assert version.stdout.startswith("starfold "), version.stdout
     attach = _run(base / "bin" / "starfold", "attach", "--help", env=_env())
-    assert "attach" in attach.stdout + attach.stderr
+    assert (attach.stdout + attach.stderr).startswith("Usage: starfold attach DIR\n")
 
 
 @pytest.mark.parametrize("module", ["starfold_server._native", "starfold_server"])
@@ -137,11 +148,12 @@ def test_the_command_is_the_binarys_own_process(base, display):
     command = [str(base / "bin" / "starfold"), "--addr=127.0.0.1", f"--port={port}", "--audio-enabled=false"]
     p = subprocess.Popen(command, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
+        direct = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         deadline = time.monotonic() + 30
         while True:
             assert p.poll() is None, f"the server exited with {p.returncode}"
             try:
-                with urllib.request.urlopen(f"http://127.0.0.1:{port}/healthz", timeout=1) as res:
+                with direct.open(f"http://127.0.0.1:{port}/healthz", timeout=1) as res:
                     if res.status == 200:
                         break
             except (urllib.error.URLError, OSError):

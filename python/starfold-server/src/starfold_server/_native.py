@@ -47,6 +47,15 @@ def _client() -> tuple[ModuleType, ModuleType]:
     return httpx, starfold
 
 
+def __getattr__(name: str) -> type[Exception]:
+    """The errors under their old home, which pickles made before they moved to _errors name."""
+    if name in ("BinaryNotFoundError", "MissingLibrariesError", "ServerStartError"):
+        from . import _errors
+
+        return getattr(_errors, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
 def _platform() -> str:
     return f"{platform.system() or sys.platform} {platform.machine() or 'unknown'}"
 

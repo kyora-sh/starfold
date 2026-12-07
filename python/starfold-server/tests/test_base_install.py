@@ -122,6 +122,17 @@ def test_local_server_clients_without_the_client_name_the_extra(method):
     assert EXTRA in out
 
 
+def test_errors_pickled_under_their_old_module_load():
+    """0.4.0 defined the errors in _native, so a pickle made then names starfold_server._native."""
+    import pickle
+
+    import starfold_server
+
+    for name in ("BinaryNotFoundError", "MissingLibrariesError", "ServerStartError"):
+        old = b"\x80\x04c" + b"starfold_server._native\n" + name.encode() + b"\n."
+        assert pickle.loads(old) is getattr(starfold_server, name)
+
+
 def test_the_client_is_an_extra_at_the_packages_version():
     tomllib = pytest.importorskip("tomllib")
     project = tomllib.loads((PROJECT / "pyproject.toml").read_text())["project"]

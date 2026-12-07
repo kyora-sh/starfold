@@ -123,10 +123,11 @@ jobs:
             tar -xzf "$a.tar.gz")
           uv build --wheel --out-dir "$RUNNER_TEMP/dist"
           (cd ../starfold && uv build --wheel --out-dir "$RUNNER_TEMP/dist")
-          STARFOLD_WHEEL=$(ls "$RUNNER_TEMP"/dist/starfold_server-*-py3-none-any.whl) \
-            STARFOLD_CLIENT_WHEEL=$(ls "$RUNNER_TEMP"/dist/starfold-*-py3-none-any.whl) \
-            STARFOLD_WHEEL_BIN=$RUNNER_TEMP/$a/starfold \
-            uv run --locked pytest -v -m wheel tests/test_wheel.py
+          STARFOLD_WHEEL=$(ls "$RUNNER_TEMP"/dist/starfold_server-*-py3-none-any.whl)
+          STARFOLD_CLIENT_WHEEL=$(ls "$RUNNER_TEMP"/dist/starfold-*-py3-none-any.whl)
+          STARFOLD_WHEEL_BIN=$RUNNER_TEMP/$a/starfold
+          export STARFOLD_WHEEL STARFOLD_CLIENT_WHEEL STARFOLD_WHEEL_BIN
+          uv run --locked pytest -v -m wheel tests/test_wheel.py
 
   # The release scripts against stand-ins: publish.sh with gh (a fresh release, a re-run that
   # completes a partial one, the mismatches that must fail), the install job's pip step with uv
