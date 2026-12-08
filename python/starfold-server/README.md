@@ -2,11 +2,23 @@
 
 The starfold server for Python: its binary, the `starfold` command, and `start_server()`, which
 starts a server on this machine and hands you a [`starfold`](https://pypi.org/project/starfold/) client
-signed in to it. Installing it installs the client too, at the same version.
+signed in to it.
+
+From 0.4.1 it depends on nothing on its own (up to 0.4.0 it installed the client): the binary
+and the `starfold` command, which imports only Python's standard library before it runs the
+binary (on Linux and macOS the binary replaces the command's process; on Windows it runs as a
+child process).
 
 ```sh
 uv add starfold-server   # or: pip install starfold-server
 starfold --version
+```
+
+`start_server()` and `LocalServer`'s clients need the client, which the `client` extra installs
+at the same version. Without it they raise an `ImportError` that says so.
+
+```sh
+uv add "starfold-server[client]"   # or: pip install "starfold-server[client]"
 ```
 
 There are wheels for Linux x86_64 and aarch64 (glibc 2.39+), macOS arm64 and Windows x86_64,
@@ -41,7 +53,8 @@ needs a display (`DISPLAY`, e.g. from Xvfb); it doesn't start one.
 
 `binary_path()` is the binary: `$STARFOLD_BIN` if set, else the wheel's. The `starfold` command
 runs it (`starfold --help`). `BinaryNotFoundError`, `MissingLibrariesError` and
-`ServerStartError` are `starfold.StarfoldError`s.
+`ServerStartError` are `starfold.StarfoldError`s when the client is installed, and plain
+`Exception`s without it.
 
 On Linux the server uses the system's libyuv, Opus and PulseAudio libraries and needs glibc
 2.39 or newer (Ubuntu 24.04 or newer):
@@ -52,14 +65,23 @@ sudo apt install libyuv0 libopus0 libpulse0
 
 Without them, `start_server()` and `starfold` say which libraries are missing.
 
+## From 0.4.1
+
+Up to 0.4.0, `pip install starfold-server` also installed the client (`starfold` and httpx).
+From 0.4.1 that takes `pip install "starfold-server[client]"`; without it, `import starfold`
+raises `ModuleNotFoundError`, and `start_server()`, `LocalServer.client()` and
+`LocalServer.async_client()` raise an `ImportError` naming the extra. The `starfold` command,
+`binary_path()` and `check_libraries()` need nothing else.
+
 ## From 0.3.2
 
 Up to 0.3.2 all of this was in the `starfold` package: `pip install starfold` and
-`starfold.start_server(...)` become `pip install starfold-server` and
-`starfold_server.start_server(...)`, and `LocalServer`, `binary_path`, `check_libraries`,
+`starfold.start_server(...)` become `pip install "starfold-server[client]"` and
+`starfold_server.start_server(...)` (in 0.4.0 the plain `pip install starfold-server` brought
+the client too), and `LocalServer`, `binary_path`, `check_libraries`,
 `BinaryNotFoundError`, `MissingLibrariesError` and `ServerStartError` are imported from
 `starfold_server`. `pip install "starfold[pillow]"` with the server becomes
-`pip install starfold-server "starfold[pillow]"`, and `uvx starfold` / `pipx run starfold`
+`pip install "starfold-server[client]" "starfold[pillow]"`, and `uvx starfold` / `pipx run starfold`
 become `uvx --from starfold-server starfold` / `pipx run --spec starfold-server starfold`. The
 client's imports (`Starfold`, `AsyncStarfold`, `act`, `StarfoldError` and the client's other
 errors) stay in `starfold`. Staying on `starfold==0.3.2` changes nothing: it still carries the server.
@@ -70,3 +92,8 @@ errors) stay in `starfold`. Staying on `starfold==0.3.2` changes nothing: it sti
 uv run pytest                                      # unit tests, no server
 STARFOLD_BIN=../../target/release/starfold uv run pytest -m integration   # Linux, Xvfb + xterm
 ```
+
+`tests/test_wheel.py` installs the built wheel in fresh environments, alone and with `[client]`
+(Linux, uv and Xvfb; CI's Python job runs it): set `STARFOLD_WHEEL` to `uv build --wheel`'s
+wheel, `STARFOLD_CLIENT_WHEEL` to the client's and `STARFOLD_WHEEL_BIN` to a release's Linux
+binary.

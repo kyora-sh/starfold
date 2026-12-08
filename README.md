@@ -94,7 +94,8 @@ pip install starfold-server && starfold --version
 ```
 
 Both can start a server from code (`startServer()` from `@starfold/server` in TypeScript,
-`start_server()` from `starfold_server` in Python) on loopback with a generated password, and give
+`start_server()` from `starfold_server` in Python, with `pip install "starfold-server[client]"`;
+from 0.4.1 the plain install depends on nothing, and up to 0.4.0 it installed the client) on loopback with a generated password, and give
 a client already signed in to it; see [packages/server](packages/server/README.md) and
 [python/starfold-server](python/starfold-server/README.md). On other platforms `@starfold/server`
 installs without a binary, and `pip install starfold-server` finds no distribution: install its

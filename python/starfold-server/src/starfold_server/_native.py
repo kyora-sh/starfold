@@ -1,4 +1,8 @@
-"""The starfold server binary this package's platform wheels carry, and starting it locally."""
+"""The starfold server binary this package's platform wheels carry, and starting it locally.
+
+Only the standard library is imported here: the `starfold` command runs from this module, and the
+client (the `client` extra) is imported when start_server() or a LocalServer's client needs it.
+"""
 
 from __future__ import annotations
 
@@ -19,31 +23,37 @@ import time
 import weakref
 from collections.abc import Mapping, Sequence
 from pathlib import Path
+from types import ModuleType
+from typing import TYPE_CHECKING
 
-import httpx
-from starfold import AsyncStarfold, Starfold, StarfoldError
+if TYPE_CHECKING:
+    from starfold import AsyncStarfold, Starfold
 
 SUPPORTED = ("Linux x86_64 (glibc 2.39+)", "Linux aarch64 (glibc 2.39+)", "macOS arm64", "Windows x86_64")
 APT_LINE = "sudo apt install libyuv0 libopus0 libpulse0"
+CLIENT_MISSING = (
+    "start_server() and LocalServer's clients need the starfold client, which starfold-server "
+    "installs with its client extra: pip install 'starfold-server[client]'"
+)
 
 
-class BinaryNotFoundError(StarfoldError):
-    """No starfold server binary for this platform: neither $STARFOLD_BIN nor a platform wheel's."""
+def _client() -> tuple[ModuleType, ModuleType]:
+    """httpx and the starfold client, or an ImportError that names the extra bringing them."""
+    try:
+        import httpx
+        import starfold
+    except ImportError as e:
+        raise ImportError(CLIENT_MISSING, name=e.name) from e
+    return httpx, starfold
 
 
-class MissingLibrariesError(StarfoldError):
-    """The server binary's shared libraries don't all resolve on this Linux system."""
+def __getattr__(name: str) -> type[Exception]:
+    """The errors under their old home, which pickles made before they moved to _errors name."""
+    if name in ("BinaryNotFoundError", "MissingLibrariesError", "ServerStartError"):
+        from . import _errors
 
-
-class ServerStartError(StarfoldError):
-    """start_server() failed: the server exited, didn't answer in time, or its port was taken.
-
-    `output` holds the server's last lines of output.
-    """
-
-    def __init__(self, message: str, output: str = "") -> None:
-        super().__init__(message)
-        self.output = output
+        return getattr(_errors, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def _platform() -> str:
@@ -55,25 +65,35 @@ def _bundled() -> Path:
     return Path(__file__).parent / "_bin" / name
 
 
+def _find_binary() -> str:
+    """binary_path() without the package's errors: a LookupError says why there is no binary."""
+    env = os.environ.get("STARFOLD_BIN")
+    if env:
+        if not Path(env).is_file():
+            raise LookupError(f"STARFOLD_BIN is {env}, which isn't a file")
+        return env
+    bundled = _bundled()
+    if bundled.is_file():
+        return str(bundled)
+    raise LookupError(
+        f"no starfold server binary for this platform ({_platform()}): the starfold-server wheels carry one "
+        f"for {', '.join(SUPPORTED)}, and this install has none. Set STARFOLD_BIN to a starfold binary to start "
+        "one here; the client (Starfold(url)) still works against a server running elsewhere."
+    )
+
+
 def binary_path() -> str:
     """The starfold server binary: $STARFOLD_BIN if set, else the one this platform's wheel carries.
 
     Raises BinaryNotFoundError when there is neither; the client still works against a server
     running elsewhere.
     """
-    env = os.environ.get("STARFOLD_BIN")
-    if env:
-        if not Path(env).is_file():
-            raise BinaryNotFoundError(f"STARFOLD_BIN is {env}, which isn't a file")
-        return env
-    bundled = _bundled()
-    if bundled.is_file():
-        return str(bundled)
-    raise BinaryNotFoundError(
-        f"no starfold server binary for this platform ({_platform()}): the starfold-server wheels carry one "
-        f"for {', '.join(SUPPORTED)}, and this install has none. Set STARFOLD_BIN to a starfold binary to start "
-        "one here; the client (Starfold(url)) still works against a server running elsewhere."
-    )
+    try:
+        return _find_binary()
+    except LookupError as e:
+        from ._errors import BinaryNotFoundError
+
+        raise BinaryNotFoundError(str(e)) from None
 
 
 def _ldd_missing(output: str) -> list[str]:
@@ -94,29 +114,38 @@ def missing_libraries_message(missing: Sequence[str]) -> str:
     )
 
 
-def check_libraries(path: str) -> None:
-    """On Linux, raises MissingLibrariesError naming the shared libraries `path` needs and can't find."""
+def _missing_libraries(path: str) -> list[str]:
     if not sys.platform.startswith("linux"):
-        return
+        return []
     ldd = shutil.which("ldd")
     if ldd is None:
-        return
+        return []
     try:
         r = subprocess.run([ldd, "--", path], capture_output=True, text=True, timeout=30)
     except (OSError, subprocess.TimeoutExpired):
-        return
-    missing = _ldd_missing(r.stdout + "\n" + r.stderr)
+        return []
+    return _ldd_missing(r.stdout + "\n" + r.stderr)
+
+
+def check_libraries(path: str) -> None:
+    """On Linux, raises MissingLibrariesError naming the shared libraries `path` needs and can't find."""
+    missing = _missing_libraries(path)
     if missing:
+        from ._errors import MissingLibrariesError
+
         raise MissingLibrariesError(missing_libraries_message(missing))
 
 
 def main() -> None:
     """The `starfold` command: runs the server binary with the given arguments and its exit code."""
     try:
-        path = binary_path()
-        check_libraries(path)
-    except StarfoldError as e:
+        path = _find_binary()
+    except LookupError as e:
         print(f"starfold: {e}", file=sys.stderr)
+        sys.exit(1)
+    missing = _missing_libraries(path)
+    if missing:
+        print(f"starfold: {missing_libraries_message(missing)}", file=sys.stderr)
         sys.exit(1)
     if sys.platform == "win32":
         sys.exit(subprocess.call([path, *sys.argv[1:]]))
@@ -213,12 +242,14 @@ class LocalServer:
         Starfold(server.url, password=server.password, timeout=...).
         """
         if self._client is None:
-            self._client = Starfold(self.url, password=self.password, timeout=timeout)
+            _, starfold = _client()
+            self._client = starfold.Starfold(self.url, password=self.password, timeout=timeout)
         return self._client
 
     def async_client(self, timeout: float = 30.0) -> AsyncStarfold:
         """A new AsyncStarfold client signed in to this server; close it yourself (`async with`)."""
-        return AsyncStarfold(self.url, password=self.password, timeout=timeout)
+        _, starfold = _client()
+        return starfold.AsyncStarfold(self.url, password=self.password, timeout=timeout)
 
     def close(self, timeout: float = 10.0) -> None:
         """Stops the server: SIGTERM (on Windows, terminate), then SIGKILL after `timeout` seconds.
@@ -366,8 +397,12 @@ def start_server(
     process's environment for the server; `binary` defaults to `binary_path()`. On Linux it needs
     a display (DISPLAY, e.g. from Xvfb); it doesn't start one. Raises ServerStartError, with the
     server's last output in `output`, if it exits, doesn't answer within `timeout` seconds or
-    can't have its port.
+    can't have its port. It needs the client extra (`pip install 'starfold-server[client]'`) and
+    raises ImportError, saying so, without it.
     """
+    _client()
+    from ._errors import ServerStartError
+
     path = binary or binary_path()
     check_libraries(path)
     password = password or secrets.token_urlsafe(24)
@@ -399,6 +434,9 @@ class _PortTaken(Exception):
 
 
 def _wait_ready(server: LocalServer, deadline: float) -> None:
+    httpx, _ = _client()
+    from ._errors import ServerStartError
+
     with httpx.Client(timeout=1.0, trust_env=False) as http:
         while True:
             if server.process.poll() is not None:
