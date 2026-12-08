@@ -4,7 +4,8 @@ A client for agents and scripts driving a starfold desktop: screenshots, waiting
 screen, mouse and keyboard, recordings and files. It is the client alone: no server binary and
 no `starfold` command. To run a server on this machine, install
 [`starfold-server`](https://pypi.org/project/starfold-server/); to start one from Python, install
-`starfold-server[client]`, which brings this package with it.
+`starfold-server[client]`, which brings this package with it (from 0.4.1; up to 0.4.0 the plain
+`starfold-server` install brought it too).
 
 ```sh
 uv add starfold   # or: pip install starfold

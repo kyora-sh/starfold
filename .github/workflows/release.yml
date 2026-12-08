@@ -122,7 +122,7 @@ jobs:
           python3 -I .github/release/versions.py check package-json-file packages/server/package.json "$version" ||
             { echo "::error::packages/server/package.json doesn't declare $version, crates/starfold-server/Cargo.toml's version"; exit 1; }
           python3 -I .github/release/versions.py check-pin pyproject python/starfold-server/pyproject.toml starfold "$version" ||
-            { echo "::error::python/starfold-server/pyproject.toml doesn't require exactly starfold==$version"; exit 1; }
+            { echo "::error::python/starfold-server/pyproject.toml doesn't require exactly starfold==$version under its client extra"; exit 1; }
           python3 -I .github/release/versions.py check-pin package-json-file packages/server/package.json starfold "$version" ||
             { echo "::error::packages/server/package.json doesn't depend on exactly starfold $version"; exit 1; }
           if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "v$version" ]; then
@@ -630,8 +630,8 @@ jobs:
       - uses: astral-sh/setup-uv@v7
         with:
           version: 0.11.8
-      # Each pyproject.toml declares the version, and starfold-server's requires exactly that
-      # starfold (the Version job checked them against Cargo.toml and the tag); they are checked
+      # Each pyproject.toml declares the version, and starfold-server's client extra requires exactly
+      # that starfold (the Version job checked them against Cargo.toml and the tag); they are checked
       # again here, never rewritten.
       - name: Build
         run: |
@@ -643,7 +643,7 @@ jobs:
             cmp "../$p/LICENSE" ../../LICENSE || { echo "::error::python/$p/LICENSE isn't the repository's LICENSE"; exit 1; }
           done
           versions check-pin pyproject ../starfold-server/pyproject.toml starfold "$VERSION" ||
-            { echo "::error::python/starfold-server/pyproject.toml doesn't require exactly starfold==$VERSION"; exit 1; }
+            { echo "::error::python/starfold-server/pyproject.toml doesn't require exactly starfold==$VERSION under its client extra"; exit 1; }
           uv build --out-dir "$GITHUB_WORKSPACE/dist"
           (cd ../starfold-server && uv build --wheel --out-dir "$GITHUB_WORKSPACE/dist")
       # The versions, the pin and the MIT licence text, the repository's LICENSE, inside every
@@ -1348,8 +1348,8 @@ jobs:
 
   # PyPI gets two projects: starfold, the client (its sdist and pure wheel), and starfold-server
   # (its four platform wheels only: no sdist and no pure wheel, so pip on another platform finds no
-  # starfold-server rather than one without a binary). starfold goes first: starfold-server requires
-  # exactly that version of it.
+  # starfold-server rather than one without a binary). starfold goes first: starfold-server's client
+  # extra requires exactly that version of it.
   pypi:
     name: PyPI dry run (starfold, starfold-server)
     needs: [version, python, native, release]
@@ -1418,8 +1418,8 @@ jobs:
           packages-dir: pypi/
           skip-existing: true
 
-  # Only once PyPI lists starfold at the version, so an install of starfold-server resolves its
-  # starfold==<version> from the moment it is there.
+  # Only once PyPI lists starfold at the version, so an install of starfold-server[client] resolves
+  # its starfold==<version> from the moment it is there.
   pypi-server-publish:
     name: PyPI publish (starfold-server)
     needs: [version, release, pypi-publish]

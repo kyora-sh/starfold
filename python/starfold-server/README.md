@@ -29,8 +29,8 @@ wheel, `starfold_server-<version>-py3-none-any.whl` from the
 starfold binary built for the platform; or install `starfold`, the client alone, which works
 against a server running elsewhere.
 
-From a checkout: `uv add --editable path/to/starfold/python/starfold-server` (with `STARFOLD_BIN`
-set to a built binary, since a checkout carries none).
+From a checkout: `uv add --editable path/to/starfold/python/starfold-server --extra client` (with
+`STARFOLD_BIN` set to a built binary, since a checkout carries none).
 
 ```python
 from starfold_server import start_server

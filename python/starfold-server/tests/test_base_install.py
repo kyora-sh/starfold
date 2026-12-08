@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 
 PROJECT = Path(__file__).resolve().parents[1]
-EXTRA = "pip install 'starfold-server[client]'"
+EXTRA = 'pip install "starfold-server[client]"'
 WITHOUT_CLIENT = "import sys\nsys.modules['starfold'] = None\nsys.modules['httpx'] = None\n"
 
 posix_only = pytest.mark.skipif(sys.platform == "win32", reason="a shell script stands in for the binary")

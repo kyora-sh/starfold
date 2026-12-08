@@ -33,7 +33,7 @@ SUPPORTED = ("Linux x86_64 (glibc 2.39+)", "Linux aarch64 (glibc 2.39+)", "macOS
 APT_LINE = "sudo apt install libyuv0 libopus0 libpulse0"
 CLIENT_MISSING = (
     "start_server() and LocalServer's clients need the starfold client, which starfold-server "
-    "installs with its client extra: pip install 'starfold-server[client]'"
+    'installs with its client extra: pip install "starfold-server[client]"'
 )
 
 
@@ -397,7 +397,7 @@ def start_server(
     process's environment for the server; `binary` defaults to `binary_path()`. On Linux it needs
     a display (DISPLAY, e.g. from Xvfb); it doesn't start one. Raises ServerStartError, with the
     server's last output in `output`, if it exits, doesn't answer within `timeout` seconds or
-    can't have its port. It needs the client extra (`pip install 'starfold-server[client]'`) and
+    can't have its port. It needs the client extra (`pip install "starfold-server[client]"`) and
     raises ImportError, saying so, without it.
     """
     _client()
