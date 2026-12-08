@@ -1,6 +1,6 @@
 {
 	"name": "starfold",
-	"version": "0.4.0",
+	"version": "0.4.1",
 	"description": "TypeScript client for starfold: screenshots, waiting for the screen, mouse and keyboard",
 	"license": "MIT",
 	"repository": {
