@@ -1,5 +1,5 @@
-"""versions.py's check of starfold-server's exact pin on the client: bare, or under a declared client
-extra and no other marker, in pyproject.toml and in a wheel's METADATA."""
+"""versions.py's check of starfold-server's exact pin on the client: `starfold==<version>` under the
+client extra and nowhere else, in pyproject.toml and in a wheel's METADATA."""
 
 import subprocess
 import sys
@@ -17,9 +17,11 @@ pytestmark = [
 ]
 
 
-def _pin(kind: str, path: Path) -> subprocess.CompletedProcess[str]:
+def _check_pin(kind: str, path: Path, expected: str = "1.2.3") -> subprocess.CompletedProcess[str]:
     return subprocess.run(
-        [sys.executable, "-I", str(VERSIONS), "pin", kind, str(path), "starfold"], capture_output=True, text=True
+        [sys.executable, "-I", str(VERSIONS), "check-pin", kind, str(path), "starfold", expected],
+        capture_output=True,
+        text=True,
     )
 
 
@@ -37,29 +39,51 @@ def _wheel(tmp_path: Path, headers: list[str]) -> Path:
     return w
 
 
+def _extra(*requirements: str) -> str:
+    listed = ", ".join(f'"{r}"' for r in requirements)
+    return f"dependencies = []\n[project.optional-dependencies]\nclient = [{listed}]\n"
+
+
+def test_pyproject_accepts_the_pin_in_the_client_extra(tmp_path):
+    r = _check_pin("pyproject", _pyproject(tmp_path, _extra("starfold==1.2.3", "httpx>=0.27")))
+    assert r.returncode == 0, r.stderr
+
+
 @pytest.mark.parametrize(
     "body",
     [
-        'dependencies = []\n[project.optional-dependencies]\nclient = ["starfold==1.2.3", "httpx>=0.27"]\n',
         'dependencies = ["starfold==1.2.3"]\n',
-    ],
-)
-def test_pyproject_pin_in_the_client_extra_or_bare(tmp_path, body):
-    r = _pin("pyproject", _pyproject(tmp_path, body))
-    assert (r.returncode, r.stdout.strip()) == (0, "1.2.3"), r.stderr
-
-
-@pytest.mark.parametrize(
-    "body",
-    [
+        'dependencies = ["starfold==1.2.3"]\n[project.optional-dependencies]\nclient = ["httpx>=0.27"]\n',
+        _extra("starfold>=1.2.3"),
+        _extra("starfold~=1.2.3"),
+        _extra("starfold==1.2.*"),
+        _extra("starfold"),
+        _extra("httpx>=0.27"),
+        "dependencies = []\n",
+        _extra("starfold==1.2.4"),
         "dependencies = [\"starfold==1.2.3; extra == 'client'\"]\n",
         'dependencies = []\n[project.optional-dependencies]\nother = ["starfold==1.2.3"]\n',
+        'dependencies = []\n[project.optional-dependencies]\nclient = ["starfold==1.2.3"]\nother = ["starfold>=1"]\n',
         "dependencies = []\n[project.optional-dependencies]\nclient = [\"starfold==1.2.3; extra == 'client'\"]\n",
     ],
-    ids=["marker-in-base-dependencies", "another-extra", "marker-inside-the-extra"],
+    ids=[
+        "bare",
+        "bare-beside-the-extra",
+        "loose",
+        "compatible",
+        "wildcard",
+        "unversioned",
+        "missing",
+        "no-extras",
+        "wrong-version",
+        "marker-in-base-dependencies",
+        "another-extra",
+        "a-second-in-another-extra",
+        "marker-inside-the-extra",
+    ],
 )
-def test_pyproject_refuses_a_pin_outside_a_plain_client_extra(tmp_path, body):
-    assert _pin("pyproject", _pyproject(tmp_path, body)).returncode != 0
+def test_pyproject_check_pin_refuses(tmp_path, body):
+    assert _check_pin("pyproject", _pyproject(tmp_path, body)).returncode != 0
 
 
 @pytest.mark.parametrize(
@@ -67,24 +91,41 @@ def test_pyproject_refuses_a_pin_outside_a_plain_client_extra(tmp_path, body):
     [
         ["Requires-Dist: starfold==1.2.3 ; extra == 'client'", "Provides-Extra: client"],
         ['Requires-Dist: starfold==1.2.3; extra == "client"', "Provides-Extra: client"],
-        ["Requires-Dist: starfold==1.2.3"],
     ],
 )
-def test_wheel_pin_under_a_declared_client_extra_or_bare(tmp_path, headers):
-    r = _pin("wheel", _wheel(tmp_path, headers))
-    assert (r.returncode, r.stdout.strip()) == (0, "1.2.3"), r.stderr
+def test_wheel_accepts_the_pin_under_a_declared_client_extra(tmp_path, headers):
+    r = _check_pin("wheel", _wheel(tmp_path, headers))
+    assert r.returncode == 0, r.stderr
 
 
 @pytest.mark.parametrize(
     "headers",
     [
+        ["Requires-Dist: starfold==1.2.3"],
+        ["Requires-Dist: starfold==1.2.3", "Provides-Extra: client"],
+        ["Requires-Dist: starfold>=1.2.3 ; extra == 'client'", "Provides-Extra: client"],
+        ["Requires-Dist: starfold ; extra == 'client'", "Provides-Extra: client"],
+        ["Requires-Dist: httpx>=0.27 ; extra == 'client'", "Provides-Extra: client"],
+        ["Requires-Dist: starfold==1.2.4 ; extra == 'client'", "Provides-Extra: client"],
         ["Requires-Dist: starfold==1.2.3 ; extra == 'client'"],
         ["Requires-Dist: starfold==1.2.3 ; extra == 'client'", "Provides-Extra: other"],
         ["Requires-Dist: starfold==1.2.3 ; extra == \"client'", "Provides-Extra: client"],
         ["Requires-Dist: starfold==1.2.3 ; extra == 'other'", "Provides-Extra: other"],
         ["Requires-Dist: starfold==1.2.3 ; sys_platform == 'win32'"],
     ],
-    ids=["extra-not-declared", "another-extra-declared", "mismatched-quotes", "another-extra", "another-marker"],
+    ids=[
+        "bare",
+        "bare-with-the-extra-declared",
+        "loose",
+        "unversioned",
+        "missing",
+        "wrong-version",
+        "extra-not-declared",
+        "another-extra-declared",
+        "mismatched-quotes",
+        "another-extra",
+        "another-marker",
+    ],
 )
-def test_wheel_refuses_a_pin_outside_a_declared_client_extra(tmp_path, headers):
-    assert _pin("wheel", _wheel(tmp_path, headers)).returncode != 0
+def test_wheel_check_pin_refuses(tmp_path, headers):
+    assert _check_pin("wheel", _wheel(tmp_path, headers)).returncode != 0
