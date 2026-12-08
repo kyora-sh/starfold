@@ -17,7 +17,7 @@
 #   - each npm server package's and platform wheel's binary is byte for byte the default archive's
 #     (expected-files.sh native pairs them), each server package and platform wheel states its
 #     platform's licence expression (python-platform-wheel.py licence), and every starfold_server wheel
-#     requires exactly starfold==<version>;
+#     requires exactly starfold==<version> under its client extra;
 #   - the starfold npm tarball is the client alone (no bin, dependencies or optionalDependencies), and
 #     @starfold/server's depends on exactly starfold@<version> and the four server packages at it;
 #   - the x264 source files match third_party/x264's SHA256SUMS;
@@ -45,7 +45,7 @@ for f in packages/starfold/package.json packages/server/package.json; do
 		fail "$f doesn't declare $v, crates/starfold-server/Cargo.toml's version"
 done
 versions check-pin pyproject "$root/python/starfold-server/pyproject.toml" starfold "$v" ||
-	fail "python/starfold-server/pyproject.toml doesn't require exactly starfold==$v"
+	fail "python/starfold-server/pyproject.toml doesn't require exactly starfold==$v under its client extra"
 versions check-pin package-json-file "$root/packages/server/package.json" starfold "$v" ||
 	fail "packages/server/package.json doesn't depend on exactly starfold $v"
 
@@ -92,7 +92,7 @@ sys.exit(f"{sys.argv[1]}: not the client alone: {extra}" if extra else 0)
 ' "$dist/$client" || fail "$client carries a command or a server"
 server_pure=starfold-python-$v/starfold_server-$v-py3-none-any.whl
 versions check wheel "$dist/$server_pure" "$v" || fail "$server_pure: Version isn't $v"
-versions check-pin wheel "$dist/$server_pure" starfold "$v" || fail "$server_pure doesn't require exactly starfold==$v"
+versions check-pin wheel "$dist/$server_pure" starfold "$v" || fail "$server_pure doesn't require exactly starfold==$v under its client extra"
 versions check package-json "$dist/starfold-web-embed-$v/starfold-web-embed-$v.tgz" "$v" ||
 	fail "the embeddable client's package.json version isn't $v"
 
@@ -126,7 +126,7 @@ while read -r target suffix archive tgz wheel <&3; do
 		fail "$tgz: package.json's license isn't $licence"
 	if [ "$wheel" != - ]; then
 		versions check wheel "$dist/$wheel" "$v" || fail "$wheel: Version isn't $v"
-		versions check-pin wheel "$dist/$wheel" starfold "$v" || fail "$wheel doesn't require exactly starfold==$v"
+		versions check-pin wheel "$dist/$wheel" starfold "$v" || fail "$wheel doesn't require exactly starfold==$v under its client extra"
 		got=$(member "$dist/$wheel" "starfold_server/_bin/$binary" | sum)
 		[ "$got" = "$want" ] || fail "$wheel: starfold_server/_bin/$binary is $got, $archive has $want"
 		member "$dist/$wheel" "starfold_server-$v.dist-info/METADATA" | python3 -I -c '

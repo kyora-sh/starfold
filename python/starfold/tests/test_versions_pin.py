@@ -110,8 +110,13 @@ def test_wheel_accepts_the_pin_under_a_declared_client_extra(tmp_path, headers):
         ["Requires-Dist: starfold==1.2.3 ; extra == 'client'"],
         ["Requires-Dist: starfold==1.2.3 ; extra == 'client'", "Provides-Extra: other"],
         ["Requires-Dist: starfold==1.2.3 ; extra == \"client'", "Provides-Extra: client"],
-        ["Requires-Dist: starfold==1.2.3 ; extra == 'other'", "Provides-Extra: other"],
-        ["Requires-Dist: starfold==1.2.3 ; sys_platform == 'win32'"],
+        ["Requires-Dist: starfold==1.2.3 ; extra == 'other'", "Provides-Extra: client", "Provides-Extra: other"],
+        ["Requires-Dist: starfold==1.2.3 ; sys_platform == 'win32'", "Provides-Extra: client"],
+        [
+            "Requires-Dist: starfold==1.2.3 ; extra == 'client'",
+            "Requires-Dist: starfold>=1",
+            "Provides-Extra: client",
+        ],
     ],
     ids=[
         "bare",
@@ -125,6 +130,7 @@ def test_wheel_accepts_the_pin_under_a_declared_client_extra(tmp_path, headers):
         "mismatched-quotes",
         "another-extra",
         "another-marker",
+        "a-second-requirement",
     ],
 )
 def test_wheel_check_pin_refuses(tmp_path, headers):
