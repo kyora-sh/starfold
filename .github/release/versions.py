@@ -16,13 +16,15 @@ Kinds:
   sdist <.tar.gz>             the first Version header of <name>-<version>/PKG-INFO
   dsc <.dsc>                  the Version field of the source package's paragraph
 
-Pins, the dependency on <name> as exactly one version (`<name>==<version>`, or a bare version in a
-package.json; a range, a marker it doesn't allow, a second requirement on <name> or none fails):
-  pyproject <pyproject.toml>  [project] dependencies and the `client` extra, with no marker
+Pins, the dependency on <name> as exactly one version (`<name>==<version>` under the client extra, or a
+bare version in a package.json; a range, a pin outside the client extra, a second requirement on <name>
+or none fails):
+  pyproject <pyproject.toml>  the `client` extra, with no marker; [project] dependencies and every other
+                              extra must not name <name>
   package-json <tarball>      package/package.json's "dependencies"
   package-json-file <file>    a package.json's "dependencies"
-  wheel <.whl>                the .dist-info/METADATA's Requires-Dist headers, bare or with the marker
-                              `extra == "client"` (either quotes, matching) when Provides-Extra declares client
+  wheel <.whl>                the .dist-info/METADATA's Requires-Dist headers, with the marker
+                              `extra == "client"` (either quotes, matching) and Provides-Extra declaring client
 
 A version must be one line of letters, digits and . + ~ : - (anything else, a newline included,
 fails), so a value can't hide behind a shell's trimming.
@@ -112,19 +114,20 @@ def normalized(name):
     return re.sub(r"[-_.]+", "-", name).lower()
 
 
-def python_pin(requirements, dep, where, extras=()):
-    """The version of the one requirement on `dep` among PEP 508 strings, which must be `dep==<version>`,
-    with no marker or, when `extras` declares client, exactly `extra == "client"`."""
-    on_dep = [r for r in requirements if normalized(re.match(r"\s*([A-Za-z0-9._-]*)", r).group(1)) == normalized(dep)]
+def on(requirements, dep):
+    return [r for r in requirements if normalized(re.match(r"\s*([A-Za-z0-9._-]*)", r).group(1)) == normalized(dep)]
+
+
+def client_pin(requirements, dep, where, marker):
+    """The version of the one requirement on `dep` among PEP 508 strings, which must be `dep==<version>`
+    and carry the client extra's marker exactly when `marker` (a wheel's METADATA) asks for it."""
+    on_dep = on(requirements, dep)
     if len(on_dep) != 1:
         fail(f"{where}: {len(on_dep)} requirements on {dep}, not one: {on_dep}")
-    m = re.fullmatch(
-        r"""\s*[A-Za-z0-9._-]+\s*==\s*([^\s;,\[\]]+)\s*(;\s*extra\s*==\s*(["'])client\3\s*)?""", on_dep[0]
-    )
+    tail = r"""\s*;\s*extra\s*==\s*(["'])client\2\s*""" if marker else r"\s*"
+    m = re.fullmatch(r"\s*[A-Za-z0-9._-]+\s*==\s*([^\s;,\[\]]+)" + tail, on_dep[0])
     if not m:
-        fail(f"{where}: {on_dep[0]!r} isn't an exact pin ({dep}==<version>), bare or for the client extra")
-    if m.group(2) and "client" not in extras:
-        fail(f"{where}: {on_dep[0]!r} is for the client extra, which isn't declared")
+        fail(f"{where}: {on_dep[0]!r} isn't an exact pin ({dep}==<version>) for the client extra")
     return m.group(1)
 
 
@@ -132,8 +135,12 @@ def read_pin(kind, path, dep):
     if kind == "pyproject":
         with open(path, "rb") as f:
             project = tomllib.load(f)["project"]
-        deps = [*project.get("dependencies", []), *project.get("optional-dependencies", {}).get("client", [])]
-        return python_pin(deps, dep, path)
+        extras = project.get("optional-dependencies", {})
+        elsewhere = on(project.get("dependencies", []), dep)
+        elsewhere += [r for name, reqs in extras.items() if name != "client" for r in on(reqs, dep)]
+        if elsewhere:
+            fail(f"{path}: {elsewhere} require {dep} outside the client extra")
+        return client_pin(extras.get("client", []), dep, path, marker=False)
     if kind in ("package-json", "package-json-file"):
         deps = package_json(kind, path).get("dependencies") or {}
         if dep not in deps:
@@ -142,8 +149,9 @@ def read_pin(kind, path, dep):
     if kind == "wheel":
         text, where = wheel_metadata(path)
         meta = HeaderParser().parsestr(text)
-        extras = [e.strip() for e in meta.get_all("Provides-Extra") or []]
-        return python_pin(meta.get_all("Requires-Dist") or [], dep, where, extras)
+        if "client" not in [e.strip() for e in meta.get_all("Provides-Extra") or []]:
+            fail(f"{where}: no Provides-Extra: client")
+        return client_pin(meta.get_all("Requires-Dist") or [], dep, where, marker=True)
     fail(f"no pins for kind {kind}")
 
 
