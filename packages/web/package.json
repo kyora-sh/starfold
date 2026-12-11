@@ -3,7 +3,7 @@
 	"private": true,
 	"description": "The browser client the server embeds; build.rs bundles src/ with esbuild.",
 	"scripts": {
-		"typecheck": "tsc -p . && tsc -p tsconfig.worker.json && tsc -p tsconfig.worklet.json",
+		"typecheck": "tsrs -p . && tsrs -p tsconfig.worker.json && tsrs -p tsconfig.worklet.json",
 		"test": "bun test"
 	},
 	"devDependencies": {

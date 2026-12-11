@@ -7,7 +7,7 @@
 		"postinstall": "fumadocs-mdx",
 		"dev": "next dev",
 		"build": "next build",
-		"check-types": "fumadocs-mdx && next typegen && tsc --noEmit",
+		"check-types": "fumadocs-mdx && next typegen && tsrs --noEmit",
 		"check-flags": "bun scripts/check-flags.ts",
 		"preview": "opennextjs-cloudflare build && opennextjs-cloudflare preview",
 		"deploy": "opennextjs-cloudflare build && wrangler deploy"
@@ -31,6 +31,7 @@
 		"@types/react-dom": "^19.2.3",
 		"postcss": "^8.5.8",
 		"tailwindcss": "^4.2.1",
+		"tsrs": "7.1.0-beta.tsrs9",
 		"typescript": "^5.9.3",
 		"wrangler": "4.152.0"
 	}

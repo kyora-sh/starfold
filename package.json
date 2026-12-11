@@ -14,6 +14,7 @@
 	},
 	"devDependencies": {
 		"oxfmt": "0.59.0",
-		"oxlint": "1.80.0"
+		"oxlint": "1.80.0",
+		"tsrs": "7.1.0-beta.tsrs9"
 	}
 }
