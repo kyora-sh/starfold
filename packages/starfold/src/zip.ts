@@ -45,7 +45,7 @@ export async function unzip(
 		if (method === 0) {
 			out.set(name, raw);
 		} else if (method === 8) {
-			const stream = new Blob([raw])
+			const stream = new Blob([raw as Uint8Array<ArrayBuffer>])
 				.stream()
 				.pipeThrough(new DecompressionStream('deflate-raw'));
 			// oxlint-disable-next-line no-await-in-loop

@@ -24,7 +24,7 @@
 	},
 	"scripts": {
 		"build": "rm -rf dist && tsc -p tsconfig.build.json",
-		"typecheck": "tsc -p .",
+		"typecheck": "tsrs -p .",
 		"test": "bun run build && bun test test/",
 		"test:integration": "node test/integration.mjs"
 	},
