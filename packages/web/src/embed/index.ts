@@ -16,6 +16,7 @@ import { createCursor } from '../client/cursor';
 import { setupKeyboard } from '../client/keyboard';
 import { setupPointer } from '../client/pointer';
 import { createVideo } from '../client/video';
+import { onDprChange } from '../client/view';
 import { displayHz } from '../pace';
 import { cmd } from '../protocol';
 import type { FromWorker, ToWorker } from '../protocol';
@@ -285,6 +286,7 @@ export function mount(container: HTMLElement, options: MountOptions): Handle {
 	});
 	resized.observe(container);
 	disposers.add('resize observer', () => resized.disconnect());
+	disposers.add('pixel ratio listener', onDprChange(video.layout));
 
 	const life = new PageLife(lifeChannel.port1, {
 		preamble: options.connect.preamble,

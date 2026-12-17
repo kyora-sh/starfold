@@ -158,6 +158,8 @@ export interface Env {
 	window: Tracked & Record<string, unknown>;
 	document: Tracked & Record<string, unknown>;
 	frames: Map<number, FrameRequestCallback>;
+	/** Every media query asked for. */
+	media: (Tracked & { query: string })[];
 	vibrated: number;
 	reported: unknown[];
 	portsClosed: number;
@@ -174,6 +176,7 @@ const KEYS = [
 	'MediaStreamTrackGenerator',
 	'MediaStream',
 	'reportError',
+	'matchMedia',
 ] as const;
 
 export function install(): Env {
@@ -202,6 +205,7 @@ export function install(): Env {
 		window: win,
 		document: doc,
 		frames,
+		media: [],
 		vibrated: 0,
 		reported: [],
 		portsClosed: 0,
@@ -222,6 +226,11 @@ export function install(): Env {
 		return id;
 	};
 	g.cancelAnimationFrame = (id: number) => frames.delete(id);
+	g.matchMedia = (query: string) => {
+		const m = Object.assign(new Tracked(), { query });
+		env.media.push(m);
+		return m;
+	};
 	g.MediaStreamTrackGenerator = FakeGenerator;
 	g.MediaStream = class {
 		constructor(readonly tracks: unknown[]) {}
