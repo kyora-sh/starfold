@@ -3,6 +3,9 @@
 /** Text message(s) to send before anything of starfold's: a ticket, say. Called before every connect. */
 export type Preamble = () => string | string[] | Promise<string | string[]>;
 
+/** How the desktop is shown: scaled to the container, or one desktop pixel on one device pixel. */
+export type ViewMode = 'fit' | '1:1';
+
 /**
  * Why a connect failed before any socket existed. Fixed values: the preamble's own error (or
  * the URL) is never passed on, since it may hold a credential.

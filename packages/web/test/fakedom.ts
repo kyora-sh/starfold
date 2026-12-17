@@ -39,6 +39,12 @@ class Tracked extends EventTarget {
 
 const noop2d = new Proxy({}, { get: () => () => {} });
 
+/** A side in CSS px: what the style says, even 0, else the client size. */
+function px(style: string | undefined, client: number) {
+	const v = parseFloat(style ?? '');
+	return Number.isNaN(v) ? client || 100 : v;
+}
+
 export class FakeEl extends Tracked {
 	style: Record<string, string> = {};
 	children: FakeEl[] = [];
@@ -53,6 +59,8 @@ export class FakeEl extends Tracked {
 	disablePictureInPicture = false;
 	clientWidth = 0;
 	clientHeight = 0;
+	/** On every side, part of the client size as in a browser. */
+	padding = 0;
 	width = 0;
 	height = 0;
 	constructor(readonly tagName: string) {
@@ -89,8 +97,8 @@ export class FakeEl extends Tracked {
 		return noop2d;
 	}
 	getBoundingClientRect() {
-		const w = parseFloat(this.style.width ?? '') || this.clientWidth || 100;
-		const h = parseFloat(this.style.height ?? '') || this.clientHeight || 100;
+		const w = px(this.style.width, this.clientWidth);
+		const h = px(this.style.height, this.clientHeight);
 		return { left: 0, top: 0, width: w, height: h, right: w, bottom: h };
 	}
 	transferControlToOffscreen() {
@@ -131,11 +139,20 @@ export class FakeResizeObserver {
 	static all: FakeResizeObserver[] = [];
 	observing = 0;
 	disconnected = false;
-	constructor(readonly cb: () => void) {
+	private target: FakeEl | null = null;
+	constructor(private readonly cb: (entries: unknown[]) => void) {
 		FakeResizeObserver.all.push(this);
 	}
-	observe() {
+	observe(target: FakeEl) {
+		this.target = target;
 		this.observing++;
+	}
+	/** What the browser does after the target was laid out with another size. */
+	fire() {
+		const { clientWidth, clientHeight, padding } = this.target!;
+		const width = Math.max(0, clientWidth - 2 * padding);
+		const height = Math.max(0, clientHeight - 2 * padding);
+		this.cb([{ contentRect: { width, height } }]);
 	}
 	disconnect() {
 		this.disconnected = true;

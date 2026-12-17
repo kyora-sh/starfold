@@ -17,6 +17,8 @@ function setup(deskPerPx = 1) {
 			setPointerCapture: () => {},
 			getBoundingClientRect: () => ({ ...rect }),
 		},
+		desk: { w: 1920, h: 1080 },
+		view: { mode: 'fit', x: 0, y: 0 },
 	} as unknown as App;
 	const moves: [number, number][] = [];
 	const k = { deskPerPx };
@@ -145,5 +147,52 @@ describe('touch multi-tap', () => {
 		t.wait(100);
 		t.touch.up(ev(1, 104, 100));
 		expect(t.moves.at(-1)).toEqual([104, 100]);
+	});
+});
+
+describe('three fingers', () => {
+	const open = (mode: 'fit' | '1:1') => {
+		const pans: [number, number][] = [];
+		const scrolls: [number, number][] = [];
+		const touch = createTouch(
+			{
+				send: () => {},
+				surface: {
+					setPointerCapture: () => {},
+					getBoundingClientRect: () => ({
+						left: 0,
+						top: 0,
+						width: 8,
+						height: 6,
+					}),
+				},
+				desk: { w: 1920, h: 1080 },
+				view: { mode, x: 0, y: 0 },
+			} as unknown as App,
+			{
+				moveTo: () => {},
+				queueScroll: (x, y) => scrolls.push([x, y]),
+				panBy: (x, y) => pans.push([x, y]),
+				deskPerPx: () => 1,
+			}
+		);
+		for (const id of [1, 2, 3]) touch.down(ev(id, 100 * id, 100));
+		touch.move(ev(2, 170, 130));
+		return { touch, pans, scrolls };
+	};
+
+	test('pan a 1:1 view with the fingers, and do not scroll the desktop', () => {
+		const { touch, pans, scrolls } = open('1:1');
+		expect(pans).toEqual([[10, -10]]);
+		touch.up(ev(3, 300, 100));
+		touch.move(ev(2, 100, 100));
+		expect(pans.length).toBe(1);
+		expect(scrolls).toEqual([]);
+	});
+
+	test('scroll a fitted view, as before', () => {
+		const { pans, scrolls } = open('fit');
+		expect(pans).toEqual([]);
+		expect(scrolls.length).toBe(1);
 	});
 });

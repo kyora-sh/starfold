@@ -1,9 +1,14 @@
 // Toolbar (top right on hover; bottom right and always visible on touch devices):
-// on-screen keyboard, files, microphone and fullscreen buttons.
+// on-screen keyboard, files, microphone, 1:1 view and fullscreen buttons.
 import type { App } from './app';
 import { el } from './app';
+import type { ViewMode } from './view';
 
-export function setupToolbar(app: App, onFullscreenChange: () => void) {
+export function setupToolbar(
+	app: App,
+	onFullscreenChange: () => void,
+	setMode: (mode: ViewMode) => void
+) {
 	const { tools, kbd } = app;
 	const kbBtn = el<HTMLButtonElement>('kb-btn');
 	const fsBtn = el<HTMLButtonElement>('fs-btn');
@@ -39,6 +44,20 @@ export function setupToolbar(app: App, onFullscreenChange: () => void) {
 			kbd.focus({ preventScroll: true });
 		}
 	});
+
+	const viewBtn = el<HTMLButtonElement>('view-btn');
+	const showMode = () => {
+		const on = app.view.mode === '1:1';
+		viewBtn.classList.toggle('on', on);
+		viewBtn.setAttribute('aria-pressed', String(on));
+	};
+	// Keeps the focus on the keyboard field, which has to see the release of keys held now.
+	viewBtn.addEventListener('mousedown', (e) => e.preventDefault());
+	viewBtn.addEventListener('click', () => {
+		setMode(app.view.mode === 'fit' ? '1:1' : 'fit');
+		showMode();
+	});
+	showMode();
 
 	if (!document.fullscreenEnabled) fsBtn.style.display = 'none';
 	fsBtn.addEventListener('click', () => {

@@ -12,9 +12,16 @@ Every server serves its client at `/`: open the link it prints. The page takes t
 | `?token=<password>` | signs you in; the page passes it on to its own connections, so the link works as an iframe's `src` |
 | `?stats`            | an FPS overlay                                                                                     |
 | `?present=canvas`   | paint into a canvas instead of a `<video>`                                                         |
+| `?view=1:1`         | start in the [1:1 view](#11-view)                                                                  |
 | `?framed=1`         | for a server started with `--framed`                                                               |
 
 A page that embeds it in an iframe can wait for the `starfold:firstframe` event on `window` rather than `load`.
+
+## 1:1 view
+
+By default the desktop is scaled to fit the window. The 1:1 view shows one desktop pixel on one device pixel, so nothing is resampled; on a 2x screen everything is half as large as at 1x. Turn it on with the toolbar's `1:1` button, `?view=1:1`, or `view` in an embed.
+
+Where the desktop is larger than the window, hold the pointer at an edge for a moment, or drag there, to pan; on a touch screen, pan with three fingers. The wheel and two fingers scroll the desktop itself, as in the fitted view.
 
 ## Embedding with mount()
 
@@ -53,12 +60,13 @@ desktop.unmount();
 | `connect.preamble`          | text message(s) sent first on every connection, before anything of starfold's, such as a ticket; called before every connect, never logged or passed to a callback |
 | `assetBase`                 | the directory with `worker.js`, `dav1d.js`, `dav1d.wasm` and `audio.js`; default: the module's own directory. It must be on the page's own origin                  |
 | `audio`                     | play the desktop's audio, after the first user gesture; default off                                                                                                |
+| `view`                      | `fit` (default) scales the desktop to the container, `1:1` shows it in the [1:1 view](#11-view), clipped to the container                                          |
 | `reconnect`                 | `true` for the defaults, or an object with limits (below); default off                                                                                             |
 | `onStatus(status, detail?)` | `connecting`, `open`, `closed`, `preamble-failed`, `connect-failed`, `reconnecting`, `gave-up`                                                                     |
 | `onClose(code, reason)`     | once per connection whose socket was asked for, with the close frame's code and reason                                                                             |
 | `onReconnect(event)`        | with `reconnect`: `reconnecting`, `reconnected` and `gave-up` events                                                                                               |
 
-`mount()` returns a handle with `connect()` (connect again; while waiting to reconnect, connect now) and `unmount()` (stop at once and remove everything `mount()` added).
+`mount()` returns a handle with `connect()` (connect again; while waiting to reconnect, connect now), `setView(view)` (change the `view` option) and `unmount()` (stop at once and remove everything `mount()` added).
 
 ### Reconnecting
 
