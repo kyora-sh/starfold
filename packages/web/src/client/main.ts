@@ -16,6 +16,7 @@ import { setupPointer } from './pointer';
 import { createResize } from './resize';
 import { setupToolbar } from './toolbar';
 import { createVideo } from './video';
+import { onDprChange } from './view';
 
 function main() {
 	const canvas = el<HTMLCanvasElement>('screen');
@@ -102,6 +103,7 @@ function main() {
 	setupPointer(app, onInteract);
 	setupKeyboard(app, clipboard, onInteract);
 	setupToolbar(app, video.layout);
+	onDprChange(video.layout);
 	const files = createFiles(app);
 	const mic = createMic(app);
 	const resize = createResize(app);
