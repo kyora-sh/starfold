@@ -166,7 +166,7 @@ export function setupKeyboard(
 		if (!p || pendingPaste !== p) return;
 		pendingPaste = null;
 		clearTimeout(p.timer);
-		if (!p.released) return press(p.code, p.ks);
+		if (!isMac && !p.released) return press(p.code, p.ks);
 		const accelHeld = [...down.keys()].some((c) =>
 			isMac ? /^(Meta|OS)/.test(c) : c.startsWith('Control')
 		);
@@ -204,6 +204,13 @@ export function setupKeyboard(
 			return;
 		}
 		e.preventDefault();
+		// macOS can swallow keyups while Command is held. let browser repeats drive taps.
+		if (
+			isMac &&
+			e.metaKey &&
+			!/^(Shift|Control|Alt|Meta|OS|CapsLock)/.test(e.code)
+		)
+			return tap(ks);
 		const held = down.get(e.code);
 		if (e.repeat && held !== undefined) {
 			send(cmd.key(held, true));

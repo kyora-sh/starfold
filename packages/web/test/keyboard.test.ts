@@ -65,3 +65,32 @@ test('Ctrl+V on a Cyrillic layout waits for the local clipboard', () => {
 	);
 	expect(sent).toEqual(['c,local', 'k,118,1']);
 });
+
+test('Command shortcuts tap once per keydown while modifiers stay down', () => {
+	const { key, sent } = keyboard(true);
+	key('MetaLeft', 'Meta', { metaKey: true });
+	key('ShiftLeft', 'Shift', { metaKey: true });
+	key('KeyZ', 'z', { metaKey: true });
+	key('KeyZ', 'z', { metaKey: true, repeat: true });
+	expect(sent).toEqual([
+		'k,65507,1',
+		'k,65505,1',
+		'k,122,1',
+		'k,122,0',
+		'k,122,1',
+		'k,122,0',
+	]);
+});
+
+test('Command+V taps after paste even without a V keyup', () => {
+	const { key, kbd, sent } = keyboard(true);
+	key('MetaLeft', 'Meta', { metaKey: true });
+	key('KeyV', 'v', { metaKey: true });
+	expect(sent).toEqual(['k,65507,1']);
+	kbd.dispatchEvent(
+		Object.assign(new Event('paste', { cancelable: true }), {
+			clipboardData: { getData: () => 'text' },
+		})
+	);
+	expect(sent).toEqual(['k,65507,1', 'c,text', 'k,118,1', 'k,118,0']);
+});
