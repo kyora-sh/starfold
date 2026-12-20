@@ -93,6 +93,14 @@ fn named(keysym: u32) -> Option<u16> {
     })
 }
 
+fn keysym_to_char(keysym: u32) -> Option<char> {
+    match keysym {
+        0..=0xff => char::from_u32(keysym),
+        0x0100_0000.. => char::from_u32(keysym - 0x0100_0000),
+        _ => None,
+    }
+}
+
 /// Shift and Option as UCKeyTranslate modifier states (Carbon modifiers >> 8).
 const UC_SHIFT: u32 = 0x02;
 const UC_OPTION: u32 = 0x08;
@@ -418,13 +426,7 @@ impl Injector {
             self.key_event(kc, true, self.flags(), false);
             return;
         }
-        // Printable: Latin-1 keysyms are the code point, others 0x01000000 + code point.
-        let cp = if keysym >= 0x0100_0000 {
-            keysym - 0x0100_0000
-        } else {
-            keysym
-        };
-        let Some(c) = char::from_u32(cp) else {
+        let Some(c) = keysym_to_char(keysym) else {
             return;
         };
         if self.chars_at.elapsed() > Duration::from_secs(3) {
@@ -518,6 +520,18 @@ pub fn spawn(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ignores_unhandled_x11_non_printable_keysyms() {
+        assert_eq!(keysym_to_char(0xffe5), None);
+        assert_eq!(keysym_to_char(0xffe6), None);
+        assert_eq!(keysym_to_char(0xffd2), None);
+        assert_eq!(keysym_to_char(0xfe00), None);
+        assert_eq!(keysym_to_char(b'a' as u32), Some('a'));
+        assert_eq!(keysym_to_char(0xe7), Some('ç'));
+        assert_eq!(keysym_to_char(0x0100_20ac), Some('€'));
+        assert_eq!(keysym_to_char(0x0100_ffe5), Some('￥'));
+    }
 
     /// The US layout's keys these tests look at; the keypad ignores Shift.
     fn us(kc: u16, mods: u32) -> Option<char> {
