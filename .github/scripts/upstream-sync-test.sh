@@ -404,9 +404,10 @@ check 'message: only HTML after the subject' '[ $rc -eq 0 ] && [ "$(synced_messa
 message_case $'docs: plain\n\nJust text, (acme/widget#3) and acme/widget, by name.\n  an indented line\n\nEnd.' \
 	$'docs: plain\n\nJust text, (upstream PR 3) and upstream, by name.\n  an indented line\n\nEnd.'
 check 'message: no HTML, the repository named in full reads upstream' '[ $rc -eq 0 ] && [ "$(synced_message)" = "$expected" ]'
-message_case $'fix(Widget): widget start, widgets stay (#4)' $'fix(upstream): upstream start, widgets stay (upstream PR 4)'
-check 'message: the repository name alone, as a word in any case, reads upstream' '[ $rc -eq 0 ] && [ "$(synced_message)" = "$expected" ]'
-check 'body: no repository name' '! grep -qiE "acme|widget[^s]" "$dir/body.md"'
+message_case $'fix: start (#4)\n\nSee Acme/Widget#12, https://github.com/acme/widget/pull/13 and https://github.com/acme/widget.\nLeft alone: other/widget#5, acme/widgetry, cargo install widget-server.' \
+	$'fix: start (upstream PR 4)\n\nSee upstream PR 12, upstream PR 13 and upstream.\nLeft alone: other/widget#5, acme/widgetry, cargo install widget-server.'
+check 'message: the repository in full reads upstream, other names stay' '[ $rc -eq 0 ] && [ "$(synced_message)" = "$expected" ]'
+check 'body: the repository is not named' '! grep -qiE "acme/widget([^r]|$)" "$dir/body.md"'
 message_case $'feat: touch (#68)\n\nTested.\n \n  \n\n <br />' $'feat: touch (upstream PR 68)\n\nTested.'
 check 'message: whitespace-only lines before the HTML dropped' '[ $rc -eq 0 ] && [ "$(synced_message)" = "$expected" ]'
 message_case $'\n\n<b>bold</b> subject (#3)\n\nbody text\n<p>x</p>' $'<b>bold</b> subject (upstream PR 3)\n\nbody text'
@@ -450,5 +451,19 @@ check 'body: marked commits listed by kind' \
 SYNC_MAX_COMMITS=5 run_sync
 check 'body: commits passed over in a run listed by kind' \
 	'grep -qF "Passed over in this run" "$dir/body.md" && grep -A1 -F "Ported (1):" "$dir/body.md" | grep -qF -- "- ${c:0:7}" && grep -qF "**Stopped at ${d:0:7} fix: d**: held" "$dir/body.md"'
+
+# The name comes from the URL when it isn't given, and a skip reason is cleaned like the rest.
+setup name-from-url
+mkdir "$dir/acme"
+ln -s ../upstream "$dir/acme/widget.git"
+commit_files "$dir/upstream" 'chore: a (acme/widget#2)' README.md 'a'
+a=$(git -C "$dir/upstream" rev-parse HEAD)
+commit_files "$dir/upstream" 'fix: b' src/b.rs 'pub fn b() {}'
+commit_files "$dir/seed" 'skip a' .github/upstream-skip "$a waits for acme/widget#91, ported in #46"
+git -C "$dir/seed" push -q "$dir/origin.git" main
+git -C "$dir/work" pull -q
+SYNC_UPSTREAM_NAME='' run_sync "$dir/acme/widget.git/"
+check 'body: name taken from a URL ending in .git/, skip reasons cleaned, local references kept' \
+	'[ $rc -eq 0 ] && grep -qF "chore: a (upstream PR 2): waits for upstream PR 91, ported in #46" "$dir/body.md" && ! grep -qiF "acme/widget" "$dir/body.md"'
 
 [ $failures -eq 0 ]
