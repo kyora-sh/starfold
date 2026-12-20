@@ -9,7 +9,7 @@
 // desktop, the cursor, read-only display and (opt-in) audio; no toolbar, files, microphone or
 // resizing.
 import type { App } from '../client/app';
-import { blocksInput, newView } from '../client/app';
+import { blocksInput } from '../client/app';
 import { createAudio } from '../client/audio';
 import { createClipboard } from '../client/clipboard';
 import { createCursor } from '../client/cursor';
@@ -81,8 +81,8 @@ export interface MountOptions {
 	assetBase?: string | URL;
 	/**
 	 * `fit` (the default) scales the desktop to the container. `1:1` shows one desktop pixel on
-	 * one device pixel, clipped to the container: the pointer near an edge, or three fingers,
-	 * pans to the rest.
+	 * one device pixel. Use the scroll bars to reach the rest of the desktop. Wheel, touch
+	 * and keyboard input go to the desktop.
 	 */
 	view?: ViewMode;
 	/** Play the desktop's audio (after the first user gesture). Default off. */
@@ -190,18 +190,20 @@ export function mount(
 	const lifeChannel = new MessageChannel();
 	disposers.add('life port', () => lifeChannel.port1.close());
 
+	const port = document.createElement('div');
 	const surface = document.createElement('div');
 	surface.tabIndex = 0;
 	applyStyle(surface, SURFACE);
 	applyStyle(canvas, SCREEN);
 	surface.append(canvas);
+	port.append(surface);
 	// Receives keyboard, IME and paste input; on-screen so mobile browsers open a keyboard.
 	const kbd = document.createElement('textarea');
 	kbd.setAttribute('aria-hidden', 'true');
 	applyStyle(kbd, KBD);
-	container.append(surface, kbd);
+	container.append(port, kbd);
 	disposers.add('elements', () => {
-		surface.remove();
+		port.remove();
 		kbd.remove();
 	});
 
@@ -229,7 +231,7 @@ export function mount(
 		readOnly: false,
 		inIframe: window !== window.top,
 		desk: { w: 0, h: 0 },
-		view: newView(),
+		view: { mode: view, scale: 1 },
 	};
 
 	const stamps: number[] = [];
@@ -250,15 +252,6 @@ export function mount(
 		if (tickFrame) cancelAnimationFrame(tickFrame);
 	});
 
-	app.view.mode = view;
-	/** The container without its padding, in fractions of a CSS px, once it has been measured. */
-	let content = { width: 0, height: 0 };
-	/** The CSS pixels the desktop is shown in. */
-	const room = (mode: ViewMode) =>
-		mode === '1:1'
-			? { w: content.width, h: content.height }
-			: { w: container.clientWidth, h: container.clientHeight };
-
 	const cursor = createCursor(app);
 	const useVideo = typeof MediaStreamTrackGenerator !== 'undefined';
 	const video = createVideo(
@@ -267,7 +260,7 @@ export function mount(
 		useVideo,
 		cursor.apply,
 		() => {},
-		room,
+		() => ({ w: container.clientWidth, h: container.clientHeight }),
 		STRIPE,
 		true
 	);
@@ -282,7 +275,7 @@ export function mount(
 		void audio?.start();
 		clipboard.flush();
 	};
-	const pointer = setupPointer(app, onInteract, video.panBy, () =>
+	const pointer = setupPointer(app, onInteract, () =>
 		kbd.focus({ preventScroll: true })
 	);
 	disposers.add('pointer', () => pointer.dispose());
@@ -290,11 +283,15 @@ export function mount(
 	disposers.add('keyboard', () => keyboard.dispose());
 
 	let videoOn: boolean | null = null;
+	let content = { width: 0, height: 0 };
 	const updateVisibility = (force = false) => {
-		const { w, h } = room(app.view.mode);
-		const least =
-			app.view.mode === '1:1' ? 1 / window.devicePixelRatio : Number.MIN_VALUE;
-		const on = !document.hidden && w >= least && h >= least;
+		const actual = app.view.mode === '1:1';
+		const pixel = 1 / window.devicePixelRatio;
+		const room = actual
+			? content.width >= pixel && content.height >= pixel
+			: container.clientWidth > 0 && container.clientHeight > 0;
+		const on = !document.hidden && room;
+		surface.style.visibility = actual && !on ? 'hidden' : '';
 		if (on !== videoOn || force) {
 			videoOn = on;
 			post({ t: 'video', on });
@@ -315,7 +312,11 @@ export function mount(
 		video.layout();
 		updateVisibility();
 	});
-	resized.observe(container);
+	function observe() {
+		content = { width: 0, height: 0 };
+		resized.observe(app.view.mode === '1:1' ? port : container);
+	}
+	observe();
 	disposers.add('resize observer', () => resized.disconnect());
 	disposers.add(
 		'pixel ratio listener',
@@ -397,7 +398,8 @@ export function mount(
 		},
 		setView(next) {
 			if (disposed || !video.setMode(viewMode(next))) return;
-			pointer.modeChanged();
+			resized.disconnect();
+			observe();
 			updateVisibility();
 		},
 		unmount() {

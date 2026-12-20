@@ -5,7 +5,7 @@ import { displayHz } from '../pace';
 import { cmd } from '../protocol';
 import type { FromWorker, ToWorker } from '../protocol';
 import type { App } from './app';
-import { blocksInput, el, newView } from './app';
+import { blocksInput, el } from './app';
 import { createAudio } from './audio';
 import { createClipboard } from './clipboard';
 import { createCursor } from './cursor';
@@ -77,9 +77,8 @@ function main() {
 		readOnly: false,
 		inIframe: window !== window.top,
 		desk: { w: 0, h: 0 },
-		view: newView(),
+		view: { mode: params.get('view') === '1:1' ? '1:1' : 'fit', scale: 1 },
 	};
-	if (params.get('view') === '1:1') app.view.mode = '1:1';
 
 	const cursor = createCursor(app);
 	// ?present=canvas: the worker paints every frame onto the canvas instead.
@@ -101,11 +100,9 @@ function main() {
 		audio.start();
 		clipboard.flush();
 	};
-	const pointer = setupPointer(app, onInteract, video.panBy);
+	setupPointer(app, onInteract);
 	setupKeyboard(app, clipboard, onInteract);
-	setupToolbar(app, video.layout, (mode) => {
-		if (video.setMode(mode)) pointer.modeChanged();
-	});
+	setupToolbar(app, video.layout, video.setMode);
 	onDprChange(video.layout);
 	const files = createFiles(app);
 	const mic = createMic(app);

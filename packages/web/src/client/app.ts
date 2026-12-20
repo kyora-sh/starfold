@@ -21,28 +21,9 @@ export interface App {
 	inIframe: boolean;
 	/** Desktop size in pixels; 0 until the server says hello. */
 	desk: { w: number; h: number };
-	view: View;
-}
-
-export interface View {
-	mode: ViewMode;
 	/** On-screen CSS pixels per desktop pixel. */
-	scale: number;
-	/** The part of the desktop the surface shows, in desktop pixels: all of it when fitted. */
-	x: number;
-	y: number;
-	w: number;
-	h: number;
+	view: { mode: ViewMode; scale: number };
 }
-
-export const newView = (): View => ({
-	mode: 'fit',
-	scale: 1,
-	x: 0,
-	y: 0,
-	w: 0,
-	h: 0,
-});
 
 /**
  * Commands a read-only viewer sends: acks, video and audio on/off, keyframe requests

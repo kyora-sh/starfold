@@ -15,11 +15,8 @@ const MULTI_TAP_PX = 24;
 const MULTI_TAP_DESK_PX = 32;
 
 interface Hooks {
-	/**
-	 * Move the remote pointer to a client (CSS pixel) position, unless `force` is false and it
-	 * is there already. False if no desktop pixel is in sight.
-	 */
-	moveTo(x: number, y: number, force?: boolean): unknown;
+	/** Move the remote pointer to a client (CSS pixel) position. */
+	moveTo(x: number, y: number): boolean;
 	queueScroll(dx: number, dy: number): void;
 	deskPerPx(): number;
 	/** A tap was recognized and clicked. */
@@ -34,19 +31,13 @@ export function createTouch(app: App, hooks: Hooks) {
 	let startGeometry = '';
 	let timer: ReturnType<typeof setTimeout> | undefined;
 	let lastMid: [number, number] = [0, 0];
-	/** This gesture has seen a 1:1 view, where the desktop can move under the fingers. */
-	let moving = false;
-	/** Where a drag is, or a scroll began. */
-	let target = { x: 0, y: 0 };
 	/** The last tap, while the next one may chain onto it: any other gesture or a change
 	 * of the surface's geometry ends the chain. */
 	let lastTap: { x: number; y: number; t: number; geometry: string } | null =
 		null;
 	const geometry = () => {
 		const r = app.surface.getBoundingClientRect();
-		const { desk, view } = app;
-		const shown = `${view.mode},${view.x},${view.y},${desk.w},${desk.h}`;
-		return `${r.left},${r.top},${r.width},${r.height},${shown},${hooks.deskPerPx()}`;
+		return `${r.left},${r.top},${r.width},${r.height},${hooks.deskPerPx()}`;
 	};
 	const mid = (): [number, number] => {
 		let x = 0,
@@ -62,11 +53,6 @@ export function createTouch(app: App, hooks: Hooks) {
 		send(cmd.button(button, false));
 	};
 
-	const endDrag = () => {
-		if (moving) hooks.moveTo(target.x, target.y, false);
-		send(cmd.button(1, false));
-	};
-
 	function down(e: PointerEvent) {
 		try {
 			app.surface.setPointerCapture(e.pointerId);
@@ -74,25 +60,24 @@ export function createTouch(app: App, hooks: Hooks) {
 		pts.set(e.pointerId, { x: e.clientX, y: e.clientY });
 		if (pts.size === 1) {
 			mode = 'pending';
-			moving = app.view.mode === '1:1';
 			start = { x: e.clientX, y: e.clientY };
 			startGeometry = geometry();
 			if (lastTap && lastTap.geometry !== startGeometry) lastTap = null;
 			timer = setTimeout(() => {
 				if (mode !== 'pending') return;
 				lastTap = null;
-				if (hooks.moveTo(start.x, start.y) !== false) click(3);
+				if (hooks.moveTo(start.x, start.y)) click(3);
 				mode = 'done';
 				navigator.vibrate?.(10);
 			}, LONG_PRESS);
 		} else if (pts.size === 2) {
 			clearTimeout(timer);
 			lastTap = null;
-			if (mode === 'drag') endDrag();
+			if (mode === 'drag') send(cmd.button(1, false));
 			mode = 'scroll';
 			lastMid = mid();
-			target = { x: lastMid[0], y: lastMid[1] };
-		} else if (mode === 'scroll') lastMid = mid();
+			if (app.view.mode === '1:1') hooks.moveTo(...lastMid);
+		}
 	}
 	function move(e: PointerEvent) {
 		const p = pts.get(e.pointerId);
@@ -102,23 +87,18 @@ export function createTouch(app: App, hooks: Hooks) {
 		if (mode === 'pending' && Math.hypot(p.x - start.x, p.y - start.y) > SLOP) {
 			clearTimeout(timer);
 			lastTap = null;
-			if (hooks.moveTo(start.x, start.y) === false) mode = 'done';
-			else {
+			if (hooks.moveTo(start.x, start.y)) {
 				mode = 'drag';
-				target = p;
 				send(cmd.button(1, true));
-			}
+			} else mode = 'done';
 		}
-		if (mode === 'drag') {
-			hooks.moveTo(p.x, p.y, app.view.mode === 'fit');
-		} else if (mode === 'scroll' && pts.size >= 2) {
+		if (mode === 'drag') hooks.moveTo(p.x, p.y);
+		else if (mode === 'scroll' && pts.size >= 2) {
 			const m = mid(),
 				k = hooks.deskPerPx();
-			const [dx, dy] = [lastMid[0] - m[0], lastMid[1] - m[1]];
+			if (k)
+				hooks.queueScroll((lastMid[0] - m[0]) * k, (lastMid[1] - m[1]) * k);
 			lastMid = m;
-			// The remote pointer may be out of sight, or moved since by the mouse.
-			if (!moving || hooks.moveTo(target.x, target.y, false) !== false)
-				hooks.queueScroll(dx * k, dy * k);
 		}
 	}
 	function up(e: PointerEvent) {
@@ -140,34 +120,26 @@ export function createTouch(app: App, hooks: Hooks) {
 					? lastTap
 					: start;
 			lastTap = { x: at.x, y: at.y, t: now, geometry: g };
-			if (hooks.moveTo(at.x, at.y) !== false) click(1);
+			if (hooks.moveTo(at.x, at.y)) click(1);
 			hooks.tapped?.();
 			mode = 'done';
 		} else if (mode === 'drag') {
-			endDrag();
+			send(cmd.button(1, false));
 			mode = 'done';
-		} else if (mode === 'scroll') {
-			if (pts.size < 2) mode = 'done';
-			else lastMid = mid();
-		}
+		} else if (mode === 'scroll' && pts.size < 2) mode = 'done';
 		if (pts.size === 0) mode = null;
 	}
 	function cancel(e: PointerEvent) {
 		clearTimeout(timer);
 		lastTap = null;
-		if (mode === 'drag') endDrag();
+		if (mode === 'drag') send(cmd.button(1, false));
 		pts.delete(e.pointerId);
 		if (pts.size === 0) mode = null;
-	}
-	/** The view's mode changed: the desktop moved under the fingers. */
-	function modeChanged() {
-		moving = true;
-		if (mode === 'scroll') target = { x: lastMid[0], y: lastMid[1] };
 	}
 	/** Stops the long-press timer for good (embedded: on unmount). */
 	function dispose() {
 		clearTimeout(timer);
 		timer = undefined;
 	}
-	return { down, move, up, cancel, modeChanged, dispose };
+	return { down, move, up, cancel, dispose };
 }

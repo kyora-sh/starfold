@@ -40,15 +40,16 @@ class Tracked extends EventTarget {
 const noop2d = new Proxy({}, { get: () => () => {} });
 
 /** A side in CSS px: what the style says, even 0, else the client size. */
-function px(style: string | undefined, client: number) {
+function px(style: string | undefined, client: number, parent: number) {
 	const v = parseFloat(style ?? '');
-	return Number.isNaN(v) ? client || 100 : v;
+	if (style?.endsWith('%')) return (v / 100) * parent;
+	return Number.isNaN(v) ? client : v;
 }
 
 export class FakeEl extends Tracked {
 	style: Record<string, string> = {};
 	children: FakeEl[] = [];
-	parent: FakeEl | null = null;
+	parentElement: FakeEl | null = null;
 	className = '';
 	tabIndex = -1;
 	value = '';
@@ -59,6 +60,9 @@ export class FakeEl extends Tracked {
 	disablePictureInPicture = false;
 	clientWidth = 0;
 	clientHeight = 0;
+	scrollLeft = 0;
+	scrollTop = 0;
+	onscrollend: (() => void) | null = null;
 	/** On every side, part of the client size as in a browser. */
 	padding = 0;
 	width = 0;
@@ -68,7 +72,7 @@ export class FakeEl extends Tracked {
 	}
 	append(...els: FakeEl[]) {
 		for (const e of els) {
-			e.parent = this;
+			e.parentElement = this;
 			this.children.push(e);
 		}
 	}
@@ -77,29 +81,53 @@ export class FakeEl extends Tracked {
 		return e;
 	}
 	remove() {
-		if (!this.parent) return;
-		this.parent.children = this.parent.children.filter((c) => c !== this);
-		this.parent = null;
+		if (!this.parentElement) return;
+		this.parentElement.children = this.parentElement.children.filter(
+			(c) => c !== this
+		);
+		this.parentElement = null;
 	}
 	get isConnected() {
-		return this.parent !== null;
+		return this.parentElement !== null;
 	}
 	focused = 0;
 	setAttribute() {}
 	focus() {
 		this.focused++;
 	}
-	setPointerCapture() {}
+	private captured = new Set<number>();
+	setPointerCapture(id: number) {
+		this.captured.add(id);
+	}
+	hasPointerCapture(id: number) {
+		return this.captured.has(id);
+	}
 	play() {
 		return Promise.resolve();
 	}
 	getContext() {
 		return noop2d;
 	}
-	getBoundingClientRect() {
-		const w = px(this.style.width, this.clientWidth);
-		const h = px(this.style.height, this.clientHeight);
-		return { left: 0, top: 0, width: w, height: h, right: w, bottom: h };
+	getBoundingClientRect(): DOMRectReadOnly {
+		const p = this.parentElement;
+		const r = p?.getBoundingClientRect();
+		const pad = p?.padding ?? 0;
+		const w = (r?.width ?? 0) - 2 * pad;
+		const h = (r?.height ?? 0) - 2 * pad;
+		const left =
+			(r?.left ?? 0) + pad - (p?.scrollLeft ?? 0) + px(this.style.left, 0, w);
+		const top =
+			(r?.top ?? 0) + pad - (p?.scrollTop ?? 0) + px(this.style.top, 0, h);
+		const width = px(this.style.width, this.clientWidth, w);
+		const height = px(this.style.height, this.clientHeight, h);
+		return {
+			left,
+			top,
+			width,
+			height,
+			right: left + width,
+			bottom: top + height,
+		} as DOMRectReadOnly;
 	}
 	transferControlToOffscreen() {
 		return {};
@@ -145,13 +173,15 @@ export class FakeResizeObserver {
 	}
 	observe(target: FakeEl) {
 		this.target = target;
+		this.disconnected = false;
 		this.observing++;
 	}
 	/** What the browser does after the target was laid out with another size. */
 	fire() {
-		const { clientWidth, clientHeight, padding } = this.target!;
-		const width = Math.max(0, clientWidth - 2 * padding);
-		const height = Math.max(0, clientHeight - 2 * padding);
+		const { padding } = this.target!;
+		const rect = this.target!.getBoundingClientRect();
+		const width = Math.max(0, rect.width - 2 * padding);
+		const height = Math.max(0, rect.height - 2 * padding);
 		this.cb([{ contentRect: { width, height } }]);
 	}
 	disconnect() {
