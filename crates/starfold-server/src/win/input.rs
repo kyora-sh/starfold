@@ -127,6 +127,29 @@ fn keysym_to_char(keysym: u32) -> Option<char> {
     }
 }
 
+// a missing shortcut needs only the virtual key in the low byte. shift stays as held.
+fn with_shortcut_fallback(scan: i16, c: char, shortcut: bool) -> i16 {
+    if scan != -1 || !shortcut {
+        return scan;
+    }
+    let vk = match c {
+        c if c.is_ascii_alphanumeric() => VIRTUAL_KEY(c.to_ascii_uppercase() as u16),
+        '`' | '~' => VK_OEM_3,
+        '-' | '_' => VK_OEM_MINUS,
+        '=' | '+' => VK_OEM_PLUS,
+        '[' | '{' => VK_OEM_4,
+        ']' | '}' => VK_OEM_6,
+        '\\' | '|' => VK_OEM_5,
+        ';' | ':' => VK_OEM_1,
+        '\'' | '"' => VK_OEM_7,
+        ',' | '<' => VK_OEM_COMMA,
+        '.' | '>' => VK_OEM_PERIOD,
+        '/' | '?' => VK_OEM_2,
+        _ => return -1,
+    };
+    vk.0 as i16
+}
+
 /// Keys whose scan code has the E0 prefix: they need KEYEVENTF_EXTENDEDKEY.
 fn extended(keysym: u32, vk: VIRTUAL_KEY) -> bool {
     // KP_Enter is Return with the extended flag; the keypad navigation keys are not.
@@ -420,11 +443,12 @@ impl Injector {
         } else {
             -1
         };
+        let shortcut = self.shortcut_held();
+        let scan = with_shortcut_fallback(scan, c, shortcut);
         let (vk, need) = (
             VIRTUAL_KEY((scan as u16) & 0xff),
             ((scan as u16) >> 8) & 0xff,
         );
-        let shortcut = self.shortcut_held();
         let shift = if scan == -1 || (need & !1 != 0 && !shortcut) {
             None
         } else if shortcut || !caps_lock_on() {
@@ -552,6 +576,16 @@ pub fn spawn(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_missing_shortcut_keys_use_us_positions() {
+        assert_eq!(with_shortcut_fallback(-1, 'w', true), VK_W.0 as i16);
+        assert_eq!(with_shortcut_fallback(-1, 'w', false), -1);
+        assert_eq!(with_shortcut_fallback(-1, '{', true), VK_OEM_4.0 as i16);
+        assert_eq!(with_shortcut_fallback(-1, 'ц', true), -1);
+        let mapped = VK_Z.0 as i16 | 0x100;
+        assert_eq!(with_shortcut_fallback(mapped, 'w', true), mapped);
+    }
 
     #[test]
     fn ignores_unhandled_x11_non_printable_keysyms() {
