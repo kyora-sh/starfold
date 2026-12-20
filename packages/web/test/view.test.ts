@@ -6,6 +6,7 @@ import { FakeResizeObserver, FakeWorker, container, install } from './fakedom';
 import type { Env, FakeEl } from './fakedom';
 
 const desk = { w: 1920, h: 1080 };
+const measure = () => FakeResizeObserver.all.at(-1)!.fire();
 
 describe('fitHeight', () => {
 	test('an exact 2x fit loses no row to rounding, at any ratio', () => {
@@ -179,8 +180,6 @@ describe('a 1:1 embed', () => {
 		handle = null;
 		env.restore();
 	});
-
-	const measure = () => FakeResizeObserver.all.at(-1)!.fire();
 
 	function open(box: FakeEl, view?: MountOptions['view'], measured = true) {
 		handle = mount(box as unknown as HTMLElement, {
