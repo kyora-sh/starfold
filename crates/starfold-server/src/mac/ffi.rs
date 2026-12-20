@@ -202,6 +202,13 @@ extern "C" {
     pub fn AXIsProcessTrustedWithOptions(options: CFDictionaryRef) -> bool;
 }
 
+#[link(name = "IOKit", kind = "framework")]
+extern "C" {
+    pub fn IOPMAssertionDeclareUserActivity(name: CFStringRef, user_type: u32, id: *mut u32)
+        -> i32;
+}
+pub const kIOPMUserActiveLocal: u32 = 0;
+
 #[link(name = "CoreVideo", kind = "framework")]
 extern "C" {
     pub fn CVPixelBufferRetain(pb: CVPixelBufferRef) -> CVPixelBufferRef;
