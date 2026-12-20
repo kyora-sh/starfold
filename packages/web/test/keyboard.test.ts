@@ -11,7 +11,7 @@ beforeEach(() => {
 });
 afterEach(() => env.restore());
 
-function keyboard(isMac = false) {
+function keyboard(isMac = false, embedded = false) {
 	const sent: string[] = [];
 	const kbd = new FakeEl('textarea');
 	const surface = new FakeEl('div');
@@ -21,7 +21,7 @@ function keyboard(isMac = false) {
 		isMac,
 		send: (s: string) => sent.push(s),
 	} as unknown as App;
-	const input = setupKeyboard(app, createClipboard(app), () => {});
+	const input = setupKeyboard(app, createClipboard(app), () => {}, embedded);
 	function key(code: string, value: string, options: KeyboardEventInit = {}) {
 		kbd.dispatchEvent(
 			Object.assign(new Event('keydown', { cancelable: true }), {
@@ -93,4 +93,36 @@ test('Command+V taps after paste even without a V keyup', () => {
 		})
 	);
 	expect(sent).toEqual(['k,65507,1', 'c,text', 'k,118,1', 'k,118,0']);
+});
+
+function windowPaste(localName: string, isContentEditable = false) {
+	return window.dispatchEvent(
+		Object.assign(new Event('paste', { cancelable: true }), {
+			composedPath: () => [{ localName, isContentEditable }],
+			clipboardData: { getData: () => 'selection' },
+		})
+	);
+}
+
+test('a paste dispatched to the canvas reaches only the focused embed', () => {
+	const active = keyboard(false, true);
+	const other = keyboard(false, true);
+	env.document.activeElement = active.kbd;
+	active.key('KeyV', 'v', { ctrlKey: true });
+	expect(windowPaste('canvas')).toBe(false);
+	expect(active.sent).toEqual(['c,selection', 'k,118,1']);
+	expect(other.sent).toEqual([]);
+	active.input.dispose();
+	expect(windowPaste('canvas')).toBe(true);
+	expect(active.sent).toHaveLength(2);
+});
+
+test('window paste leaves other editable fields alone', () => {
+	const { sent } = keyboard();
+	expect(windowPaste('input')).toBe(true);
+	expect(windowPaste('textarea')).toBe(true);
+	expect(windowPaste('div', true)).toBe(true);
+	expect(sent).toEqual([]);
+	expect(windowPaste('canvas')).toBe(false);
+	expect(sent).toEqual(['c,selection']);
 });

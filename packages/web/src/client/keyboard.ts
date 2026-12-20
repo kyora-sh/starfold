@@ -190,8 +190,7 @@ export function setupKeyboard(
 			return;
 		}
 		if (accel && !e.altKey && (key === 'v' || key === 'V') && !e.repeat) {
-			// Let the browser deliver a paste event to the hidden textarea first, so the
-			// remote clipboard holds the local contents before the shortcut lands.
+			// wait for the local clipboard before sending the shortcut.
 			dropPaste();
 			const p: PendingPaste = {
 				code: e.code,
@@ -236,7 +235,7 @@ export function setupKeyboard(
 		ls.on(target, 'keyup', onKeyUp);
 	}
 
-	ls.on<ClipboardEvent>(kbd, 'paste', (e) => {
+	function onPaste(e: ClipboardEvent) {
 		e.preventDefault();
 		const seq = ++pasteSeq;
 		const dt = e.clipboardData;
@@ -274,6 +273,25 @@ export function setupKeyboard(
 			if (own && pendingPaste === own) dropPaste();
 		}
 		toPng(file).then(upload, failed);
+	}
+	ls.on(kbd, 'paste', onPaste);
+	// webkit can send paste to the selection, even with the keyboard field focused.
+	ls.on<ClipboardEvent>(window, 'paste', (e) => {
+		if (e.defaultPrevented || e.target === kbd) return;
+		if (
+			embedded &&
+			document.activeElement !== kbd &&
+			document.activeElement !== surface
+		)
+			return;
+		const target = e.composedPath()[0] as HTMLElement | undefined;
+		if (
+			target?.localName === 'input' ||
+			target?.localName === 'textarea' ||
+			target?.isContentEditable
+		)
+			return;
+		onPaste(e);
 	});
 
 	// Text that arrives without usable keydowns (IME, dead-key composition, mobile
