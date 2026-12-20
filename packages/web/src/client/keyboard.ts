@@ -34,6 +34,30 @@ const XK_BACKSPACE = 0xff08,
 	XK_RETURN = 0xff0d,
 	XK_DELETE = 0xffff;
 
+const QWERTY_PUNCT: Record<string, [string, string]> = {
+	Backquote: ['`', '~'],
+	Minus: ['-', '_'],
+	Equal: ['=', '+'],
+	BracketLeft: ['[', '{'],
+	BracketRight: [']', '}'],
+	Backslash: ['\\', '|'],
+	Semicolon: [';', ':'],
+	Quote: ["'", '"'],
+	Comma: [',', '<'],
+	Period: ['.', '>'],
+	Slash: ['/', '?'],
+};
+
+// non-latin layouts report the local letter even in shortcuts, e.g. ctrl+w gives ц.
+function shortcutKey(e: KeyboardEvent): string {
+	const k = e.key;
+	if (!(e.ctrlKey || e.metaKey) || e.getModifierState('AltGraph')) return k;
+	if (!/^\p{L}$/u.test(k) || /\p{Script=Latin}/u.test(k)) return k;
+	const letter = /^Key([A-Z])$/.exec(e.code)?.[1];
+	if (letter) return e.shiftKey ? letter : letter.toLowerCase();
+	return QWERTY_PUNCT[e.code]?.[e.shiftKey ? 1 : 0] ?? k;
+}
+
 /** Keysym of a printable character (Latin-1 directly, Unicode via 0x01000000 + code point). */
 const charKeysym = (cp: number) =>
 	(cp >= 0x20 && cp <= 0x7e) || (cp >= 0xa0 && cp <= 0xff)
@@ -88,14 +112,13 @@ export function setupKeyboard(
 		return isCtrl ? ctrl : sup;
 	}
 
-	function keysymOf(e: KeyboardEvent): number {
+	function keysymOf(e: KeyboardEvent, k: string): number {
 		const mod = modifierKeysym(e.code);
 		if (mod !== undefined) return mod;
 		if (BY_CODE[e.code] !== undefined) {
 			if (e.code === 'AltRight' && e.key === 'AltGraph') return 0xfe03;
 			return BY_CODE[e.code];
 		}
-		const k = e.key;
 		if (NAMED[k] !== undefined) return NAMED[k];
 		if (!k || k === 'Dead' || k === 'Unidentified' || k === 'Process') return 0;
 		if ([...k].length !== 1) return 0;
@@ -158,14 +181,15 @@ export function setupKeyboard(
 	function onKeyDown(e: KeyboardEvent) {
 		if (e.isComposing) return;
 		onInteract();
-		const ks = keysymOf(e);
+		const key = shortcutKey(e);
+		const ks = keysymOf(e, key);
 		if (!ks) return;
 		const accel = isMac ? e.metaKey : e.ctrlKey;
 		if (e.repeat && pendingPaste?.code === e.code) {
 			e.preventDefault();
 			return;
 		}
-		if (accel && !e.altKey && (e.key === 'v' || e.key === 'V') && !e.repeat) {
+		if (accel && !e.altKey && (key === 'v' || key === 'V') && !e.repeat) {
 			// Let the browser deliver a paste event to the hidden textarea first, so the
 			// remote clipboard holds the local contents before the shortcut lands.
 			dropPaste();

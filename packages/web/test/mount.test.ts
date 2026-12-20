@@ -298,6 +298,7 @@ async function pasteMount() {
 				key: k,
 				ctrlKey: true,
 				metaKey: true,
+				getModifierState: () => false,
 				repeat,
 			})
 		);
@@ -434,6 +435,7 @@ describe('mount', () => {
 					key: k,
 					ctrlKey: true,
 					metaKey: true,
+					getModifierState: () => false,
 				})
 			);
 		key('keydown', 'ControlLeft', 'Control');

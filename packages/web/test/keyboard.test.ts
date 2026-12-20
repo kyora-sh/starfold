@@ -1,0 +1,67 @@
+import { afterEach, beforeEach, expect, test } from 'bun:test';
+import type { App } from '../src/client/app';
+import { createClipboard } from '../src/client/clipboard';
+import { setupKeyboard } from '../src/client/keyboard';
+import { FakeEl, install } from './fakedom';
+import type { Env } from './fakedom';
+
+let env: Env;
+beforeEach(() => {
+	env = install();
+});
+afterEach(() => env.restore());
+
+function keyboard(isMac = false) {
+	const sent: string[] = [];
+	const kbd = new FakeEl('textarea');
+	const surface = new FakeEl('div');
+	const app = {
+		kbd,
+		surface,
+		isMac,
+		send: (s: string) => sent.push(s),
+	} as unknown as App;
+	const input = setupKeyboard(app, createClipboard(app), () => {});
+	function key(code: string, value: string, options: KeyboardEventInit = {}) {
+		kbd.dispatchEvent(
+			Object.assign(new Event('keydown', { cancelable: true }), {
+				code,
+				key: value,
+				getModifierState: (name: string) =>
+					name === 'AltGraph' && options.modifierAltGraph,
+				...options,
+			})
+		);
+	}
+	return { kbd, surface, key, sent, input };
+}
+
+test('only non-Latin shortcut letters follow the physical US key', () => {
+	const { key, sent } = keyboard();
+	key('KeyW', 'ц', { ctrlKey: true });
+	key('Period', 'Ю', { metaKey: true, shiftKey: true });
+	key('KeyY', 'z', { ctrlKey: true });
+	key('Semicolon', 'ö', { ctrlKey: true });
+	key('KeyW', 'ц', { altKey: true });
+	key('KeyW', 'ц', { ctrlKey: true, modifierAltGraph: true });
+	expect(sent).toEqual([
+		'k,119,1',
+		'k,62,1',
+		'k,122,1',
+		'k,246,1',
+		`k,${0x01000446},1`,
+		`k,${0x01000446},1`,
+	]);
+});
+
+test('Ctrl+V on a Cyrillic layout waits for the local clipboard', () => {
+	const { key, kbd, sent } = keyboard();
+	key('KeyV', 'м', { ctrlKey: true });
+	expect(sent).toEqual([]);
+	kbd.dispatchEvent(
+		Object.assign(new Event('paste', { cancelable: true }), {
+			clipboardData: { getData: () => 'local' },
+		})
+	);
+	expect(sent).toEqual(['c,local', 'k,118,1']);
+});
