@@ -1,6 +1,7 @@
 // Presenting decoded frames and fitting the desktop to the window.
 import type { Stripe, StripeFrame } from '../protocol';
 import type { App } from './app';
+import { fitHeight } from './view';
 
 interface StripeOut {
 	video: HTMLVideoElement;
@@ -63,6 +64,8 @@ export function createVideo(
 	/** Waiting for the first presented frame of a stripe <video> (re-armed if it is removed first). */
 	let armed = false;
 	let painted = false;
+	/** Enlarged exactly twice, every desktop pixel stays a sharp square; else the browser smooths. */
+	let rendering = '';
 	/** The pending first-paint callback, for dispose(). */
 	let paintWait: { v: HTMLVideoElement; id: number; frame: boolean } | null =
 		null;
@@ -101,6 +104,7 @@ export function createVideo(
 			const video = document.createElement('video');
 			video.className = 'stripe';
 			Object.assign(video.style, stripeStyle);
+			video.style.imageRendering = rendering;
 			video.muted = true;
 			video.autoplay = true;
 			video.playsInline = true;
@@ -152,19 +156,17 @@ export function createVideo(
 	}
 
 	function layout() {
-		const { w: dw, h: dh } = app.desk;
-		if (!dw) return;
-		const { w: vw, h: vh } = viewport();
+		const { desk, surface: el, view } = app;
+		if (!desk.w) return;
 		const dpr = window.devicePixelRatio || 1;
-		// Snap the height so every stripe boundary lands on a whole device pixel;
-		// otherwise the stacked stripe layers show hairline seams.
-		const q = dh / stripes.reduce((g, [y]) => gcd(g, y), dh);
-		const fit = (Math.min(vw / dw, vh / dh) || 1) * dh * dpr;
-		const snapped = Math.floor(fit / q) * q;
-		const devH = contain && snapped < q ? fit : Math.max(q, snapped);
-		app.view.scale = devH / dpr / dh;
-		app.surface.style.width = `${dw * app.view.scale}px`;
-		app.surface.style.height = `${dh * app.view.scale}px`;
+		const q = desk.h / stripes.reduce((g, [y]) => gcd(g, y), desk.h);
+		const devH = fitHeight(desk, viewport(), dpr, q, contain);
+		view.scale = devH / dpr / desk.h;
+		el.style.width = `${desk.w * view.scale}px`;
+		el.style.height = `${desk.h * view.scale}px`;
+		rendering = devH === 2 * desk.h ? 'pixelated' : '';
+		canvas.style.imageRendering = rendering;
+		for (const o of outs) o.video.style.imageRendering = rendering;
 		onLayout();
 	}
 
