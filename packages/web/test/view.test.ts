@@ -385,7 +385,7 @@ describe('a 1:1 embed', () => {
 		expect(sent()).toEqual(['m,390,225', 'sp,0.0,60.0']);
 	});
 
-	test('a tap, drag and two-finger scroll use the pixels under the fingers', () => {
+	test('a tap and drag use the pixels under the fingers, a two-finger scroll their scale', () => {
 		env.window.devicePixelRatio = 2;
 		const { port, at, sent, run } = open(container(400, 300), '1:1');
 		port.scrollLeft = 40;
@@ -407,7 +407,6 @@ describe('a 1:1 embed', () => {
 			'b,1,1',
 			'm,320,270',
 			'b,1,0',
-			'm,380,250',
 			'sp,0.0,20.0',
 		]);
 	});
@@ -498,8 +497,12 @@ describe('a 1:1 embed', () => {
 		env.media.at(-1)!.dispatchEvent(new Event('change'));
 		visible(false);
 		handle!.setView('fit');
+		measure();
 		visible(true);
+		const posts = video().length;
 		handle!.setView('1:1');
+		expect(video().length).toBe(posts);
+		measure();
 		visible(false);
 		resize(400, 300);
 		visible(true);

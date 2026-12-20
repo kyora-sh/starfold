@@ -1,3 +1,4 @@
+// The fitted desktop's size, the 1:1 view's scrolling, and the pixel ratio both depend on.
 import { listeners } from './listeners';
 
 export type ViewMode = 'fit' | '1:1';

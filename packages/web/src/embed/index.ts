@@ -400,7 +400,6 @@ export function mount(
 			if (disposed || !video.setMode(viewMode(next))) return;
 			resized.disconnect();
 			observe();
-			updateVisibility();
 		},
 		unmount() {
 			if (disposed) return;

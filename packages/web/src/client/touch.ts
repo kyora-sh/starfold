@@ -76,7 +76,6 @@ export function createTouch(app: App, hooks: Hooks) {
 			if (mode === 'drag') send(cmd.button(1, false));
 			mode = 'scroll';
 			lastMid = mid();
-			if (app.view.mode === '1:1') hooks.moveTo(...lastMid);
 		}
 	}
 	function move(e: PointerEvent) {
