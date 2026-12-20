@@ -87,6 +87,19 @@ export class FakeEl extends Tracked {
 		);
 		this.parentElement = null;
 	}
+	replaceWith(e: FakeEl) {
+		const p = this.parentElement;
+		if (!p) return;
+		e.remove();
+		p.children[p.children.indexOf(this)] = e;
+		e.parentElement = p;
+		this.parentElement = null;
+	}
+	scrollBy(x: number, y: number) {
+		this.scrollLeft += x;
+		this.scrollTop += y;
+	}
+	textContent = '';
 	get isConnected() {
 		return this.parentElement !== null;
 	}

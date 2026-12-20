@@ -22,12 +22,15 @@ export function setupPointer(
 		return r.width && r.height ? r : null;
 	}
 
+	// in 1:1 the pixel that holds the point, give or take the layout's rounding
+	const quantize = (v: number) =>
+		app.view.mode === '1:1' ? Math.floor(v + 1 / 32) : Math.round(v);
 	function toDesk(
 		p: { clientX: number; clientY: number },
 		r: DOMRect
 	): [number, number] {
-		const x = Math.round(((p.clientX - r.left) * app.desk.w) / r.width);
-		const y = Math.round(((p.clientY - r.top) * app.desk.h) / r.height);
+		const x = quantize(((p.clientX - r.left) * app.desk.w) / r.width);
+		const y = quantize(((p.clientY - r.top) * app.desk.h) / r.height);
 		return [
 			Math.max(0, Math.min(app.desk.w - 1, x)),
 			Math.max(0, Math.min(app.desk.h - 1, y)),
@@ -113,6 +116,7 @@ export function setupPointer(
 		surface,
 		'wheel',
 		(e) => {
+			if (e.altKey && app.view.mode === '1:1') return;
 			e.preventDefault();
 			if (!move(e)) return;
 			const k =

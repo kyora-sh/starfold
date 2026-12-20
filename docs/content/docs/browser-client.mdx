@@ -21,7 +21,9 @@ A page that embeds it in an iframe can wait for the `starfold:firstframe` event 
 
 By default the desktop scales to fit the window. The 1:1 view shows one desktop pixel on one device pixel. On a 2x screen everything is half as large as at 1x. Turn it on with the toolbar's `1:1` button, `?view=1:1`, or `view: '1:1'` in an embed.
 
-Use the scroll bars to move the view and reach the rest of the desktop. The mouse wheel, touch gestures and keys go to the desktop, just as they do in the fitted view.
+Move the view with the scroll bars, or with the wheel or touchpad while holding Alt (Option on a Mac). The plain wheel, touch gestures and keys go to the desktop, just as they do in the fitted view. On a touch-only device the view can't be moved.
+
+In an embed, give the container a definite height (a fixed height, or a size from a flex or grid parent). With `height: auto`, the view grows to the desktop's full height.
 
 ## Embedding with mount()
 

@@ -119,8 +119,10 @@ export function createTouch(app: App, hooks: Hooks) {
 					? lastTap
 					: start;
 			lastTap = { x: at.x, y: at.y, t: now, geometry: g };
-			if (hooks.moveTo(at.x, at.y)) click(1);
-			hooks.tapped?.();
+			if (hooks.moveTo(at.x, at.y)) {
+				click(1);
+				hooks.tapped?.();
+			}
 			mode = 'done';
 		} else if (mode === 'drag') {
 			send(cmd.button(1, false));

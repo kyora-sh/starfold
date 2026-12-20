@@ -62,7 +62,7 @@ describe('the picture of an embed', () => {
 				parts: [0, 1].map((i) => ({ i, frame: { close() {} } })),
 			});
 		const rendering = () =>
-			box.children[0].children[0].children
+			box.children[0].children
 				.filter((e) => e.tagName === 'video' || e.tagName === 'canvas')
 				.map((e) => e.style.imageRendering);
 		return { box, handle, worker, paint, rendering };
@@ -125,7 +125,7 @@ describe('the picture of an embed', () => {
 		const { box, handle, worker, paint, rendering } = open(1984, 1116, 544);
 		const size = () =>
 			['width', 'height'].map(
-				(k) => +parseFloat(box.children[0].children[0].style[k]).toFixed(6)
+				(k) => +parseFloat(box.children[0].style[k]).toFixed(6)
 			);
 		paint();
 		expect(size()).toEqual([1920, 1080]);
@@ -197,8 +197,10 @@ describe('a 1:1 embed', () => {
 			});
 		};
 		hello(desk.w, desk.h);
-		const port = box.children[0];
-		const surface = port.children[0];
+		const top = box.children[0];
+		const surface =
+			top.tabIndex === 0 ? top : top.children.find((e) => e.tabIndex === 0)!;
+		const port = surface.parentElement!;
 		const video = () =>
 			worker.posted
 				.filter((m) => m.t === 'video')
@@ -232,9 +234,11 @@ describe('a 1:1 embed', () => {
 	}
 
 	test('fit stays the default, and an unknown view throws before a worker starts', () => {
-		const { port, surface } = open(container(800, 450));
+		const box = container(800, 450);
+		const { port, surface } = open(box);
 		expect(parseFloat(surface.style.width)).toBeCloseTo(800, 6);
-		expect(port.style.display).toBe('contents');
+		expect(port).toBe(box);
+		expect(box.children[0]).toBe(surface);
 		const workers = FakeWorker.all.length;
 		for (const view of ['huge', null])
 			expect(() =>
@@ -259,7 +263,15 @@ describe('a 1:1 embed', () => {
 			const box = container(400, 300);
 			box.padding = 20.2;
 			const { port, surface, videos } = open(box, '1:1');
+			expect(port.parentElement).toBe(box);
+			expect(surface.style.visibility).toBe('');
+			expect(videos().length).toBeGreaterThan(0);
+			for (const v of videos()) {
+				expect(v.style.display).not.toBe('none');
+				expect(v.style.visibility).not.toBe('hidden');
+			}
 			expect(port.style).toMatchObject({
+				display: 'block',
 				overflow: 'auto',
 				direction: 'ltr',
 				width: '100%',
@@ -309,6 +321,42 @@ describe('a 1:1 embed', () => {
 		});
 	});
 
+	test('the wheel with Alt moves the view, without it the desktop', () => {
+		const { port, surface, sent, run } = open(container(400, 300), '1:1');
+		const wheel = (altKey: boolean, deltaMode = 0) => {
+			const e = Object.assign(new Event('wheel', { cancelable: true }), {
+				altKey,
+				shiftKey: false,
+				deltaMode,
+				deltaX: 0,
+				deltaY: 3,
+				clientX: 100,
+				clientY: 100,
+			});
+			surface.dispatchEvent(e);
+			port.dispatchEvent(e);
+			return e.defaultPrevented;
+		};
+		expect(wheel(true)).toBe(true);
+		expect(wheel(true, 1)).toBe(true);
+		expect(port.scrollTop).toBe(3 + 3 * 40);
+		run();
+		expect(sent()).toEqual([]);
+		expect(wheel(false)).toBe(true);
+		run();
+		expect(port.scrollTop).toBe(123);
+		expect(sent()).toEqual(['m,100,223', 'sp,0.0,3.0']);
+	});
+
+	test('unmount removes the port and its listeners', () => {
+		const box = container(400, 300);
+		const { port } = open(box, '1:1');
+		expect(port.active.size).toBeGreaterThan(0);
+		handle!.unmount();
+		expect(box.children).toEqual([]);
+		expect(port.active.size).toBe(0);
+	});
+
 	test('a captured pointer maps through the scrolled surface and clamps at the desktop edges', () => {
 		env.window.devicePixelRatio = 2;
 		const { port, sent, at } = open(container(400, 300), '1:1');
@@ -320,8 +368,8 @@ describe('a 1:1 embed', () => {
 		at('pointermove', 1000, -100);
 		at('pointerup', -200, 600);
 		expect(sent()).toEqual([
-			'm,401,300',
-			'm,642,480',
+			'm,400,300',
+			'm,641,480',
 			'b,1,1',
 			'm,1161,480',
 			'm,1919,0',
@@ -350,11 +398,20 @@ describe('a 1:1 embed', () => {
 	});
 
 	test('without scrollend the offset snaps after scrolling stops', async () => {
-		const port = container();
-		Reflect.deleteProperty(port, 'onscrollend');
-		const surface = port.appendChild(container());
+		const page = container();
+		const surface = page.appendChild(container());
+		const doc = env.document as { createElement(tag: string): FakeEl };
+		const created = doc.createElement;
+		doc.createElement = (tag: string) => {
+			const e = created(tag);
+			Reflect.deleteProperty(e, 'onscrollend');
+			return e;
+		};
 		const scroll = setupScroll(surface as unknown as HTMLElement);
+		doc.createElement = created;
 		scroll.setMode('1:1');
+		const port = surface.parentElement!;
+		expect(port.parentElement).toBe(page);
 		port.scrollLeft = 40.7;
 		port.dispatchEvent(new Event('scroll'));
 		expect(port.scrollLeft).toBe(40.7);
@@ -500,8 +557,7 @@ describe('a 1:1 embed', () => {
 		visible(true);
 		const posts = video().length;
 		handle!.setView('1:1');
-		expect(video().length).toBe(posts);
-		measure();
+		expect(video().length).toBe(posts + 1);
 		visible(false);
 		resize(400, 300);
 		visible(true);
@@ -532,23 +588,30 @@ describe('a 1:1 embed', () => {
 	});
 
 	test('setView restores fit and starts each 1:1 view at the origin', () => {
-		const { port, surface, sent, at } = open(container(960, 540));
+		const box = container(960, 540);
+		const { surface, sent, at } = open(box);
+		const port = () => surface.parentElement!;
 		const styles = () =>
-			[port, surface, ...surface.children].map((e) => e.style);
+			[box, surface, ...surface.children].map((e) => e.style);
 		const fitted = structuredClone(styles());
 		handle!.setView('1:1');
 		measure();
+		expect(port()).not.toBe(box);
+		expect(port().parentElement).toBe(box);
+		expect(port().style.overflow).toBe('auto');
 		expect(surface.style.width).toBe('1920px');
-		port.scrollLeft = 100;
-		port.scrollTop = 70;
+		port().scrollLeft = 100;
+		port().scrollTop = 70;
 		at('pointermove', 480, 270);
 		expect(sent().at(-1)).toBe('m,580,340');
 		handle!.setView('fit');
+		expect(port()).toBe(box);
+		expect(box.children[0]).toBe(surface);
 		expect(styles()).toEqual(fitted);
 		at('pointermove', 480, 270);
 		expect(sent().at(-1)).toBe('m,960,540');
 		handle!.setView('1:1');
 		measure();
-		expect([port.scrollLeft, port.scrollTop]).toEqual([0, 0]);
+		expect([port().scrollLeft, port().scrollTop]).toEqual([0, 0]);
 	});
 });

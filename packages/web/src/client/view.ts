@@ -35,8 +35,29 @@ export function fitHeight(
 
 const snap = (v: number, dpr: number) => Math.round(v * dpr) / dpr;
 
+// styled scroll bars stay shown in Chromium and Safari, where overlay ones hide until a scroll
+const BARS = `[data-starfold-port]::-webkit-scrollbar{width:12px;height:12px}
+[data-starfold-port]::-webkit-scrollbar-thumb{background:#8888;background-clip:padding-box;border:3px solid #0000;border-radius:6px}
+[data-starfold-port]::-webkit-scrollbar-track,[data-starfold-port]::-webkit-scrollbar-corner{background:#0000}`;
+
+/**
+ * The 1:1 view's scroll port: in 1:1 it takes the surface's place and holds it, in fit the
+ * surface is back where it was.
+ */
 export function setupScroll(surface: HTMLElement) {
-	const port = surface.parentElement!;
+	const port = document.createElement('div');
+	port.setAttribute('data-starfold-port', '');
+	Object.assign(port.style, {
+		display: 'block',
+		overflow: 'auto',
+		width: '100%',
+		height: '100%',
+		direction: 'ltr',
+		touchAction: 'none',
+	});
+	const bars = document.createElement('style');
+	bars.textContent = BARS;
+	port.append(bars);
 	const ls = listeners();
 	let timer: ReturnType<typeof setTimeout> | undefined;
 
@@ -48,7 +69,22 @@ export function setupScroll(surface: HTMLElement) {
 		if (port.scrollTop !== y) port.scrollTop = y;
 	}
 
-	ls.on(port, 'wheel', (e) => e.preventDefault(), { passive: false });
+	ls.on<WheelEvent>(
+		port,
+		'wheel',
+		(e) => {
+			e.preventDefault();
+			if (!e.altKey) return;
+			const k =
+				e.deltaMode === 1 ? 40 : e.deltaMode === 2 ? port.clientHeight : 1;
+			const sideways = e.shiftKey && !e.deltaX;
+			port.scrollBy(
+				(sideways ? e.deltaY : e.deltaX) * k,
+				sideways ? 0 : e.deltaY * k
+			);
+		},
+		{ passive: false }
+	);
 	if ('onscrollend' in port) ls.on(port, 'scrollend', settle);
 	else
 		ls.on(port, 'scroll', () => {
@@ -58,15 +94,12 @@ export function setupScroll(surface: HTMLElement) {
 
 	function setMode(mode: ViewMode) {
 		clearTimeout(timer);
-		const fit = mode === 'fit';
-		Object.assign(port.style, {
-			display: fit ? 'contents' : 'block',
-			overflow: fit ? '' : 'auto',
-			width: fit ? '' : '100%',
-			height: fit ? '' : '100%',
-			direction: fit ? '' : 'ltr',
-			touchAction: fit ? '' : 'none',
-		});
+		if (mode === 'fit') {
+			if (port.isConnected) port.replaceWith(surface);
+		} else if (surface.parentElement && surface.parentElement !== port) {
+			surface.replaceWith(port);
+			port.append(surface);
+		}
 		port.scrollLeft = port.scrollTop = 0;
 		surface.style.left = surface.style.top = '';
 	}
@@ -82,6 +115,7 @@ export function setupScroll(surface: HTMLElement) {
 	function dispose() {
 		clearTimeout(timer);
 		ls.off();
+		port.remove();
 	}
 
 	return { setMode, align, dispose };

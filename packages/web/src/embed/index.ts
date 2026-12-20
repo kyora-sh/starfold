@@ -81,8 +81,9 @@ export interface MountOptions {
 	assetBase?: string | URL;
 	/**
 	 * `fit` (the default) scales the desktop to the container. `1:1` shows one desktop pixel on
-	 * one device pixel. Use the scroll bars to reach the rest of the desktop. Wheel, touch
-	 * and keyboard input go to the desktop.
+	 * one device pixel. The scroll bars, or the wheel with Alt (Option) held, move the view;
+	 * other wheel, touch and keyboard input goes to the desktop. The container needs a
+	 * definite height: with `height: auto` the view grows to the desktop's height.
 	 */
 	view?: ViewMode;
 	/** Play the desktop's audio (after the first user gesture). Default off. */
@@ -190,20 +191,18 @@ export function mount(
 	const lifeChannel = new MessageChannel();
 	disposers.add('life port', () => lifeChannel.port1.close());
 
-	const port = document.createElement('div');
 	const surface = document.createElement('div');
 	surface.tabIndex = 0;
 	applyStyle(surface, SURFACE);
 	applyStyle(canvas, SCREEN);
 	surface.append(canvas);
-	port.append(surface);
 	// Receives keyboard, IME and paste input; on-screen so mobile browsers open a keyboard.
 	const kbd = document.createElement('textarea');
 	kbd.setAttribute('aria-hidden', 'true');
 	applyStyle(kbd, KBD);
-	container.append(port, kbd);
+	container.append(surface, kbd);
 	disposers.add('elements', () => {
-		port.remove();
+		surface.remove();
 		kbd.remove();
 	});
 
@@ -312,11 +311,7 @@ export function mount(
 		video.layout();
 		updateVisibility();
 	});
-	function observe() {
-		content = { width: 0, height: 0 };
-		resized.observe(app.view.mode === '1:1' ? port : container);
-	}
-	observe();
+	resized.observe(container);
 	disposers.add('resize observer', () => resized.disconnect());
 	disposers.add(
 		'pixel ratio listener',
@@ -398,8 +393,7 @@ export function mount(
 		},
 		setView(next) {
 			if (disposed || !video.setMode(viewMode(next))) return;
-			resized.disconnect();
-			observe();
+			updateVisibility();
 		},
 		unmount() {
 			if (disposed) return;

@@ -187,7 +187,7 @@ describe('unmount ends everything at once', () => {
 			t: 'frames',
 			parts: [0, 1].map((i) => ({ i, frame: { close() {} } })),
 		});
-		const surface = box.children[0].children[0];
+		const surface = box.children[0];
 		expect(FakeGenerator.all.length).toBe(2);
 		// A wheel turn queues a scroll frame; a touch starts the long-press timer.
 		surface.dispatchEvent(
@@ -234,12 +234,10 @@ describe('unmount ends everything at once', () => {
 		const h = mount(box as never, o);
 		const w = FakeWorker.all[0];
 		await opened(w);
-		const [port, kbd] = box.children;
-		const surface = port.children[0];
+		const [surface, kbd] = box.children;
 
 		h.unmount();
 
-		expect(port.active.size).toBe(0);
 		expect(surface.active.size).toBe(0);
 		expect(kbd.active.size).toBe(0);
 		surface.dispatchEvent(
@@ -388,8 +386,7 @@ describe('mount', () => {
 	test('a top-level page keeps its focus at mount; a pointer on the surface takes it', async () => {
 		const box = container();
 		const h = mount(box as never, recording().o);
-		const [port, kbd] = box.children;
-		const surface = port.children[0];
+		const [surface, kbd] = box.children;
 		expect(kbd.focused).toBe(0);
 		surface.dispatchEvent(
 			Object.assign(new Event('pointerdown', { cancelable: true }), {
@@ -588,22 +585,28 @@ describe('mount', () => {
 		port2.close();
 	});
 
-	test('a touch tap on the surface focuses the keyboard field', async () => {
+	test('a touch tap on the desktop focuses the keyboard field, a refused one does not', async () => {
 		const box = container();
 		const h = mount(box as never, recording().o);
-		const [port, kbd] = box.children;
-		const surface = port.children[0];
+		const [surface, kbd] = box.children;
+		const tap = () => {
+			for (const type of ['pointerdown', 'pointerup'])
+				surface.dispatchEvent(
+					Object.assign(new Event(type, { cancelable: true }), {
+						pointerType: 'touch',
+						pointerId: 1,
+						button: 0,
+						clientX: 5,
+						clientY: 5,
+					})
+				);
+		};
+		tap();
 		expect(kbd.focused).toBe(0);
-		for (const type of ['pointerdown', 'pointerup'])
-			surface.dispatchEvent(
-				Object.assign(new Event(type, { cancelable: true }), {
-					pointerType: 'touch',
-					pointerId: 1,
-					button: 0,
-					clientX: 5,
-					clientY: 5,
-				})
-			);
+		FakeWorker.all
+			.at(-1)!
+			.emit({ t: 'hello', w: 1280, h: 720, stripes: [[0, 720]] });
+		tap();
 		expect(kbd.focused).toBe(1);
 		h.unmount();
 		await tick();
@@ -630,7 +633,7 @@ describe('mount', () => {
 				[544, 536],
 			],
 		});
-		const surface = box.children[0].children[0];
+		const surface = box.children[0];
 		expect(parseFloat(surface.style.width)).toBeLessThanOrEqual(160);
 		expect(parseFloat(surface.style.height)).toBeLessThanOrEqual(90);
 	});
@@ -641,7 +644,7 @@ describe('mount', () => {
 		const w = FakeWorker.all[0];
 		w.emit({ t: 'hello', w: 1280, h: 720, stripes: [[0, 720]] });
 		w.emit({ t: 'frames', parts: [{ i: 0, frame: { close() {} } }] });
-		const videos = box.children[0].children[0].children.filter(
+		const videos = box.children[0].children.filter(
 			(c: FakeEl) => c.tagName === 'video'
 		);
 		expect(videos.length).toBe(1);
