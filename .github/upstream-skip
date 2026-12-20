@@ -14,3 +14,10 @@ e2acdb1757790e26fcc53b73cb3ac514b5b2b939 hand port queued (conflicts with our cl
 b70f56e4422d5503c8d4745cd9d21cf58113c0ca hand port queued (conflicts with our client/build)
 c0ea9f4a1ca51cda3a9f761aaff1388eee8dcf89 release version bump (0.3.5); versions here are set independently
 93ad2d4839a3d1a9086a07307bfe66baa75f2504 hand port queued (conflicts with our client/build)
+2039206b8bd03e84641b57b7566b1a82b749285f ported in #123 (d25deaabd47dab992881a5223ae979b12992a31b)
+02d6bbc0aa933c8578194f30af9d97e98cc1f378 ported in #123 (d25deaabd47dab992881a5223ae979b12992a31b)
+649eb555c8e15148dc0f950f67676bef900da57a ported in #123 (d25deaabd47dab992881a5223ae979b12992a31b)
+eda12e130c1bee1027284961c11295dfb4d23343 ported in #123 (d25deaabd47dab992881a5223ae979b12992a31b)
+6cd6576227d6ade323deee049d213c5bb2e96304 ported in #123 (d25deaabd47dab992881a5223ae979b12992a31b)
+be219466f74ef427b829ce4a922630b5b0ebb55c ported in #123 (d25deaabd47dab992881a5223ae979b12992a31b)
+4f307cba485c31fdfde00a16a89678986bc5ed4d ported in #123 (d25deaabd47dab992881a5223ae979b12992a31b)
