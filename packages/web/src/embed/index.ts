@@ -252,10 +252,10 @@ export function mount(
 
 	app.view.mode = view;
 	/** The container without its padding, in fractions of a CSS px, once it has been measured. */
-	let content: DOMRectReadOnly | null = null;
+	let content = { width: 0, height: 0 };
 	/** The CSS pixels the desktop is shown in. */
 	const room = (mode: ViewMode) =>
-		mode === '1:1' && content
+		mode === '1:1'
 			? { w: content.width, h: content.height }
 			: { w: container.clientWidth, h: container.clientHeight };
 
@@ -292,7 +292,9 @@ export function mount(
 	let videoOn: boolean | null = null;
 	const updateVisibility = (force = false) => {
 		const { w, h } = room(app.view.mode);
-		const on = !document.hidden && w > 0 && h > 0;
+		const least =
+			app.view.mode === '1:1' ? 1 / window.devicePixelRatio : Number.MIN_VALUE;
+		const on = !document.hidden && w >= least && h >= least;
 		if (on !== videoOn || force) {
 			videoOn = on;
 			post({ t: 'video', on });
@@ -315,7 +317,13 @@ export function mount(
 	});
 	resized.observe(container);
 	disposers.add('resize observer', () => resized.disconnect());
-	disposers.add('pixel ratio listener', onDprChange(video.layout));
+	disposers.add(
+		'pixel ratio listener',
+		onDprChange(() => {
+			video.layout();
+			updateVisibility();
+		})
+	);
 
 	const life = new PageLife(lifeChannel.port1, {
 		preamble: options.connect.preamble,

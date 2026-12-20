@@ -3,6 +3,7 @@ import type {
 	Handle,
 	MountOptions,
 	ViewHandle,
+	ViewMode,
 	mount,
 } from '../src/embed/index';
 
@@ -10,7 +11,8 @@ export const older: Handle = { connect() {}, unmount() {} };
 export const options: MountOptions = {
 	connect: { url: 'wss://host.example/ws' },
 };
-export const actual: MountOptions = { ...options, view: '1:1' };
+export const views: ViewMode[] = ['fit', '1:1'];
+export const actual: MountOptions = { ...options, view: views[1] };
 // @ts-expect-error no other views
 export const other: MountOptions = { ...options, view: '2:1' };
 export function use(m: typeof mount, box: HTMLElement): ViewHandle {

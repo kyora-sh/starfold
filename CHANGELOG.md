@@ -11,7 +11,7 @@
 - Video and audio on QUIC are on by default: the server listens on the UDP port with its TCP listener's address and number, `--listen-quic HOST:PORT` moves it and `--listen-quic=false` turns it off; a UDP port that can't be had leaves the media on the WebSocket, and the port answers a first packet with a Retry only
 - The browser client takes its video and audio on QUIC through WebTransport when its WebTransport can pin a certificate hash (Chrome and Edge 100+, Firefox 125+, Safari 26.4+) and the page is in a secure context; after any error, or 1.5 s without a session, the media stays on the WebSocket for that socket. The page's stats say which transport it ended on
 - A desktop enlarged to exactly twice its size in device pixels, by the pixel ratio the browser reports, is shown with sharp pixels instead of smoothed ones
-- The browser client has a 1:1 view, one desktop pixel on one device pixel, beside the fitted one: a toolbar button, `?view=1:1`, or `view` and `setView()` in the embeddable client. What doesn't fit is reached by holding the pointer at an edge or with three fingers
+- The browser client has a 1:1 view, one desktop pixel on one device pixel, beside the fitted one: a toolbar button, `?view=1:1`, or `view` and `setView()` in the embeddable client. What doesn't fit is reached by holding the pointer at an edge; touch can't pan it yet
 
 ## 0.4.0
 

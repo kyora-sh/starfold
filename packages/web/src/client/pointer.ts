@@ -9,10 +9,13 @@ import { createEdgePan } from './view';
 const BUTTONS = [1, 2, 3, 8, 9];
 
 /**
- * The whole pixel that holds `v`. Browsers round positions to 1/64 or 1/60 CSS px, so one just
- * short of a pixel's start is on it.
+ * The pixel of `size` CSS px that holds `p`. Browsers round positions down to 1/64 CSS px, so
+ * the start of a pixel may come out just short of it.
  */
-const pixelAt = (v: number) => Math.floor(v + 0.05);
+function pixelAt(p: number, size: number): number {
+	const next = Math.floor(p / size) + 1;
+	return p >= Math.floor(next * size * 64) / 64 - 1e-4 ? next : next - 1;
+}
 
 /**
  * `panBy`: pans a 1:1 view by CSS pixels and says whether it moved. `onTap`: called after a
@@ -32,8 +35,9 @@ export function setupPointer(
 		p: { clientX: number; clientY: number },
 		r: DOMRect
 	): [number, number] {
-		const { x: left, y: top, w, h } = app.view;
-		const pixel = app.view.mode === 'fit' ? Math.round : pixelAt;
+		const { mode, scale, x: left, y: top, w, h } = app.view;
+		const pixel = (v: number) =>
+			mode === 'fit' ? Math.round(v) : pixelAt(v * scale, scale);
 		const x = pixel(((p.clientX - r.left) * w) / r.width);
 		const y = pixel(((p.clientY - r.top) * h) / r.height);
 		return [
@@ -48,6 +52,8 @@ export function setupPointer(
 		if (!app.view.w || !app.view.h || !r.width || !r.height) return false;
 		const s = cmd.move(...toDesk(p, r));
 		if (s !== lastMove || force) {
+			// Scroll queued in a 1:1 view is for the window under the pointer now.
+			if (app.view.mode === '1:1') flushScroll();
 			lastMove = s;
 			send(s);
 		}
@@ -60,6 +66,12 @@ export function setupPointer(
 		sy = 0,
 		queued = false,
 		frame = 0;
+	function flushScroll() {
+		if (Math.abs(sx) < 0.5 && Math.abs(sy) < 0.5) return;
+		send(cmd.scroll(sx, sy));
+		sx = 0;
+		sy = 0;
+	}
 	function queueScroll(dx: number, dy: number) {
 		sx += dx;
 		sy += dy;
@@ -67,10 +79,7 @@ export function setupPointer(
 		queued = true;
 		frame = requestAnimationFrame(() => {
 			queued = false;
-			if (Math.abs(sx) < 0.5 && Math.abs(sy) < 0.5) return;
-			send(cmd.scroll(sx, sy));
-			sx = 0;
-			sy = 0;
+			flushScroll();
 		});
 	}
 	/** Desktop pixels per on-screen pixel. */
@@ -83,10 +92,7 @@ export function setupPointer(
 
 	const touch = createTouch(app, {
 		moveTo: (x, y, force = true) => move({ clientX: x, clientY: y }, force),
-		dragTo: edge.to,
-		dragEnd: edge.stop,
 		queueScroll,
-		panBy,
 		deskPerPx,
 		tapped: onTap,
 	});
@@ -95,7 +101,6 @@ export function setupPointer(
 		if (e.pointerType === 'touch') touch.move(e);
 		else {
 			move(e);
-			touch.displaced();
 			edge.to(e);
 		}
 	});
@@ -137,7 +142,7 @@ export function setupPointer(
 		'wheel',
 		(e) => {
 			e.preventDefault();
-			// A pan would move another window under the pointer before the scroll is sent.
+			// Panning on would bring other windows under the wheel.
 			edge.stop();
 			if (!move(e)) return;
 			const k =
@@ -147,8 +152,9 @@ export function setupPointer(
 		{ passive: false }
 	);
 	return {
-		/** The view's mode changed: ends panning, by the edge and by fingers. */
+		/** The view's mode changed: ends a pan by the edge and lets touch gestures place the pointer again. */
 		modeChanged() {
+			flushScroll();
 			edge.stop();
 			touch.modeChanged();
 		},

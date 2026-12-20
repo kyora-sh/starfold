@@ -203,6 +203,7 @@ describe('a 1:1 embed', () => {
 			connect: { url: 'wss://host.example/ws' },
 			view,
 		});
+		FakeResizeObserver.all.at(-1)!.fire();
 		const worker = FakeWorker.all[0];
 		const hello = (w: number, h: number) => {
 			const stripes = [0, h / 2].map((y) => [y, h / 2]);
@@ -422,18 +423,6 @@ describe('a 1:1 embed', () => {
 		expect(origin()).toEqual([1520, 0]);
 	});
 
-	test('another view ends a pan by three fingers', () => {
-		const { at, origin } = open(container(400, 300), '1:1');
-		for (const id of [1, 2, 3]) at('pointerdown', 100 * id, 200, id);
-		at('pointermove', 70, 200, 1);
-		expect(origin()).toEqual([10, 0]);
-		handle!.setView('fit');
-		handle!.setView('1:1');
-		const was = origin();
-		at('pointermove', 10, 200, 1);
-		expect(origin()).toEqual(was);
-	});
-
 	test("a container's padding and fractions are not room for the desktop", () => {
 		env.window.devicePixelRatio = 1.5;
 		const box = container(400, 300);
@@ -464,7 +453,9 @@ describe('a 1:1 embed', () => {
 			FakeWorker.all = [];
 			const { sent, at } = open(container(400, 300), '1:1');
 			for (const n of [0, 1, 150, 151, 298])
-				for (const part of [0, 0.5, 0.9]) {
+				for (const part of [0, 0.5, 0.96875]) {
+					// the last 1/64 of a pixel can be the start of the next, unless both are exact
+					if (part > 0.9 && 64 % ratio) continue;
 					// as a browser rounds it, down to 1/64 CSS px
 					const p = Math.floor(((n + part) / ratio) * 64) / 64;
 					at('pointermove', p, p);
@@ -537,10 +528,10 @@ describe('a 1:1 embed', () => {
 			return sent().slice(n);
 		};
 		handle!.setView('1:1');
-		expect(next(200, 80)).toEqual(['m,150,90', 'sp,0.0,5.0']);
+		expect(next(200, 80)).toEqual(['m,150,95', 'sp,0.0,5.0']);
 		expect(next(200, 70)).toEqual(['sp,0.0,5.0']);
 		resize(140, 300);
-		expect(next(200, 60)).toEqual(['m,139,80', 'sp,0.0,5.0']);
+		expect(next(200, 60)).toEqual(['m,139,95', 'sp,0.0,5.0']);
 	});
 
 	test('a finger ends a pan by the mouse', () => {
@@ -554,34 +545,22 @@ describe('a 1:1 embed', () => {
 		expect(sent().slice(-3)).toEqual(['m,100,100', 'b,1,1', 'b,1,0']);
 	});
 
-	test('a finger dragging at the edge reports a position once', () => {
-		const { sent, at, run } = open(container(400, 300), '1:1');
+	test('a finger dragging at the edge does not pan', () => {
+		const { sent, at, run, origin } = open(container(400, 300), '1:1');
 		at('pointerdown', 300, 150, 1);
-		at('pointermove', 378, 150, 1);
-		const n = sent().length;
-		for (let k = 0; k < 100; k++) {
-			run(1);
-			at('pointermove', 378 + (k % 2) / 10, 150, 1);
-		}
-		const moves = sent().slice(n);
-		expect(moves.length).toBeGreaterThan(5);
-		expect(new Set(moves).size).toBe(moves.length);
+		at('pointermove', 395, 150, 1);
+		run(100);
+		expect(origin()).toEqual([0, 0]);
+		expect(sent().at(-1)).toBe('m,395,150');
 	});
-
-	test('two fingers scroll what is under them, three pan', () => {
+	test('three fingers scroll what is under them, and do not pan', () => {
 		const { sent, at, run, origin } = open(container(400, 300), '1:1');
 		for (const id of [1, 2, 3]) at('pointerdown', 100 * id, 200, id);
-		const n = sent().length;
 		for (const id of [1, 2, 3]) at('pointermove', 100 * id - 60, 170, id);
-		expect(origin()).toEqual([60, 30]);
-		expect(sent().slice(n)).toEqual([]);
-		for (const id of [1, 2, 3]) at('pointerup', 0, 0, id);
-		for (const id of [1, 2]) at('pointerdown', 100 * id, 200, id);
-		for (const y of [190, 180]) at('pointermove', 200, y, 2);
 		run();
-		expect(sent().slice(n)).toEqual(['m,210,225', 'sp,0.0,10.0']);
+		expect(origin()).toEqual([0, 0]);
+		expect(sent()).toEqual(['m,150,200', 'sp,60.0,30.0']);
 	});
-
 	test('a tap after the view moved is a tap of its own', () => {
 		const { sent, at, run, origin, hello } = open(container(400, 300), '1:1');
 		at('pointermove', 399, 150);
@@ -602,28 +581,32 @@ describe('a 1:1 embed', () => {
 		const { sent, at, run, resize } = open(container(400, 300), '1:1');
 		const drag = () => {
 			at('pointerdown', 200, 150, 1);
-			at('pointermove', 395, 150, 1);
+			at('pointermove', 300, 150, 1);
+			at('pointermove', 399, 150);
 			run();
-			expect(sent().at(-1)).toBe('m,1915,150');
 		};
 		const drop = () => {
 			const n = sent().length;
-			at('pointerup', 395, 150, 1);
+			at('pointerup', 300, 150, 1);
 			return sent().slice(n);
 		};
-		drag();
+		at('pointerdown', 200, 150, 1);
+		at('pointermove', 300, 150, 1);
 		expect(drop()).toEqual(['b,1,0']);
-		at('pointerdown', 200, 150, 1);
-		at('pointermove', 395, 150, 1);
+		drag();
+		expect(drop()).toEqual(['m,1820,150', 'b,1,0']);
+		drag();
 		resize(600, 300);
-		expect(drop()).toEqual(['m,1715,150', 'b,1,0']);
+		expect(drop()).toEqual(['m,1620,150', 'b,1,0']);
 		resize(400, 300);
-		at('pointerdown', 200, 150, 1);
-		at('pointermove', 395, 150, 1);
+		drag();
 		handle!.setView('fit');
-		expect(drop()).toEqual(['m,1904,723', 'b,1,0']);
+		handle!.setView('1:1');
+		expect(drop()).toEqual(['m,300,150', 'b,1,0']);
+		drag();
+		handle!.setView('fit');
+		expect(drop()).toEqual(['m,1446,723', 'b,1,0']);
 	});
-
 	test('a scroll goes on under the fingers back in fit, and after the mouse moved', () => {
 		const { sent, at, run } = open(container(480, 270), '1:1');
 		const scroll = (y: number) => {
@@ -633,25 +616,45 @@ describe('a 1:1 embed', () => {
 			return sent().slice(n);
 		};
 		for (const id of [1, 2]) at('pointerdown', 100 * id, 100, id);
-		expect(scroll(90)).toEqual(['m,150,95', 'sp,0.0,5.0']);
-		at('pointermove', 300, 200);
-		expect(scroll(80)).toEqual(['m,150,90', 'sp,0.0,5.0']);
+		expect(scroll(90)).toEqual(['m,150,100', 'sp,0.0,5.0']);
+		for (const type of ['pointermove', 'pointerdown', 'pointerup']) {
+			at(type, 300, 200);
+			expect(scroll(90)).toEqual(['m,150,100']);
+		}
+		expect(scroll(80)).toEqual(['sp,0.0,5.0']);
 		handle!.setView('fit');
-		expect(scroll(70)).toEqual(['m,600,340', 'sp,0.0,20.0']);
+		expect(scroll(70)).toEqual(['m,600,360', 'sp,0.0,20.0']);
 		expect(scroll(60)).toEqual(['sp,0.0,20.0']);
 	});
 
-	test('three fingers that scrolled in fit do nothing in 1:1 until put down again', () => {
+	test('a scroll is sent before the pointer goes elsewhere', () => {
+		const { sent, at, run } = open(container(480, 270), '1:1');
+		for (const id of [1, 2]) at('pointerdown', 100 * id, 100, id);
+		at('pointermove', 200, 90, 2);
+		at('pointermove', 300, 200);
+		run();
+		expect(sent()).toEqual(['m,150,100', 'sp,0.0,5.0', 'm,300,200']);
+	});
+
+	test('two fingers put down in 1:1 scroll what is under them in fit', () => {
+		const { sent, at, run } = open(container(480, 270), '1:1');
+		for (const id of [1, 2]) at('pointerdown', 100 * id, 100, id);
+		handle!.setView('fit');
+		at('pointermove', 200, 90, 2);
+		run();
+		expect(sent()).toEqual(['m,600,400', 'sp,0.0,20.0']);
+	});
+
+	test('three fingers that scrolled in fit go on scrolling in 1:1, where they are', () => {
 		const { sent, at, run, origin } = open(container(400, 300));
 		for (const id of [1, 2, 3]) at('pointerdown', 100 * id, 100, id);
 		handle!.setView('1:1');
 		const n = sent().length;
-		for (const id of [1, 2, 3]) at('pointermove', 100 * id - 30, 100, id);
+		for (const id of [1, 2, 3]) at('pointermove', 100 * id, 70, id);
 		run();
-		expect(sent().slice(n)).toEqual([]);
+		expect(sent().slice(n)).toEqual(['m,200,100', 'sp,0.0,30.0']);
 		expect(origin()).toEqual([0, 0]);
 	});
-
 	test('the wheel scrolls where the pointer is, not where a pan would take it', () => {
 		const { surface, sent, at, run } = open(container(400, 300), '1:1');
 		const wheel = () =>
@@ -691,35 +694,51 @@ describe('a 1:1 embed', () => {
 		expect(sent().slice(n)).toEqual([]);
 	});
 
-	test('a container that is all padding gets no video in 1:1', () => {
+	test('a container without a device pixel of room gets no video in 1:1', () => {
 		const box = container(400, 40);
+		const open1 = (view: 'fit' | '1:1') => {
+			handle = mount(box as unknown as HTMLElement, {
+				connect: { url: 'wss://host.example/ws' },
+				view,
+			});
+			const worker = FakeWorker.all.at(-1)!;
+			return () =>
+				worker.posted
+					.filter((m) => m.t === 'video')
+					.map((m) => (m as unknown as { on: boolean }).on);
+		};
 		box.padding = 20;
-		open(box);
+		const fitted = open1('fit');
 		FakeResizeObserver.all.at(-1)!.fire();
-		const worker = FakeWorker.all[0];
-		const video = () =>
-			worker.posted
-				.filter((m) => m.t === 'video')
-				.map((m) => (m as unknown as { on: boolean }).on);
-		expect(video()).toEqual([true]);
+		expect(fitted()).toEqual([true]);
 		handle!.setView('1:1');
-		expect(video()).toEqual([true, false]);
+		expect(fitted()).toEqual([true, false]);
 		handle!.setView('fit');
-		expect(video()).toEqual([true, false, true]);
+		expect(fitted()).toEqual([true, false, true]);
+		handle!.unmount();
+
+		const video = open1('1:1');
+		FakeResizeObserver.all.at(-1)!.fire();
+		expect(video()).toEqual([false]);
+		box.padding = 19.75; // half a CSS px is left
+		FakeResizeObserver.all.at(-1)!.fire();
+		expect(video()).toEqual([false]);
+		env.window.devicePixelRatio = 2;
+		env.window.dispatchEvent(new Event('resize'));
+		expect(video()).toEqual([false, true]);
 	});
 
 	test('a tap after a pan is a tap of its own', () => {
-		const { sent, at } = open(container(400, 300), '1:1');
+		const { sent, at, run } = open(container(400, 300), '1:1');
 		const tap = (x: number) => {
 			at('pointerdown', x, 100, 1);
 			at('pointerup', x, 100, 1);
 			return sent().findLast((s) => s.startsWith('m'));
 		};
 		expect(tap(100)).toBe('m,100,100');
-		for (const id of [1, 2, 3]) at('pointerdown', 100 * id, 200, id);
-		at('pointermove', 70, 200, 1);
-		for (const id of [1, 2, 3]) at('pointerup', 100 * id, 200, id);
-		expect(tap(110)).toBe('m,120,100');
+		at('pointermove', 399, 150);
+		run();
+		expect(tap(110)).toBe('m,1630,100');
 	});
 
 	test('a tap after the desktop was resized is a tap of its own', () => {
