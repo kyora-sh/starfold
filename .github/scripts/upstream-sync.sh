@@ -67,7 +67,7 @@ is_ancestor() {
 }
 
 # Bare (#NN) references are upstream's; here they would link to this repo's own.
-qualify() { sed -E 's|\(#([0123456789]+)\)|(tembo/voxl#\1)|g'; }
+qualify() { sed -E 's|\(#([0123456789]+)\)|(upstream PR \1)|g'; }
 line() { git log -1 --format='%h %s' "$1" | qualify; }
 # Upstream's message for this repo: its first non-blank line as the subject, then the
 # plain text after it up to the first line that starts with optional whitespace and '<'
@@ -227,7 +227,7 @@ for c in "${commits[@]}"; do
 	author_date=$(git log -1 --format=%ad --date=raw "$c")
 	message=$(clean_message "$c")
 	mapped=$(GIT_AUTHOR_NAME=$author_name GIT_AUTHOR_EMAIL=$author_email GIT_AUTHOR_DATE=$author_date \
-		git commit-tree "$tree" -p "$base" -m "$message" -m "Upstream: tembo/voxl@$c")
+		git commit-tree "$tree" -p "$base" -m "$message" -m "Upstream: $c")
 	if pick_log=$(git cherry-pick --keep-redundant-commits "$mapped" 2>&1); then
 		picked+=("$c")
 		last=$c
@@ -256,11 +256,11 @@ done
 if [ -n "$last" ]; then
 	echo "$last" >"$marker_file"
 	git add "$marker_file"
-	git commit --quiet -m "chore: upstream sync through tembo/voxl@${last:0:7}"
+	git commit --quiet -m "chore: source sync through ${last:0:7}"
 fi
 
 {
-	echo "Upstream main ($upstream_url) is at \`$upstream\`; main here is synced through \`$marker\` (\`$marker_file\`)."
+	echo "Upstream main is at \`$upstream\`; main here is synced through \`$marker\` (\`$marker_file\`)."
 	echo
 	if [ ${#picked[@]} -gt 0 ]; then
 		echo "Applied (${#picked[@]}), with upstream paths moved into this repo's layout:"

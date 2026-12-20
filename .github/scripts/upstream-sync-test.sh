@@ -388,25 +388,25 @@ message_case() {
 	git -C "$dir/upstream" add -A
 	git -C "$dir/upstream" commit -q --cleanup=verbatim -m "$1"
 	sha=$(git -C "$dir/upstream" rev-parse HEAD)
-	expected="$2"$'\n\n'"Upstream: tembo/voxl@$sha"
+	expected="$2"$'\n\n'"Upstream: $sha"
 	run_sync
 }
 synced_message() { git -C "$dir/origin.git" log -1 --format=%B sync/upstream~1; }
 
-message_case $'feat: thing (#5)\n\nPlain text (#6), (tembo/voxl#7) and (other/repo#8).\n\nA bare #9 stays.\n\n  <p align="center"><img src="x"></p>\n\nafter the html' \
-	$'feat: thing (tembo/voxl#5)\n\nPlain text (tembo/voxl#6), (tembo/voxl#7) and (other/repo#8).\n\nA bare #9 stays.'
+message_case $'feat: thing (#5)\n\nPlain text (#6), (upstream PR 7) and (other/repo#8).\n\nA bare #9 stays.\n\n  <p align="center"><img src="x"></p>\n\nafter the html' \
+	$'feat: thing (upstream PR 5)\n\nPlain text (upstream PR 6), (upstream PR 7) and (other/repo#8).\n\nA bare #9 stays.'
 check 'message: cut at an HTML block mid-body, refs qualified' '[ $rc -eq 0 ] && [ "$(synced_message)" = "$expected" ]'
 check 'message: author kept' \
 	'[ "$(git -C "$dir/origin.git" log -1 --format="%an %ae %ad" sync/upstream~1)" = "$(git -C "$dir/upstream" log -1 --format="%an %ae %ad")" ]'
-check 'body: applied subject qualified' 'grep -qF -- "- ${sha:0:7} feat: thing (tembo/voxl#5)" "$dir/body.md"'
-message_case $'fix: tiny (#10)\n\n<img src="badge">\n<br />' $'fix: tiny (tembo/voxl#10)'
+check 'body: applied subject qualified' 'grep -qF -- "- ${sha:0:7} feat: thing (upstream PR 5)" "$dir/body.md"'
+message_case $'fix: tiny (#10)\n\n<img src="badge">\n<br />' $'fix: tiny (upstream PR 10)'
 check 'message: only HTML after the subject' '[ $rc -eq 0 ] && [ "$(synced_message)" = "$expected" ]'
-message_case $'docs: plain\n\nJust text, (tembo/voxl#3) already qualified.\n  an indented line\n\nEnd.' \
-	$'docs: plain\n\nJust text, (tembo/voxl#3) already qualified.\n  an indented line\n\nEnd.'
+message_case $'docs: plain\n\nJust text, (upstream PR 3) already qualified.\n  an indented line\n\nEnd.' \
+	$'docs: plain\n\nJust text, (upstream PR 3) already qualified.\n  an indented line\n\nEnd.'
 check 'message: no HTML, kept as is' '[ $rc -eq 0 ] && [ "$(synced_message)" = "$expected" ]'
-message_case $'feat: touch (#68)\n\nTested.\n \n  \n\n <br />' $'feat: touch (tembo/voxl#68)\n\nTested.'
+message_case $'feat: touch (#68)\n\nTested.\n \n  \n\n <br />' $'feat: touch (upstream PR 68)\n\nTested.'
 check 'message: whitespace-only lines before the HTML dropped' '[ $rc -eq 0 ] && [ "$(synced_message)" = "$expected" ]'
-message_case $'\n\n<b>bold</b> subject (#3)\n\nbody text\n<p>x</p>' $'<b>bold</b> subject (tembo/voxl#3)\n\nbody text'
+message_case $'\n\n<b>bold</b> subject (#3)\n\nbody text\n<p>x</p>' $'<b>bold</b> subject (upstream PR 3)\n\nbody text'
 check 'message: leading blank lines skipped, a subject starting with < kept' \
 	'[ $rc -eq 0 ] && [ "$(synced_message)" = "$expected" ]'
 
@@ -420,7 +420,7 @@ printf 'pub fn m() {}\n' >"$dir/upstream/src/m.rs"
 git -C "$dir/upstream" add -A
 git -C "$dir/upstream" commit -q --cleanup=verbatim -F "$dir/message"
 sha=$(git -C "$dir/upstream" rev-parse HEAD)
-expected=$'feat: big (tembo/voxl#1)\n\nShort text.\n\nUpstream: tembo/voxl@'"$sha"
+expected=$'feat: big (upstream PR 1)\n\nShort text.\n\nUpstream: '"$sha"
 run_sync
 check "message: a $(($(wc -c <"$dir/message") / 1024)) KiB HTML tail is cut, and the sync goes through" \
 	'[ $rc -eq 0 ] && grep -qx status=pushed "$dir/output" && [ "$(synced_message)" = "$expected" ]'
@@ -443,7 +443,7 @@ check 'body: still to sync lists only the unmarked commit' \
 check 'body: marked commits listed by kind' \
 	'grep -A1 -F "Held (1):" "$dir/body.md" | grep -qF -- "- ${d:0:7} fix: d: later" &&
 	grep -A1 -F "Ported (1):" "$dir/body.md" | grep -qF -- "- ${c:0:7} fix: c: ported in #46 (abc)" &&
-	grep -A1 -F "Skipped (1):" "$dir/body.md" | grep -qF -- "- ${b:0:7} chore: b (tembo/voxl#2): release bump"'
+	grep -A1 -F "Skipped (1):" "$dir/body.md" | grep -qF -- "- ${b:0:7} chore: b (upstream PR 2): release bump"'
 SYNC_MAX_COMMITS=5 run_sync
 check 'body: commits passed over in a run listed by kind' \
 	'grep -qF "Passed over in this run" "$dir/body.md" && grep -A1 -F "Ported (1):" "$dir/body.md" | grep -qF -- "- ${c:0:7}" && grep -qF "**Stopped at ${d:0:7} fix: d**: held" "$dir/body.md"'
