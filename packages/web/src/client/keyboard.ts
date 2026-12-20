@@ -325,7 +325,19 @@ export function setupKeyboard(
 			pasteSeq++;
 			for (const code of down.keys()) release(code);
 		});
-	ls.on(surface, 'focus', () => kbd.focus({ preventScroll: true }));
+	let lastTouch = false;
+	ls.on<PointerEvent>(
+		surface,
+		'pointerdown',
+		(e) => {
+			lastTouch = e.pointerType === 'touch';
+		},
+		{ capture: true }
+	);
+	ls.on(surface, 'focus', () => {
+		if (!embedded && lastTouch && !kbd.dataset.soft) return;
+		kbd.focus({ preventScroll: true });
+	});
 	if (!embedded && !app.inIframe) kbd.focus({ preventScroll: true });
 
 	return {

@@ -126,3 +126,25 @@ test('window paste leaves other editable fields alone', () => {
 	expect(windowPaste('canvas')).toBe(false);
 	expect(sent).toEqual(['c,selection']);
 });
+
+test('touch focus follows the toolbar keyboard toggle, mouse and pen always focus', () => {
+	const { surface, kbd } = keyboard();
+	const dataset = { soft: '' };
+	Object.assign(kbd, { dataset });
+	const initial = kbd.focused;
+	function focus(pointerType: string) {
+		surface.dispatchEvent(
+			Object.assign(new Event('pointerdown'), { pointerType })
+		);
+		surface.dispatchEvent(new Event('focus'));
+	}
+	focus('touch');
+	expect(kbd.focused).toBe(initial);
+	dataset.soft = '1';
+	focus('touch');
+	expect(kbd.focused).toBe(initial + 1);
+	dataset.soft = '';
+	focus('mouse');
+	focus('pen');
+	expect(kbd.focused).toBe(initial + 3);
+});
