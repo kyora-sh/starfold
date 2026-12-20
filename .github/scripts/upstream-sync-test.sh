@@ -12,7 +12,7 @@ trap 'rm -rf "$root"' EXIT
 
 export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
 export GIT_AUTHOR_NAME=test GIT_AUTHOR_EMAIL=test@example.com
-export GIT_COMMITTER_NAME=bot GIT_COMMITTER_EMAIL=bot@example.com SYNC_BOT_EMAIL=bot@example.com
+export GIT_COMMITTER_NAME=bot GIT_COMMITTER_EMAIL=bot@example.com SYNC_BOT_EMAIL=bot@example.com SYNC_UPSTREAM_NAME=acme/widget
 
 failures=0
 case_n=0
@@ -393,7 +393,7 @@ message_case() {
 }
 synced_message() { git -C "$dir/origin.git" log -1 --format=%B sync/upstream~1; }
 
-message_case $'feat: thing (#5)\n\nPlain text (#6), (upstream PR 7) and (other/repo#8).\n\nA bare #9 stays.\n\n  <p align="center"><img src="x"></p>\n\nafter the html' \
+message_case $'feat: thing (#5)\n\nPlain text (#6), (acme/widget#7) and (other/repo#8).\n\nA bare #9 stays.\n\n  <p align="center"><img src="x"></p>\n\nafter the html' \
 	$'feat: thing (upstream PR 5)\n\nPlain text (upstream PR 6), (upstream PR 7) and (other/repo#8).\n\nA bare #9 stays.'
 check 'message: cut at an HTML block mid-body, refs qualified' '[ $rc -eq 0 ] && [ "$(synced_message)" = "$expected" ]'
 check 'message: author kept' \
@@ -401,9 +401,12 @@ check 'message: author kept' \
 check 'body: applied subject qualified' 'grep -qF -- "- ${sha:0:7} feat: thing (upstream PR 5)" "$dir/body.md"'
 message_case $'fix: tiny (#10)\n\n<img src="badge">\n<br />' $'fix: tiny (upstream PR 10)'
 check 'message: only HTML after the subject' '[ $rc -eq 0 ] && [ "$(synced_message)" = "$expected" ]'
-message_case $'docs: plain\n\nJust text, (upstream PR 3) already qualified.\n  an indented line\n\nEnd.' \
-	$'docs: plain\n\nJust text, (upstream PR 3) already qualified.\n  an indented line\n\nEnd.'
-check 'message: no HTML, kept as is' '[ $rc -eq 0 ] && [ "$(synced_message)" = "$expected" ]'
+message_case $'docs: plain\n\nJust text, (acme/widget#3) and acme/widget, by name.\n  an indented line\n\nEnd.' \
+	$'docs: plain\n\nJust text, (upstream PR 3) and upstream, by name.\n  an indented line\n\nEnd.'
+check 'message: no HTML, the repository named in full reads upstream' '[ $rc -eq 0 ] && [ "$(synced_message)" = "$expected" ]'
+message_case $'fix(Widget): widget start, widgets stay (#4)' $'fix(upstream): upstream start, widgets stay (upstream PR 4)'
+check 'message: the repository name alone, as a word in any case, reads upstream' '[ $rc -eq 0 ] && [ "$(synced_message)" = "$expected" ]'
+check 'body: no repository name' '! grep -qiE "acme|widget[^s]" "$dir/body.md"'
 message_case $'feat: touch (#68)\n\nTested.\n \n  \n\n <br />' $'feat: touch (upstream PR 68)\n\nTested.'
 check 'message: whitespace-only lines before the HTML dropped' '[ $rc -eq 0 ] && [ "$(synced_message)" = "$expected" ]'
 message_case $'\n\n<b>bold</b> subject (#3)\n\nbody text\n<p>x</p>' $'<b>bold</b> subject (upstream PR 3)\n\nbody text'

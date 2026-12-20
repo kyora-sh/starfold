@@ -20,6 +20,8 @@ shopt -s inherit_errexit lastpipe
 
 upstream_url=$1
 body=$2
+# owner/repo, as upstream's own messages may name it: the URL's last two path segments.
+upstream_name=${SYNC_UPSTREAM_NAME:-$(sed -E 's|\.git$||; s|/+$||; s|^.*[:/]([^/]+/[^/]+)$|\1|' <<<"$upstream_url")}
 branch=sync/upstream
 marker_file=.github/upstream-sha
 skip_file=.github/upstream-skip
@@ -66,8 +68,17 @@ is_ancestor() {
 	exit 1
 }
 
-# Bare (#NN) references are upstream's; here they would link to this repo's own.
-qualify() { sed -E 's|\(#([0123456789]+)\)|(upstream PR \1)|g'; }
+# Bare (#NN) references are upstream's; here they would link to this repo's own. The
+# upstream repository's name (owner/repo, or the repo alone as a word) reads "upstream".
+qualify() {
+	SYNC_NAME=$upstream_name perl -pe '
+		BEGIN { $slug = quotemeta $ENV{SYNC_NAME}; ($repo) = $ENV{SYNC_NAME} =~ m{([^/]+)$}; $repo = quotemeta $repo }
+		s/\(#(\d+)\)/(upstream PR $1)/g;
+		s/$slug#(\d+)/upstream PR $1/g;
+		s/$slug/upstream/g;
+		s/\b$repo\b/upstream/gi;
+	'
+}
 line() { git log -1 --format='%h %s' "$1" | qualify; }
 # Upstream's message for this repo: its first non-blank line as the subject, then the
 # plain text after it up to the first line that starts with optional whitespace and '<'
