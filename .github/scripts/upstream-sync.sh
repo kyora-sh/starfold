@@ -72,11 +72,12 @@ is_ancestor() {
 # github.com URL) reads "upstream". Other repositories and longer names are left alone.
 scrub() {
 	SYNC_NAME=$upstream_name perl -pe '
-		BEGIN { $slug = quotemeta $ENV{SYNC_NAME} }
-		s{https?://github\.com/$slug/pull/(\d+)}{upstream PR $1}gi;
+		BEGIN { $slug = quotemeta $ENV{SYNC_NAME}; $host = qr{(?:https?://)?(?:www\.)?github\.com/}i; $end = qr{(?![\w-]|\.(?!git\b)\w)} }
+		s{\[([^\]]*)\]\($host$slug/pull/(\d+)[^)\s]*\)}{$1 (upstream PR $2)}gi;
+		s{(?<![\w.-])$host$slug/pull/(\d+)}{upstream PR $1}gi;
 		s{(?<![\w./-])$slug#(\d+)}{upstream PR $1}gi;
-		s{https?://github\.com/$slug(?![\w-])}{upstream}gi;
-		s{(?<![\w./-])$slug(?![\w-])}{upstream}gi;
+		s{(?<![\w.-])$host$slug(?:\.git\b)?$end}{upstream}gi;
+		s{(?<![\w./-])$slug(?:\.git\b)?$end}{upstream}gi;
 	'
 }
 # Bare (#NN) references are upstream's; here they would link to this repo's own.
@@ -335,6 +336,7 @@ if [ -z "$last" ]; then
 		warning="upstream sync is blocked at $stop_label, which doesn't apply here; see the job summary"
 	fi
 	if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then cat "$body" >>"$GITHUB_STEP_SUMMARY"; fi
+	warning=$(scrub <<<"$warning")
 	warning=${warning//%/%25}
 	warning=${warning//$'\r'/%0D}
 	echo "::warning::${warning//$'\n'/%0A}"

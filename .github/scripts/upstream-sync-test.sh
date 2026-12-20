@@ -404,8 +404,8 @@ check 'message: only HTML after the subject' '[ $rc -eq 0 ] && [ "$(synced_messa
 message_case $'docs: plain\n\nJust text, (acme/widget#3) and acme/widget, by name.\n  an indented line\n\nEnd.' \
 	$'docs: plain\n\nJust text, (upstream PR 3) and upstream, by name.\n  an indented line\n\nEnd.'
 check 'message: no HTML, the repository named in full reads upstream' '[ $rc -eq 0 ] && [ "$(synced_message)" = "$expected" ]'
-message_case $'fix: start (#4)\n\nSee Acme/Widget#12, https://github.com/acme/widget/pull/13 and https://github.com/acme/widget.\nLeft alone: other/widget#5, acme/widgetry, cargo install widget-server.' \
-	$'fix: start (upstream PR 4)\n\nSee upstream PR 12, upstream PR 13 and upstream.\nLeft alone: other/widget#5, acme/widgetry, cargo install widget-server.'
+message_case $'fix: start, as github.com/acme/widget/pull/14 says (#4)\n\nSee Acme/Widget#12, https://github.com/acme/widget/pull/13, [the fix](https://github.com/acme/widget/pull/15) and https://github.com/acme/widget.git.\nLeft alone: other/widget#5, acme/widgetry, acme/widget.js#3, cargo install widget-server.' \
+	$'fix: start, as upstream PR 14 says (upstream PR 4)\n\nSee upstream PR 12, upstream PR 13, the fix (upstream PR 15) and upstream.\nLeft alone: other/widget#5, acme/widgetry, acme/widget.js#3, cargo install widget-server.'
 check 'message: the repository in full reads upstream, other names stay' '[ $rc -eq 0 ] && [ "$(synced_message)" = "$expected" ]'
 check 'body: the repository is not named' '! grep -qiE "acme/widget([^r]|$)" "$dir/body.md"'
 message_case $'feat: touch (#68)\n\nTested.\n \n  \n\n <br />' $'feat: touch (upstream PR 68)\n\nTested.'
