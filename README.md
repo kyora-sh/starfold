@@ -807,6 +807,11 @@ starts it) for Screen Recording and Accessibility permissions. For the microphon
 install a loopback device (`brew install blackhole-2ch`) and pick it as the input in the
 apps that should hear you.
 
+If the display is asleep at startup, starfold tries to wake it for up to 30 seconds.
+Connecting a viewer or sending input also wakes the display. A locked Mac stays locked.
+If the display falls asleep during capture, starfold may exit. Run it under `launchd` with
+`KeepAlive` to restart it automatically and wake the display again.
+
 | macOS flag             | Default                     |                                                                                        |
 | ---------------------- | --------------------------- | -------------------------------------------------------------------------------------- |
 | `--display`            | main display                | display to stream: an index (0 is the main display) or a display ID; logged at startup |

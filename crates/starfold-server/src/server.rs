@@ -1417,6 +1417,8 @@ async fn handle_socket(socket: WebSocket, s: AppState) {
     let framed = s.framed;
     let client = s.hub.add_client(tx);
     log::info!("client {} connected", client.id);
+    #[cfg(target_os = "macos")]
+    crate::mac::wake_display();
     s.hub.send_first_hello(&client);
     if let Some(c) = s.hub.cursor.lock().clone() {
         client.send(Out::Bin(c));
@@ -2455,6 +2457,19 @@ mod tests {
                 shut_down(&hub, sockets, Duration::ZERO).await;
                 t.elapsed()
             })
+        }
+
+        #[cfg(target_os = "macos")]
+        #[tokio::test]
+        async fn connecting_wakes_the_display_before_the_first_hello() {
+            let (hub, _input) = wired();
+            crate::mac::WAKE_REQUESTED.set(false);
+            let (mut ws, server) = viewer(&hub).await;
+            assert!(matches!(raw(&mut ws).await, Ws::Text(_)));
+            assert!(crate::mac::WAKE_REQUESTED.get());
+            ws.close(None).await.unwrap();
+            gone(&hub).await;
+            server.abort();
         }
 
         #[tokio::test]

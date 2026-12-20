@@ -93,6 +93,14 @@ fn named(keysym: u32) -> Option<u16> {
     })
 }
 
+fn keysym_to_char(keysym: u32) -> Option<char> {
+    match keysym {
+        0..=0xff => char::from_u32(keysym),
+        0x0100_0000.. => char::from_u32(keysym - 0x0100_0000),
+        _ => None,
+    }
+}
+
 /// Shift and Option as UCKeyTranslate modifier states (Carbon modifiers >> 8).
 const UC_SHIFT: u32 = 0x02;
 const UC_OPTION: u32 = 0x08;
@@ -194,6 +202,47 @@ fn with_mods(held: u64, (strip, add): (u64, u64)) -> u64 {
     (held & !strip) | add
 }
 
+// a shortcut missing from the layout uses the physical ansi key without adjusting shift or option.
+fn char_key(
+    c: char,
+    chars: &HashMap<char, (u16, bool, bool)>,
+    mods: &HashMap<u32, u64>,
+) -> Option<(u16, (u64, u64))> {
+    if let Some(&(kc, shift, option)) = chars.get(&c) {
+        return Some((kc, char_mods(c, shift, option)));
+    }
+    let shortcut = kCGEventFlagMaskControl | kCGEventFlagMaskCommand | kCGEventFlagMaskAlternate;
+    if !mods
+        .iter()
+        .any(|(&ks, &flags)| ks != 0xfe03 && flags & shortcut != 0)
+    {
+        return None;
+    }
+    const LETTERS: [u16; 26] = [
+        0, 11, 8, 2, 14, 3, 5, 4, 34, 38, 40, 37, 46, 45, 31, 35, 12, 15, 1, 17, 32, 9, 13, 7, 16,
+        6,
+    ];
+    const DIGITS: [u16; 10] = [29, 18, 19, 20, 21, 23, 22, 26, 28, 25];
+    let c = c.to_ascii_lowercase();
+    let kc = match c {
+        'a'..='z' => LETTERS[(c as u8 - b'a') as usize],
+        '0'..='9' => DIGITS[(c as u8 - b'0') as usize],
+        '`' | '~' => 50,
+        '-' | '_' => 27,
+        '=' | '+' => 24,
+        '[' | '{' => 33,
+        ']' | '}' => 30,
+        '\\' | '|' => 42,
+        ';' | ':' => 41,
+        '\'' | '"' => 39,
+        ',' | '<' => 43,
+        '.' | '>' => 47,
+        '/' | '?' => 44,
+        _ => return None,
+    };
+    Some((kc, (0, 0)))
+}
+
 struct Injector {
     src: CGEventSourceRef,
     chars: HashMap<char, (u16, bool, bool)>,
@@ -258,7 +307,12 @@ impl Injector {
             return;
         }
         unsafe {
-            CGEventSetFlags(e, flags | NX_NONCOALSESCEDMASK);
+            // spaces shortcuts need the arrow's fn bit. other bits may reflect host modifiers.
+            let arrow_flags = match kc {
+                123 | 124 => CGEventGetFlags(e) & kCGEventFlagMaskSecondaryFn,
+                _ => 0,
+            };
+            CGEventSetFlags(e, flags | arrow_flags | NX_NONCOALSESCEDMASK);
             if repeat {
                 CGEventSetIntegerValueField(e, kCGKeyboardEventAutorepeat, 1);
             }
@@ -418,13 +472,7 @@ impl Injector {
             self.key_event(kc, true, self.flags(), false);
             return;
         }
-        // Printable: Latin-1 keysyms are the code point, others 0x01000000 + code point.
-        let cp = if keysym >= 0x0100_0000 {
-            keysym - 0x0100_0000
-        } else {
-            keysym
-        };
-        let Some(c) = char::from_u32(cp) else {
+        let Some(c) = keysym_to_char(keysym) else {
             return;
         };
         if self.chars_at.elapsed() > Duration::from_secs(3) {
@@ -432,10 +480,8 @@ impl Injector {
             self.chars = layout_map();
             self.chars_at = Instant::now();
         }
-        match self.chars.get(&c).copied() {
-            Some((kc, shift, option)) => {
-                let m = char_mods(c, shift, option);
-                // Repeats and the release apply the same override to what is held then.
+        match char_key(c, &self.chars, &self.mods) {
+            Some((kc, m)) => {
                 self.pressed.insert(keysym, (kc, m));
                 self.key_event(kc, true, with_mods(self.flags(), m), false);
             }
@@ -490,6 +536,7 @@ pub fn spawn(
         .name("input".into())
         .spawn(move || {
             while let Ok(first) = rx.recv() {
+                super::wake_display();
                 let mut pending_move: Option<(i32, i32)> = None;
                 let handle =
                     |inj: &mut Injector, ev: InputEvent, pm: &mut Option<(i32, i32)>| match ev {
@@ -518,6 +565,18 @@ pub fn spawn(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ignores_unhandled_x11_non_printable_keysyms() {
+        assert_eq!(keysym_to_char(0xffe5), None);
+        assert_eq!(keysym_to_char(0xffe6), None);
+        assert_eq!(keysym_to_char(0xffd2), None);
+        assert_eq!(keysym_to_char(0xfe00), None);
+        assert_eq!(keysym_to_char(b'a' as u32), Some('a'));
+        assert_eq!(keysym_to_char(0xe7), Some('ç'));
+        assert_eq!(keysym_to_char(0x0100_20ac), Some('€'));
+        assert_eq!(keysym_to_char(0x0100_ffe5), Some('￥'));
+    }
 
     /// The US layout's keys these tests look at; the keypad ignores Shift.
     fn us(kc: u16, mods: u32) -> Option<char> {
@@ -556,6 +615,29 @@ mod tests {
             return None;
         }
         Some(if mods & UC_SHIFT != 0 { shifted } else { plain })
+    }
+
+    #[test]
+    fn only_missing_shortcut_keys_use_us_positions() {
+        let mut chars = char_map(us);
+        let ctrl = HashMap::from([(0xffe3, kCGEventFlagMaskControl)]);
+        assert_eq!(char_key('w', &chars, &ctrl), Some((13, (0, 0))));
+        assert_eq!(char_key('w', &chars, &HashMap::new()), None);
+        chars.insert('w', (6, true, false));
+        assert_eq!(
+            char_key('w', &chars, &ctrl),
+            Some((6, char_mods('w', true, false)))
+        );
+    }
+
+    #[test]
+    fn missing_punctuation_keeps_held_modifiers() {
+        let chars = HashMap::new();
+        let mut mods = HashMap::from([(0xffe1, kCGEventFlagMaskShift)]);
+        assert_eq!(char_key('{', &chars, &mods), None);
+        mods.insert(0xffeb, kCGEventFlagMaskCommand);
+        assert_eq!(char_key('{', &chars, &mods), Some((33, (0, 0))));
+        assert_eq!(char_key('ц', &chars, &mods), None);
     }
 
     #[test]

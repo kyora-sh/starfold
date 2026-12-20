@@ -21,6 +21,7 @@ pub mod stream;
 use ffi::*;
 use parking_lot::Mutex;
 use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
 /// The captured display and how its points map to the desktop pixels starfold streams.
 #[derive(Clone, Copy, Debug)]
@@ -61,7 +62,7 @@ static SETTINGS: Mutex<Settings> = Mutex::new(Settings {
 
 /// Reads the macOS options and checks the privacy permissions starfold needs.
 pub fn init(a: &HashMap<String, String>) {
-    let display = pick_display(a.get("display").map(|s| s.as_str()));
+    let display = awake_display(a.get("display").map(String::as_str));
     let read_only = crate::truthy(a.get("read-only"), false);
     let show_cursor = crate::truthy(a.get("show-cursor"), read_only);
     {
@@ -145,6 +146,57 @@ fn pick_display(arg: Option<&str>) -> u32 {
         }
         None => main,
     }
+}
+
+// a sleeping display can disappear from screen capture and return under a new id.
+fn awake_display(arg: Option<&str>) -> u32 {
+    let mut display = pick_display(arg);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while unsafe { CGPreflightScreenCaptureAccess() } {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            break;
+        };
+        let Err(e) = stream::shareable_display(display, remaining) else {
+            break;
+        };
+        log::warn!("{e}; waking the display");
+        wake_display();
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        std::thread::sleep(Duration::from_secs(1).min(remaining));
+        display = pick_display(arg);
+    }
+    display
+}
+
+#[cfg(not(test))]
+pub fn wake_display() {
+    static LAST: Mutex<(Option<Instant>, u32)> = Mutex::new((None, 0));
+    let mut last = LAST.lock();
+    if last.0.is_some_and(|t| t.elapsed() < Duration::from_secs(1)) {
+        return;
+    }
+    last.0 = Some(Instant::now());
+    let name = objc2_core_foundation::CFString::from_static_str("starfold");
+    let r = unsafe {
+        IOPMAssertionDeclareUserActivity(
+            &*name as *const _ as CFStringRef,
+            kIOPMUserActiveLocal,
+            &mut last.1,
+        )
+    };
+    if r != 0 {
+        log::warn!("declaring user activity failed: {r:#x}");
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    pub static WAKE_REQUESTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+pub fn wake_display() {
+    WAKE_REQUESTED.set(true);
 }
 
 pub fn active_displays() -> Vec<u32> {
@@ -255,5 +307,9 @@ mod tests {
         a.insert("show-cursor".into(), "false".into());
         init(&a);
         assert!(!show_cursor());
+
+        a.insert("display".into(), "0".into());
+        init(&a);
+        assert_eq!(display(), unsafe { CGMainDisplayID() });
     }
 }

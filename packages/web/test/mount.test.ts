@@ -287,7 +287,18 @@ describe('unmount ends everything at once', () => {
 /** A mounted, open embed and a way to drive its keyboard field's paste input. */
 async function pasteMount() {
 	const box = container();
-	const h = mount(box as never, recording().o);
+	const platform = Object.getOwnPropertyDescriptor(navigator, 'platform');
+	Object.defineProperty(navigator, 'platform', {
+		configurable: true,
+		value: 'Linux',
+	});
+	let h: ReturnType<typeof mount>;
+	try {
+		h = mount(box as never, recording().o);
+	} finally {
+		if (platform) Object.defineProperty(navigator, 'platform', platform);
+		else Reflect.deleteProperty(navigator, 'platform');
+	}
 	const w = FakeWorker.all[0];
 	await opened(w);
 	const kbd = box.children[1];
@@ -297,7 +308,7 @@ async function pasteMount() {
 				code,
 				key: k,
 				ctrlKey: true,
-				metaKey: true,
+				getModifierState: () => false,
 				repeat,
 			})
 		);
@@ -434,6 +445,7 @@ describe('mount', () => {
 					key: k,
 					ctrlKey: true,
 					metaKey: true,
+					getModifierState: () => false,
 				})
 			);
 		key('keydown', 'ControlLeft', 'Control');

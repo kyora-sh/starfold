@@ -34,6 +34,30 @@ const XK_BACKSPACE = 0xff08,
 	XK_RETURN = 0xff0d,
 	XK_DELETE = 0xffff;
 
+const QWERTY_PUNCT: Record<string, [string, string]> = {
+	Backquote: ['`', '~'],
+	Minus: ['-', '_'],
+	Equal: ['=', '+'],
+	BracketLeft: ['[', '{'],
+	BracketRight: [']', '}'],
+	Backslash: ['\\', '|'],
+	Semicolon: [';', ':'],
+	Quote: ["'", '"'],
+	Comma: [',', '<'],
+	Period: ['.', '>'],
+	Slash: ['/', '?'],
+};
+
+// non-latin layouts report the local letter even in shortcuts, e.g. ctrl+w gives ц.
+function shortcutKey(e: KeyboardEvent): string {
+	const k = e.key;
+	if (!(e.ctrlKey || e.metaKey) || e.getModifierState('AltGraph')) return k;
+	if (!/^\p{L}$/u.test(k) || /\p{Script=Latin}/u.test(k)) return k;
+	const letter = /^Key([A-Z])$/.exec(e.code)?.[1];
+	if (letter) return e.shiftKey ? letter : letter.toLowerCase();
+	return QWERTY_PUNCT[e.code]?.[e.shiftKey ? 1 : 0] ?? k;
+}
+
 /** Keysym of a printable character (Latin-1 directly, Unicode via 0x01000000 + code point). */
 const charKeysym = (cp: number) =>
 	(cp >= 0x20 && cp <= 0x7e) || (cp >= 0xa0 && cp <= 0xff)
@@ -88,14 +112,13 @@ export function setupKeyboard(
 		return isCtrl ? ctrl : sup;
 	}
 
-	function keysymOf(e: KeyboardEvent): number {
+	function keysymOf(e: KeyboardEvent, k: string): number {
 		const mod = modifierKeysym(e.code);
 		if (mod !== undefined) return mod;
 		if (BY_CODE[e.code] !== undefined) {
 			if (e.code === 'AltRight' && e.key === 'AltGraph') return 0xfe03;
 			return BY_CODE[e.code];
 		}
-		const k = e.key;
 		if (NAMED[k] !== undefined) return NAMED[k];
 		if (!k || k === 'Dead' || k === 'Unidentified' || k === 'Process') return 0;
 		if ([...k].length !== 1) return 0;
@@ -143,7 +166,7 @@ export function setupKeyboard(
 		if (!p || pendingPaste !== p) return;
 		pendingPaste = null;
 		clearTimeout(p.timer);
-		if (!p.released) return press(p.code, p.ks);
+		if (!isMac && !p.released) return press(p.code, p.ks);
 		const accelHeld = [...down.keys()].some((c) =>
 			isMac ? /^(Meta|OS)/.test(c) : c.startsWith('Control')
 		);
@@ -158,16 +181,16 @@ export function setupKeyboard(
 	function onKeyDown(e: KeyboardEvent) {
 		if (e.isComposing) return;
 		onInteract();
-		const ks = keysymOf(e);
+		const key = shortcutKey(e);
+		const ks = keysymOf(e, key);
 		if (!ks) return;
 		const accel = isMac ? e.metaKey : e.ctrlKey;
 		if (e.repeat && pendingPaste?.code === e.code) {
 			e.preventDefault();
 			return;
 		}
-		if (accel && !e.altKey && (e.key === 'v' || e.key === 'V') && !e.repeat) {
-			// Let the browser deliver a paste event to the hidden textarea first, so the
-			// remote clipboard holds the local contents before the shortcut lands.
+		if (accel && !e.altKey && (key === 'v' || key === 'V') && !e.repeat) {
+			// wait for the local clipboard before sending the shortcut.
 			dropPaste();
 			const p: PendingPaste = {
 				code: e.code,
@@ -180,6 +203,13 @@ export function setupKeyboard(
 			return;
 		}
 		e.preventDefault();
+		// macOS can swallow keyups while Command is held. let browser repeats drive taps.
+		if (
+			isMac &&
+			e.metaKey &&
+			!/^(Shift|Control|Alt|Meta|OS|CapsLock)/.test(e.code)
+		)
+			return tap(ks);
 		const held = down.get(e.code);
 		if (e.repeat && held !== undefined) {
 			send(cmd.key(held, true));
@@ -205,7 +235,7 @@ export function setupKeyboard(
 		ls.on(target, 'keyup', onKeyUp);
 	}
 
-	ls.on<ClipboardEvent>(kbd, 'paste', (e) => {
+	function onPaste(e: ClipboardEvent) {
 		e.preventDefault();
 		const seq = ++pasteSeq;
 		const dt = e.clipboardData;
@@ -243,6 +273,25 @@ export function setupKeyboard(
 			if (own && pendingPaste === own) dropPaste();
 		}
 		toPng(file).then(upload, failed);
+	}
+	ls.on(kbd, 'paste', onPaste);
+	// webkit can send paste to the selection, even with the keyboard field focused.
+	ls.on<ClipboardEvent>(window, 'paste', (e) => {
+		if (e.defaultPrevented || e.target === kbd) return;
+		if (
+			embedded &&
+			document.activeElement !== kbd &&
+			document.activeElement !== surface
+		)
+			return;
+		const target = e.composedPath()[0] as HTMLElement | undefined;
+		if (
+			target?.localName === 'input' ||
+			target?.localName === 'textarea' ||
+			target?.isContentEditable
+		)
+			return;
+		onPaste(e);
 	});
 
 	// Text that arrives without usable keydowns (IME, dead-key composition, mobile
@@ -276,7 +325,19 @@ export function setupKeyboard(
 			pasteSeq++;
 			for (const code of down.keys()) release(code);
 		});
-	ls.on(surface, 'focus', () => kbd.focus({ preventScroll: true }));
+	let lastTouch = false;
+	ls.on<PointerEvent>(
+		surface,
+		'pointerdown',
+		(e) => {
+			lastTouch = e.pointerType === 'touch';
+		},
+		{ capture: true }
+	);
+	ls.on(surface, 'focus', () => {
+		if (!embedded && lastTouch && !kbd.dataset.soft) return;
+		kbd.focus({ preventScroll: true });
+	});
 	if (!embedded && !app.inIframe) kbd.focus({ preventScroll: true });
 
 	return {

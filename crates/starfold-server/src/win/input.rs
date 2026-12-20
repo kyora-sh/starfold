@@ -119,6 +119,37 @@ fn named(keysym: u32) -> Option<VIRTUAL_KEY> {
     })
 }
 
+fn keysym_to_char(keysym: u32) -> Option<char> {
+    match keysym {
+        0..=0xff => char::from_u32(keysym),
+        0x0100_0000.. => char::from_u32(keysym - 0x0100_0000),
+        _ => None,
+    }
+}
+
+// a missing shortcut needs only the virtual key in the low byte. shift stays as held.
+fn with_shortcut_fallback(scan: i16, c: char, shortcut: bool) -> i16 {
+    if scan != -1 || !shortcut {
+        return scan;
+    }
+    let vk = match c {
+        c if c.is_ascii_alphanumeric() => VIRTUAL_KEY(c.to_ascii_uppercase() as u16),
+        '`' | '~' => VK_OEM_3,
+        '-' | '_' => VK_OEM_MINUS,
+        '=' | '+' => VK_OEM_PLUS,
+        '[' | '{' => VK_OEM_4,
+        ']' | '}' => VK_OEM_6,
+        '\\' | '|' => VK_OEM_5,
+        ';' | ':' => VK_OEM_1,
+        '\'' | '"' => VK_OEM_7,
+        ',' | '<' => VK_OEM_COMMA,
+        '.' | '>' => VK_OEM_PERIOD,
+        '/' | '?' => VK_OEM_2,
+        _ => return -1,
+    };
+    vk.0 as i16
+}
+
 /// Keys whose scan code has the E0 prefix: they need KEYEVENTF_EXTENDEDKEY.
 fn extended(keysym: u32, vk: VIRTUAL_KEY) -> bool {
     // KP_Enter is Return with the extended flag; the keypad navigation keys are not.
@@ -399,13 +430,7 @@ impl Injector {
             send(&[self.key_event(vk, ext, true)]);
             return;
         }
-        // Printable: Latin-1 keysyms are the code point, others 0x01000000 + code point.
-        let cp = if keysym >= 0x0100_0000 {
-            keysym - 0x0100_0000
-        } else {
-            keysym
-        };
-        let Some(c) = char::from_u32(cp) else {
+        let Some(c) = keysym_to_char(keysym) else {
             return;
         };
         let mut utf16 = [0u16; 2];
@@ -418,11 +443,12 @@ impl Injector {
         } else {
             -1
         };
+        let shortcut = self.shortcut_held();
+        let scan = with_shortcut_fallback(scan, c, shortcut);
         let (vk, need) = (
             VIRTUAL_KEY((scan as u16) & 0xff),
             ((scan as u16) >> 8) & 0xff,
         );
-        let shortcut = self.shortcut_held();
         let shift = if scan == -1 || (need & !1 != 0 && !shortcut) {
             None
         } else if shortcut || !caps_lock_on() {
@@ -545,4 +571,31 @@ pub fn spawn(
         })
         .unwrap();
     Ok(tx)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_missing_shortcut_keys_use_us_positions() {
+        assert_eq!(with_shortcut_fallback(-1, 'w', true), VK_W.0 as i16);
+        assert_eq!(with_shortcut_fallback(-1, 'w', false), -1);
+        assert_eq!(with_shortcut_fallback(-1, '{', true), VK_OEM_4.0 as i16);
+        assert_eq!(with_shortcut_fallback(-1, 'ц', true), -1);
+        let mapped = VK_Z.0 as i16 | 0x100;
+        assert_eq!(with_shortcut_fallback(mapped, 'w', true), mapped);
+    }
+
+    #[test]
+    fn ignores_unhandled_x11_non_printable_keysyms() {
+        assert_eq!(keysym_to_char(0xffe5), None);
+        assert_eq!(keysym_to_char(0xffe6), None);
+        assert_eq!(named(0xffe5), Some(VK_CAPITAL));
+        assert_eq!(keysym_to_char(0xfe00), None);
+        assert_eq!(keysym_to_char(b'a' as u32), Some('a'));
+        assert_eq!(keysym_to_char(0xe7), Some('ç'));
+        assert_eq!(keysym_to_char(0x0100_20ac), Some('€'));
+        assert_eq!(keysym_to_char(0x0100_ffe5), Some('￥'));
+    }
 }

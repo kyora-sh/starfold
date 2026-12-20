@@ -131,6 +131,7 @@ extern "C" {
         wheel3: i32,
     ) -> CGEventRef;
     pub fn CGEventSetType(e: CGEventRef, ty: u32);
+    pub fn CGEventGetFlags(e: CGEventRef) -> u64;
     pub fn CGEventSetFlags(e: CGEventRef, flags: u64);
     pub fn CGEventSetIntegerValueField(e: CGEventRef, field: u32, value: i64);
     pub fn CGEventKeyboardSetUnicodeString(e: CGEventRef, len: usize, s: *const u16);
@@ -179,6 +180,7 @@ pub const kCGEventFlagMaskShift: u64 = 0x0002_0000;
 pub const kCGEventFlagMaskControl: u64 = 0x0004_0000;
 pub const kCGEventFlagMaskAlternate: u64 = 0x0008_0000;
 pub const kCGEventFlagMaskCommand: u64 = 0x0010_0000;
+pub const kCGEventFlagMaskSecondaryFn: u64 = 0x0080_0000;
 /// Device-dependent bits telling left and right modifiers apart (IOKit's NX_DEVICE*KEYMASK).
 pub const NX_DEVICELCTLKEYMASK: u64 = 0x0001;
 pub const NX_DEVICELSHIFTKEYMASK: u64 = 0x0002;
@@ -199,6 +201,13 @@ extern "C" {
     pub fn AXIsProcessTrusted() -> bool;
     pub fn AXIsProcessTrustedWithOptions(options: CFDictionaryRef) -> bool;
 }
+
+#[link(name = "IOKit", kind = "framework")]
+extern "C" {
+    pub fn IOPMAssertionDeclareUserActivity(name: CFStringRef, user_type: u32, id: *mut u32)
+        -> i32;
+}
+pub const kIOPMUserActiveLocal: u32 = 0;
 
 #[link(name = "CoreVideo", kind = "framework")]
 extern "C" {
