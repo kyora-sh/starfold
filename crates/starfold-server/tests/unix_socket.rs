@@ -232,6 +232,13 @@ impl Drop for Server {
     }
 }
 
+/// Held while a user is made or removed: several useradd and userdel at the same time can
+/// fail with "cannot lock /etc/passwd".
+fn user_database() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// A user made for one test (`useradd` through `sudo -n`), removed with `userdel` when
 /// dropped.
 struct Throwaway {
@@ -244,6 +251,7 @@ impl Throwaway {
         static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let name = format!("sf-test-{}-{n}", std::process::id());
+        let lock = user_database();
         let made = Command::new("sudo")
             .args([
                 "-n",
@@ -255,6 +263,7 @@ impl Throwaway {
             .arg(&name)
             .output()
             .unwrap();
+        drop(lock);
         // useradd refuses a name that exists (exit 9): an account this test didn't make is
         // never touched, and only one it made is deleted on drop.
         assert!(
@@ -274,6 +283,7 @@ impl Throwaway {
 
 impl Drop for Throwaway {
     fn drop(&mut self) {
+        let _lock = user_database();
         let gone = Command::new("sudo")
             .args(["-n", "userdel", &self.name])
             .status()
