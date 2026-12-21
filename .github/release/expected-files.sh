@@ -29,13 +29,17 @@ packages=(
 	"x86_64-windows win32-x64 win_amd64"
 )
 sources() {
-	local pin linked file
+	local pin linked file pins commit rev
+	pins=$(dirname "$0")/../pins.env
+	commit=$(sed -n 's/^X264_COMMIT=//p' "$pins")
+	rev=$(sed -n 's/^X264_REV=//p' "$pins")
+	[[ $commit =~ ^[0-9a-f]{40}$ && $rev =~ ^r[0-9]+$ ]] || fail "invalid x264 pins"
 	pin=$(git -C "$(dirname "$0")/../.." ls-tree HEAD crates/starfold-aom-sys/aom | awk '$1 == "160000" {print $3}')
 	[[ $pin =~ ^[0-9a-f]{40}$ ]] || fail "no libaom gitlink in HEAD"
 	x264_source=(
-		x264-b35605ace3ddf7c1a5d67a2eb553f034aef41d55.tar.gz
-		x264-starfold-r3222-patches.tar.gz
-		x264-starfold-r3222-vcpkg-port.tar.gz
+		"x264-$commit.tar.gz"
+		"x264-starfold-$rev-patches.tar.gz"
+		"x264-starfold-$rev-vcpkg-port.tar.gz"
 		"libaom-$pin.tar.gz"
 		starfold-aom-sys-patches.tar.gz
 		"starfold-$1-crates.tar.xz"

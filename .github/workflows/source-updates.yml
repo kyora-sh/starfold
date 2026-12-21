@@ -1,0 +1,112 @@
+name: Source updates
+
+on:
+  schedule:
+    - cron: '37 6 * * 1'
+  workflow_dispatch:
+    inputs:
+      source:
+        description: Source to update
+        type: choice
+        options: [all, libaom, x264, vcpkg, opus, dav1d, bench, tools]
+        default: all
+
+permissions: {}
+
+concurrency:
+  group: source-updates
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        source: ${{ fromJSON((!inputs.source || inputs.source == 'all') && '["libaom","x264","vcpkg","opus","dav1d","bench","tools","audit"]' || format('["{0}"]', inputs.source)) }}
+    steps:
+      - name: Initialize update
+        if: matrix.source != 'audit'
+        run: |
+          mkdir "$RUNNER_TEMP/update"
+          echo failed >"$RUNNER_TEMP/update/status"
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: main
+          persist-credentials: false
+      - run: cat .github/pins.env >> "$GITHUB_ENV"
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        if: matrix.source == 'libaom'
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        if: matrix.source == 'audit'
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+      - name: Audit Bun dependencies
+        if: matrix.source == 'audit'
+        run: |
+          echo "::stop-commands::$(openssl rand -hex 16)"
+          status=0
+          bun audit --audit-level=high || status=1
+          (cd docs && bun audit --audit-level=high) || status=1
+          exit "$status"
+      - name: Prepare update
+        if: matrix.source != 'audit'
+        env:
+          SOURCE: ${{ matrix.source }}
+          TOKEN: ${{ github.token }}
+        run: |
+          stop=$(openssl rand -hex 16)
+          echo "::stop-commands::$stop"
+          exec env -u TOKEN .github/scripts/source-update.sh "$SOURCE" <<<"$TOKEN"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always() && matrix.source != 'audit'
+        with:
+          name: update-${{ matrix.source }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/update
+          if-no-files-found: error
+          retention-days: 7
+
+  open:
+    needs: prepare
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+    strategy:
+      fail-fast: false
+      matrix:
+        source: ${{ fromJSON((!inputs.source || inputs.source == 'all') && '["libaom","x264","vcpkg","opus","dav1d","bench","tools"]' || format('["{0}"]', inputs.source)) }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        id: download
+        with:
+          name: update-${{ matrix.source }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/update
+      - if: failure() && steps.download.outcome == 'failure'
+        run: echo "::error::Could not download this attempt's artifact. Rerun all jobs."
+      - name: Open or update the pull request
+        env:
+          SOURCE: ${{ matrix.source }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          artifact="$RUNNER_TEMP/update"
+          if [ ! -f "$artifact/status" ]; then
+            echo "::error::No artifact for $SOURCE. Rerun all jobs."
+            exit 1
+          elif [ "$(cat "$artifact/status")" = updated ]; then
+            python3 -I .github/scripts/open-update.py "$SOURCE" "$artifact"
+          else
+            echo "No update to open for $SOURCE"
+          fi

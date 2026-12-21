@@ -11,8 +11,9 @@
 set -euo pipefail
 version=${1:?usage: python-platform-wheels.sh <version> <artifacts dir> <pure wheel> <out dir>}
 artifacts=${2:?artifacts dir} pure=${3:?pure wheel} out=${4:?out dir}
-AUDITWHEEL=auditwheel==6.8.2
 here=$(cd "$(dirname "$0")" && pwd)
+AUDITWHEEL_VERSION=${AUDITWHEEL_VERSION:-$(sed -n 's/^AUDITWHEEL_VERSION=//p' "$here/../pins.env")}
+AUDITWHEEL=auditwheel==${AUDITWHEEL_VERSION:?}
 fail() {
 	echo "::error::python-platform-wheels.sh: $*"
 	exit 1

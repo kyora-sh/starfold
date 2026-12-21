@@ -10,7 +10,8 @@ work=$(cd "$work" && pwd)
 cd "$work"
 
 DAV1D=1.5.4
-DAV1D_SHA256=a1d5b63d2d38ec9bd03acf643caa51fa22edd1e89c5a109c4807717216bbec07
+DAV1D_COMMIT=54706fc6bc0cdecab7e9593974a4039cc038fca7
+DAV1D_SHA256=9edb11a2108b375cc58370354e705feebc93430bb780130363815c1e1ac0c250
 WASI_SDK=34
 WASI_SDK_SHA256=b761e3a0721dbae9c09a0059e5fdb2bf917d1b4a8a7b430fb3b5aafb0984b2c4
 
@@ -18,7 +19,7 @@ fetch() {
 	[ -f "$1" ] || curl -fsSL --retry 5 --retry-all-errors -o "$1" "$2"
 	echo "$3  $1" | sha256sum -c - >/dev/null
 }
-fetch dav1d.tar.gz "https://github.com/videolan/dav1d/archive/refs/tags/$DAV1D.tar.gz" "$DAV1D_SHA256"
+fetch dav1d.tar.gz "https://github.com/videolan/dav1d/archive/$DAV1D_COMMIT.tar.gz" "$DAV1D_SHA256"
 fetch wasi-sdk.tar.gz "https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-$WASI_SDK/wasi-sdk-$WASI_SDK.0-x86_64-linux.tar.gz" "$WASI_SDK_SHA256"
 rm -rf dav1d sdk build
 mkdir dav1d sdk
