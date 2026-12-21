@@ -17,6 +17,7 @@ reject() {
 }
 cd "$work"
 mkdir -p ports/opus ports/libyuv .github/release
+cp "$here/../pins.env" .github/
 cp "$here"/{linked-sources.sh,linked-sources.list,expected-files.sh} .github/release/
 check=.github/release/linked-sources.sh
 pins=.github/release/linked-sources.list

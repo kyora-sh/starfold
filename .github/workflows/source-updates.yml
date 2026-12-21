@@ -1,0 +1,98 @@
+name: Source updates
+
+on:
+  schedule:
+    - cron: '37 6 * * 1'
+  workflow_dispatch:
+    inputs:
+      source:
+        description: Source to update
+        type: choice
+        options: [all, libaom, x264, vcpkg, opus, dav1d, tools]
+        default: all
+
+permissions: {}
+
+concurrency:
+  group: source-updates
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        source: ${{ fromJSON((!inputs.source || inputs.source == 'all') && '["libaom","x264","vcpkg","opus","dav1d","tools","audit"]' || format('["{0}"]', inputs.source)) }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          persist-credentials: false
+      - run: cat .github/pins.env >> "$GITHUB_ENV"
+      - uses: dtolnay/rust-toolchain@master
+        if: matrix.source == 'libaom'
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - uses: oven-sh/setup-bun@v2
+        if: matrix.source == 'audit'
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+      - name: Audit Bun dependencies
+        if: matrix.source == 'audit'
+        run: |
+          status=0
+          bun audit --audit-level=high || status=1
+          (cd docs && bun audit --audit-level=high) || status=1
+          exit "$status"
+      - name: Install build tools
+        if: matrix.source == 'dav1d'
+        run: sudo apt-get update && sudo apt-get install -y meson ninja-build
+      - name: Prepare update
+        if: matrix.source != 'audit'
+        id: update
+        env:
+          SOURCE: ${{ matrix.source }}
+        run: .github/scripts/source-update.sh "$SOURCE"
+      - uses: actions/upload-artifact@v4
+        if: steps.update.outputs.status == 'updated'
+        with:
+          name: update-${{ matrix.source }}
+          path: ${{ runner.temp }}/update
+          if-no-files-found: error
+          retention-days: 7
+
+  open:
+    needs: prepare
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+      actions: write
+    strategy:
+      fail-fast: false
+      matrix:
+        source: ${{ fromJSON((!inputs.source || inputs.source == 'all') && '["libaom","x264","vcpkg","opus","dav1d","tools"]' || format('["{0}"]', inputs.source)) }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: update-${{ matrix.source }}
+          path: ${{ runner.temp }}/updates
+      - name: Open or update the pull request
+        env:
+          SOURCE: ${{ matrix.source }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          artifact="$RUNNER_TEMP/updates/update-$SOURCE"
+          if [ -d "$artifact" ]; then
+            python3 -I .github/scripts/open-update.py "$SOURCE" "$artifact"
+          fi

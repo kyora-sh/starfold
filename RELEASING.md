@@ -37,6 +37,21 @@ package's version list from the registry first and fails if the registry doesn't
 `pypi-server-publish` runs after `pypi-publish` and waits until PyPI lists `starfold` at the
 version, so `starfold-server[client]` never appears without the client it requires.
 
+## Weekly updates
+
+Dependabot opens pull requests for Cargo, uv, Bun and tagged GitHub Actions.
+The Source updates workflow checks libaom, x264, vcpkg (including Windows Opus and libyuv),
+Homebrew Opus, dav1d, wasi-sdk and the tools in `.github/pins.env`.
+Run it by hand for one source or all. Allow GitHub Actions to create pull
+requests in the repository settings.
+
+Read the upstream notes and wait for CI and the release dry run before merging.
+For a draft, rebase the named patch or fix the failed build and rerun the checks.
+The bot leaves your commits alone. Closing a pull request skips that version.
+
+Bun gets no Dependabot security updates. The weekly audit fails on high or
+critical advisories. Update `GCC_MINGW_BASE` and actions pinned to branches by hand.
+
 ## Before the first release (once)
 
 crates.io and npm only let a package that exists trust a workflow. On crates.io the first tag
@@ -163,7 +178,7 @@ server is in `@starfold/server` and `starfold-server` (CHANGELOG.md has the tabl
    the builds read with `--locked` or `--frozen-lockfile`: `cargo update --workspace` (`Cargo.lock`);
    `uv lock` in each Python project (`python/starfold/uv.lock`, `python/starfold-server/uv.lock`);
    and `bun.lock`, which records the npm packages' versions, with `bun install` at the repository
-   root, using bun 1.4.4 (CI's). Merge.
+   root, using CI's `BUN_VERSION` from `.github/pins.env`. Merge.
 2. Optional: run the Release workflow by hand for a dry run of everything, the registry jobs'
    dry runs included.
 3. Tag main's head and push the tag:

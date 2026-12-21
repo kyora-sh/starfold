@@ -71,7 +71,10 @@ for f in Apache-2.0 BSD-2-Clause CC-BY-SA-4.0 GCC-exception-3.1 GPL-2.0-only GPL
 	required+=("licenses/rust-std/$f.txt")
 done
 if [ $x264 = 1 ]; then
-	src='x264-b35605ace3ddf7c1a5d67a2eb553f034aef41d55'
+	pins=$here/../pins.env
+	src=x264-$(sed -n 's/^X264_COMMIT=//p' "$pins")
+	rev=$(sed -n 's/^X264_REV=//p' "$pins")
+	baseline=$(sed -n 's/^VCPKG_BASELINE=//p' "$pins")
 	cp "$root/third_party/GPL-3.0.txt" "$dir/COPYING"
 	grep -q 'GNU GENERAL PUBLIC LICENSE' "$dir/COPYING" && grep -q 'Version 3, 29 June 2007' "$dir/COPYING" &&
 		grep -q 'END OF TERMS AND CONDITIONS' "$dir/COPYING" ||
@@ -114,11 +117,11 @@ restore libaom and unpack its patches and the locked Rust crates.
   tar -xJf ../starfold-${version}-crates.tar.xz
 The build applies the patches to a copy of libaom.
 
-This binary statically links modified x264 r3222 (GPL-2.0-or-later,
+This binary statically links modified x264 $rev (GPL-2.0-or-later,
 licenses/x264-COPYING.txt). Build x264 and then starfold offline.
   mkdir x264
   cp ../$src.tar.gz x264/
-  tar -xzf ../x264-starfold-r3222-patches.tar.gz -C x264
+  tar -xzf ../x264-starfold-$rev-patches.tar.gz -C x264
   STARFOLD_X264_LIB=\$(x264/build.sh x264/out)
   export STARFOLD_X264_LIB
   cargo build --release --features x264 --locked --offline
@@ -127,7 +130,7 @@ licenses/x264-COPYING.txt). Build x264 and then starfold offline.
 macOS: aarch64-apple-darwin, OPUS_STATIC=1, PKG_CONFIG_LIBDIR=\$(brew --prefix opus)/lib/pkgconfig
   Statically linked Opus (BSD-3-Clause) from Homebrew's ${opus#*/}.
 Linux aarch64 (cross-built): aarch64-unknown-linux-gnu, --host aarch64-linux-gnu for x264, CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc, CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc, CXX_aarch64_unknown_linux_gnu=aarch64-linux-gnu-g++, PKG_CONFIG_ALLOW_CROSS=1, PKG_CONFIG_LIBDIR=/usr/lib/aarch64-linux-gnu/pkgconfig:/usr/share/pkgconfig
-Windows: x86_64-pc-windows-gnu, VCPKGRS_TRIPLET=x64-mingw-static, vcpkg 2026.10.16 with the x264 overlay (x264-starfold-r3222-vcpkg-port.tar.gz, --triplet x64-mingw-static)
+Windows: x86_64-pc-windows-gnu, VCPKGRS_TRIPLET=x64-mingw-static, vcpkg $baseline with the x264 overlay (x264-starfold-$rev-vcpkg-port.tar.gz, --triplet x64-mingw-static)
   Statically linked Opus (${win_opus#*/}) and libyuv
   (${libyuv#*/}), both BSD-3-Clause.
   ${ports#*/} contains the patches vcpkg applies to both.

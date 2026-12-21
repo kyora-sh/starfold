@@ -9,7 +9,7 @@ fail() {
 abi=$2/installed/${VCPKGRS_TRIPLET:?}/share/x264/vcpkg_abi_info.txt
 [ -s "$abi" ] || fail "missing or empty $abi"
 x264=$(cd "$(dirname "$0")/../../third_party/x264" && pwd)
-commit=b35605ace3ddf7c1a5d67a2eb553f034aef41d55
+commit=$(sed -n 's/^X264_COMMIT=//p' "$(dirname "$0")/../pins.env")
 port=$x264/vcpkg-port/portfile.cmake
 grep -Fxq "set(ref $commit)" "$port" || fail "the port doesn't build $commit"
 want=$(sed -n 's/^ *SHA512 \([0-9a-f]\{128\}\)$/\1/p' "$port")

@@ -1,0 +1,51 @@
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: chore
+    ignore:
+      - dependency-name: starfold-aom-sys
+    groups:
+      cargo:
+        applies-to: version-updates
+        patterns: ["*"]
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: ci
+    groups:
+      actions:
+        applies-to: version-updates
+        patterns: ["*"]
+
+  - package-ecosystem: uv
+    directories: [/python/starfold, /python/starfold-server]
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: chore
+    ignore:
+      - dependency-name: starfold
+    groups:
+      python:
+        applies-to: version-updates
+        patterns: ["*"]
+
+  - package-ecosystem: bun
+    directories: [/, /docs]
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: chore
+    ignore:
+      - dependency-name: starfold
+    groups:
+      bun:
+        applies-to: version-updates
+        patterns: ["*"]

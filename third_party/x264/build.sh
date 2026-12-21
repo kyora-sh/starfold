@@ -10,13 +10,14 @@ fail() {
 	exit 1
 }
 usage() {
-	fail "usage: build.sh [--stock] [--host <triplet>] <out dir> | --vcpkg-port <out dir>"
+	fail "usage: build.sh [--stock | --check-patches] [--host <triplet>] <out dir> | --vcpkg-port <out dir>"
 }
 mode=patched
 host=
 while [ $# -gt 1 ]; do
 	case $1 in
 	--stock) mode=stock ;;
+	--check-patches) mode=check ;;
 	--host)
 		[ $# -ge 3 ] && [ -n "$2" ] || usage
 		host=$2
@@ -111,11 +112,14 @@ build() {
 	unset GIT_DIR GIT_WORK_TREE
 	GIT_CEILING_DIRECTORIES=$(cd .. && pwd -P)
 	export GIT_CEILING_DIRECTORIES
-	if [ "$mode" = patched ]; then
+	if [ "$mode" != stock ]; then
 		for patch in "${patches[@]}"; do
+			if [ "$mode" = check ]; then echo "applying $patch" >&3; fi
 			apply_patch "$here/$patch"
 		done
 	fi
+
+	if [ "$mode" = check ]; then return; fi
 
 	# x264 writes the version into the stream, including in the stock comparison.
 	sed -i.bak '1a\
@@ -149,6 +153,6 @@ s/^version=""$/version=" r3222 b35605a"/' version.sh
 	install -m 644 libx264.a "$out/lib/"
 }
 build >"$work/build.log" 2>&1
-if [ "$mode" != port ]; then
+if [ "$mode" = stock ] || [ "$mode" = patched ]; then
 	echo "$out/lib/libx264.a"
 fi

@@ -139,13 +139,16 @@ releases() { find "$GH_STATE" -mindepth 1 -maxdepth 1 -type d | wc -l | tr -d ' 
 
 fresh a
 check "a fresh release holds every expected file, published" 'run && [ "$(released)" = "$count" ] && [ "$(draft)" = false ]'
-for source in x264-b35605ace3ddf7c1a5d67a2eb553f034aef41d55.tar.gz \
-	x264-starfold-r3222-patches.tar.gz x264-starfold-r3222-vcpkg-port.tar.gz \
-	libaom-b141d9c45db236335351c8a4b2a14b3ade27c937.tar.gz \
-	starfold-aom-sys-patches.tar.gz starfold-0.0.1-crates.tar.xz \
-	opus-1.6.1.tar.gz opus-1.6.1-vcpkg.tar.gz \
-	libyuv-d98915a654d3564e4802a0004add46221c4e4348.tar.gz \
-	vcpkg-ports-9eec002df1cd109f8f104cd966a763daf9751489.tar.gz; do
+x264=$(sed -n 's/^X264_COMMIT=//p' "$here/../pins.env")
+rev=$(sed -n 's/^X264_REV=//p' "$here/../pins.env")
+aom=$(git -C "$here/../.." rev-parse HEAD:crates/starfold-aom-sys/aom)
+sources=("x264-$x264.tar.gz" "x264-starfold-$rev-patches.tar.gz" "x264-starfold-$rev-vcpkg-port.tar.gz"
+	"libaom-$aom.tar.gz" starfold-aom-sys-patches.tar.gz starfold-0.0.1-crates.tar.xz)
+while read -r file _; do
+	case $file in '#'* | '') continue ;; esac
+	sources+=("$file")
+done <"$here/linked-sources.list"
+for source in "${sources[@]}"; do
 	check "$source and its checksum are published" '[ -f "$(rel)/assets/$source" ] && [ -f "$(rel)/assets/$source.sha256" ]'
 done
 check "a complete release re-runs without uploading or publishing" 'run && [ ! -e "$GH_STATE/uploads.log" ] && [ ! -e "$GH_STATE/edits.log" ] && grep -q "0 missing" "$root/out" && [ "$(releases)" = 1 ]'
@@ -183,6 +186,7 @@ check "a release and a draft for the tag fail" '! run && grep -q "2 releases or 
 
 fresh missing
 mkdir -p .github/release
+cp "$here/../pins.env" .github/
 cp "$here"/{publish,expected-files,tag-commit}.sh .github/release/
 check "a generator failure after partial output creates nothing" \
 	'! .github/release/publish.sh v0.0.1 "$commit" "$root/notes.md" "$dist" starfold >"$root/out" 2>&1 && grep -q "no libaom gitlink" "$root/out" && [ "$(releases)" = 0 ]'

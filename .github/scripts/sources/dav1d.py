@@ -1,0 +1,37 @@
+from pathlib import Path
+import sys
+
+import update as u
+
+build = Path("packages/web/dav1d/build.sh")
+old = u.match(rf"^DAV1D=({u.semver})$", build.read_text())
+sdk = u.match(r"^WASI_SDK=([0-9]+)$", build.read_text())
+tag, _ = u.latest("https://github.com/videolan/dav1d.git")
+release = u.api("https://api.github.com/repos/WebAssembly/wasi-sdk/releases/latest")
+latest = u.match(r"^wasi-sdk-([0-9]+)$", release["tag_name"])
+new = max(old, tag, key=u.number)
+wasi = max(sdk, latest, key=int)
+if new == old and wasi == sdk:
+    sys.exit()
+
+if new != old:
+    u.change("dav1d", old, new, u.compare("videolan/dav1d", old, new))
+if wasi != sdk:
+    link = u.compare("WebAssembly/wasi-sdk", f"wasi-sdk-{sdk}", f"wasi-sdk-{wasi}")
+    u.change("wasi-sdk", sdk, wasi, link)
+    u.scan(release["body"] or "")
+
+for key, name, before, after, url in [
+    ("DAV1D", "dav1d", old, new, f"https://github.com/videolan/dav1d/archive/refs/tags/{new}.tar.gz"),
+    ("WASI_SDK", "wasi-sdk", sdk, wasi,
+     f"https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-{wasi}/wasi-sdk-{wasi}.0-x86_64-linux.tar.gz"),
+]:
+    sha = u.download(url, u.work / f"{name}.tar.gz")
+    previous = u.match(rf"^{key}_SHA256=([0-9a-f]{{64}})$", build.read_text())
+    if before == after and previous != sha:
+        sys.exit(f"{name} checksum changed without a new version")
+    u.replace(build, f"{key}={before}\n", f"{key}={after}\n")
+    u.replace(build, f"{key}_SHA256={previous}", f"{key}_SHA256={sha}")
+
+failure = u.rebuild("dav1d build.sh", "bash", build, u.work)
+u.finish(f"dav1d {new}", failure)

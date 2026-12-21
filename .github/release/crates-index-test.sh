@@ -43,7 +43,7 @@ exit "${MOCK_RC:-0}"
 CURL
 chmod +x "$root/bin/curl"
 
-# ask <code> <body> [curl exit]: the caller's branch for starfold 0.1.0+libaom.3.15.3 (answer:
+# ask <code> <body> [curl exit]: the caller's branch for starfold 0.1.0+libaom.1.2.3 (answer:
 # present, absent, or nothing when the caller ended) and the caller's exit status (rc).
 ask() {
 	set +e
@@ -51,7 +51,7 @@ ask() {
 		export PATH="$root/bin:$PATH" MOCK_CODE=$1 MOCK_BODY=$2 MOCK_RC=${3:-0}
 		# shellcheck disable=SC1091
 		source "$root/published.sh"
-		if published starfold 0.1.0+libaom.3.15.3 >/dev/null 2>&1; then
+		if published starfold 0.1.0+libaom.1.2.3 >/dev/null 2>&1; then
 			echo present
 		else
 			echo absent

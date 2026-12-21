@@ -8,7 +8,7 @@ The combined binary is GPL-3.0-or-later. The default MIT build omits x264.
 | Linux x86_64 | r3222 + patches | `build.sh` |
 | Linux aarch64 | r3222 + patches | `build.sh --host aarch64-linux-gnu` |
 | macOS arm64 | r3222 + patches | `build.sh`, deployment target 11.0 |
-| Windows x86_64 | r3222 + patches | vcpkg 2026.10.16 with the overlay's build fixes |
+| Windows x86_64 | r3222 + patches | vcpkg (`VCPKG_BASELINE` in `.github/pins.env`) with the overlay's build fixes |
 
 The original source is `x264-b35605ace3ddf7c1a5d67a2eb553f034aef41d55.tar.gz`.
 Its SHA-512 matches the pin in `vcpkg-port/portfile.cmake`. Patch headers give authors and dates.
