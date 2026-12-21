@@ -658,6 +658,7 @@ jobs:
           versions() { python3 -I ../.github/release/versions.py "$@"; }
           versions check wheel "$wheel" "$VERSION"
           versions check sdist "$sdist" "$VERSION"
+          python3 -I ../.github/release/sdist-format.py "$sdist"
           versions check wheel "$server" "$VERSION"
           versions check-pin wheel "$server" starfold "$VERSION"
           python3 -I ../.github/release/python-licence.py "$wheel" "$sdist" "starfold-$VERSION" ../LICENSE

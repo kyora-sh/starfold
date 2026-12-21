@@ -18,7 +18,7 @@ pillow = ["pillow>=10"]
 dev = ["pytest>=8", "ruff>=0.8"]
 
 [build-system]
-requires = ["uv_build>=0.11,<0.12"]
+requires = ["uv_build>=0.13,<0.15"]
 build-backend = "uv_build"
 
 [tool.ruff]
