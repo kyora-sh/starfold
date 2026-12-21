@@ -2,6 +2,7 @@
 
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
 use x11rb::connection::{Connection, RequestConnection};
+use x11rb::errors::ReplyError;
 use x11rb::protocol::damage::{self, ConnectionExt as _};
 use x11rb::protocol::shm::{self, ConnectionExt as _};
 use x11rb::protocol::xfixes::ConnectionExt as _;
@@ -94,6 +95,8 @@ pub struct Capturer {
     pub direct: bool,
     /// Kept for the connection's lifetime; raw-rectangle events need no further requests.
     _damage: u32,
+    /// The X server reports what changes.
+    reports: bool,
     pub damaged: bool,
     /// When the first damage since the last take arrived.
     pub damaged_at: Option<std::time::Instant>,
@@ -184,9 +187,7 @@ impl Capturer {
             }
         };
         let damage = conn.generate_id().map_err(|e| e.to_string())?;
-        conn.damage_create(damage, root, damage::ReportLevel::RAW_RECTANGLES)
-            .map_err(|e| e.to_string())?;
-        conn.flush().map_err(|e| e.to_string())?;
+        let reports = watch_damage(&conn, damage, root)?;
         Ok(Capturer {
             conn,
             root,
@@ -199,6 +200,7 @@ impl Capturer {
             offset,
             direct,
             _damage: damage,
+            reports,
             damaged: true,
             damaged_at: None,
             acc: None,
@@ -206,6 +208,13 @@ impl Capturer {
             mb_cols: (width as usize).div_ceil(16),
             changes: Vec::new(),
         })
+    }
+
+    /// Whether every change to a screenshot's pixels shows up in `changes`. Not when the
+    /// framebuffer is read in place: Xvfb draws a cursor nobody hides into it without damage.
+    /// GetImage leaves that cursor out.
+    pub fn tracks_changes(&self) -> bool {
+        self.reports && !self.direct
     }
 
     pub fn fd(&self) -> BorrowedFd<'_> {
@@ -301,17 +310,18 @@ impl Capturer {
     /// The current frame as packed BGRX (`width * 4` bytes per row), for screenshots,
     /// with the damage for exactly these pixels taken into `changes`. Nothing draws while
     /// the server is grabbed (a few ms for the copy), so a repaint can't land in the
-    /// pixels without its damage, or after them with it.
-    pub fn snapshot(&mut self) -> Result<Vec<u8>, String> {
+    /// pixels without its damage, or after them with it. With `known` (the caller has the
+    /// screen up to the changes taken so far), None if nothing changed since.
+    pub fn snapshot(&mut self, known: bool) -> Result<Option<Vec<u8>>, String> {
         self.conn.grab_server().map_err(|e| e.to_string())?;
-        let shot = self.snapshot_grabbed();
+        let shot = self.snapshot_grabbed(known);
         // Release the server even if the copy failed.
         self.conn.ungrab_server().map_err(|e| e.to_string())?;
         self.conn.flush().map_err(|e| e.to_string())?;
         shot
     }
 
-    fn snapshot_grabbed(&mut self) -> Result<Vec<u8>, String> {
+    fn snapshot_grabbed(&mut self, known: bool) -> Result<Option<Vec<u8>>, String> {
         // Damage for everything drawn before the grab arrives ahead of this reply.
         self.conn
             .get_input_focus()
@@ -319,13 +329,16 @@ impl Capturer {
             .reply()
             .map_err(|e| e.to_string())?;
         self.pump()?;
+        if known && self.changes.is_empty() && !self.resize_pending && self.tracks_changes() {
+            return Ok(None);
+        }
         self.grab(self.full())?;
         let (row, h) = (self.width as usize * 4, self.height as usize);
         let mut out = Vec::with_capacity(row * h);
         for line in self.pixels().chunks_exact(self.stride).take(h) {
             out.extend_from_slice(&line[..row]);
         }
-        Ok(out)
+        Ok(Some(out))
     }
 
     /// The current frame as BGRX pixels and their stride (debug marker probe).
@@ -375,6 +388,22 @@ impl Capturer {
             .reply()
             .map_err(|e| e.to_string())?;
         Ok(())
+    }
+}
+
+/// Asks for damage events on `root`; false if the X server refused.
+fn watch_damage(conn: &RustConnection, damage: u32, root: u32) -> Result<bool, String> {
+    let created = conn
+        .damage_create(damage, root, damage::ReportLevel::RAW_RECTANGLES)
+        .map_err(|e| e.to_string())?
+        .check();
+    match created {
+        Ok(()) => Ok(true),
+        Err(ReplyError::X11Error(e)) => {
+            log::warn!("the X server refused XDamage on the screen ({e:?}): changes go unseen");
+            Ok(false)
+        }
+        Err(e) => Err(e.to_string()),
     }
 }
 
@@ -747,6 +776,8 @@ fn find_xvfb_framebuffer(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use x11rb::protocol::xproto::{CreateGCAux, Rectangle};
+    use x11rb::protocol::xtest::ConnectionExt as _;
 
     const TABLE: &str = "       key      shmid perms                  size  cpid  lpid nattch   uid   gid  cuid  cgid      atime      dtime      ctime                   rss                  swap
          0          4   777               1232032  3190  3193      1  1000  1000  1000  1000 1795063211 1795063211 1795063211               1232896                     0
@@ -950,5 +981,157 @@ mod tests {
         assert_eq!(proc_is_own("4242", 4242), Ok(()));
         assert!(proc_is_own("1", 4242).is_err());
         assert!(proc_is_own("", 4242).is_err());
+    }
+
+    /// An Xvfb of its own, or None without one on PATH.
+    struct Xvfb(std::process::Child, String);
+
+    impl Xvfb {
+        fn start(more: &[&str]) -> Option<Self> {
+            use std::io::BufRead;
+            let mut child = std::process::Command::new("Xvfb")
+                .args(["-displayfd", "1", "-screen", "0", "64x64x24"])
+                .args(more)
+                .args(["-nolisten", "tcp", "-ac"])
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .map_err(|e| match e.kind() {
+                    std::io::ErrorKind::NotFound => eprintln!("skipped: Xvfb is not on PATH"),
+                    _ => panic!("Xvfb: {e}"),
+                })
+                .ok()?;
+            let mut line = String::new();
+            std::io::BufReader::new(child.stdout.as_mut().unwrap())
+                .read_line(&mut line)
+                .unwrap();
+            assert!(!line.trim().is_empty(), "Xvfb did not start");
+            Some(Xvfb(child, format!(":{}", line.trim())))
+        }
+    }
+
+    impl Drop for Xvfb {
+        fn drop(&mut self) {
+            unsafe { libc::kill(self.0.id() as i32, libc::SIGTERM) };
+            let _ = self.0.wait();
+        }
+    }
+
+    #[test]
+    fn refused_damage_is_noticed() {
+        let Some(x) = Xvfb::start(&[]) else { return };
+        let (conn, screen) = x11rb::connect(Some(&x.1)).unwrap();
+        let root = conn.setup().roots[screen].root;
+        conn.damage_query_version(1, 1).unwrap().reply().unwrap();
+        let id = conn.generate_id().unwrap();
+        assert_eq!(watch_damage(&conn, id, root), Ok(true));
+        assert_eq!(watch_damage(&conn, id, root), Ok(false), "an id in use");
+    }
+
+    #[test]
+    fn a_known_screen_is_skipped_only_while_changes_are_tracked() {
+        let Some(x) = Xvfb::start(&[]) else { return };
+        let mut cap = Capturer::new(Some(&x.1)).unwrap();
+        assert!(cap.tracks_changes());
+        cap.snapshot(false).unwrap().unwrap();
+        cap.changes.clear();
+        assert!(cap.snapshot(true).unwrap().is_none());
+
+        // Painted by another client, and not pumped before the next snapshot asks.
+        let (conn, screen) = x11rb::connect(Some(&x.1)).unwrap();
+        let root = conn.setup().roots[screen].root;
+        for rgb in [0xff0000u32, 0x00ff00, 0x0000ff, 0xffffff] {
+            let colour = ChangeWindowAttributesAux::new().background_pixel(rgb);
+            conn.change_window_attributes(root, &colour).unwrap();
+            conn.clear_area(false, root, 0, 0, 0, 0).unwrap();
+            conn.get_input_focus().unwrap().reply().unwrap();
+            let shot = cap
+                .snapshot(true)
+                .unwrap()
+                .expect("a change it was told of");
+            assert_eq!(shot[..3], rgb.to_le_bytes()[..3]);
+            cap.changes.clear();
+            assert!(cap.snapshot(true).unwrap().is_none());
+        }
+
+        cap.reports = false;
+        assert!(!cap.tracks_changes());
+        assert!(cap.snapshot(true).unwrap().is_some());
+        cap.reports = true;
+        cap.direct = true;
+        assert!(!cap.tracks_changes());
+    }
+
+    /// Waits for Xvfb to have drawn `want` at `x`, `y` of its framebuffer.
+    fn drawn(fb: &ShmBuf, at: usize, want: [u8; 3], what: &str) {
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while fb.as_slice()[at..at + 3] != want {
+            assert!(std::time::Instant::now() < end, "{what}");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    /// With a cursor Xvfb has drawn into its framebuffer, which nothing hides here, unlike
+    /// when starfold serves: GetImage still returns the screen without it.
+    #[test]
+    fn getimage_leaves_out_a_pointer_xvfb_has_drawn() {
+        let Some(x) = Xvfb::start(&["-shmem"]) else {
+            return;
+        };
+        let (conn, screen) = x11rb::connect(Some(&x.1)).unwrap();
+        let root = conn.setup().roots[screen].root;
+        conn.xfixes_query_version(5, 0).unwrap().reply().unwrap();
+        let (fb, offset, stride) = find_xvfb_framebuffer(&conn, root, screen, 64, 64).unwrap();
+        // Xvfb leaves the segment behind; marked now, it goes with the last process.
+        unsafe { libc::shmctl(fb.shmid, libc::IPC_RMID, std::ptr::null_mut()) };
+
+        let white = ChangeWindowAttributesAux::new().background_pixel(0xffffff);
+        conn.change_window_attributes(root, &white).unwrap();
+        conn.clear_area(false, root, 0, 0, 0, 0).unwrap();
+        let [shape, gc, cursor] = [(); 3].map(|_| conn.generate_id().unwrap());
+        conn.create_pixmap(1, shape, root, 16, 16).unwrap();
+        conn.create_gc(gc, shape, &CreateGCAux::new().foreground(1))
+            .unwrap();
+        let all = Rectangle {
+            x: 0,
+            y: 0,
+            width: 16,
+            height: 16,
+        };
+        conn.poly_fill_rectangle(shape, gc, &[all]).unwrap();
+        conn.create_cursor(cursor, shape, shape, 0, 0, 0, 0, 0, 0, 8, 8)
+            .unwrap();
+        conn.change_window_attributes(root, &ChangeWindowAttributesAux::new().cursor(cursor))
+            .unwrap()
+            .check()
+            .unwrap();
+
+        let mut cap = Capturer::new(Some(&x.1)).unwrap();
+        assert!(!cap.direct);
+        cap.snapshot(false).unwrap().unwrap();
+        cap.changes.clear();
+        for (x, y) in [(20i16, 20i16), (44, 44), (20, 44)] {
+            conn.xtest_fake_input(6, 0, x11rb::CURRENT_TIME, root, x, y, 0)
+                .unwrap()
+                .check()
+                .unwrap();
+            let seen = conn.xfixes_get_cursor_image().unwrap().reply().unwrap();
+            assert_eq!((seen.x, seen.y, seen.width, seen.height), (x, y, 16, 16));
+            assert!(seen.cursor_image.iter().all(|p| *p == 0xff00_0000));
+            let at = offset + y as usize * stride + x as usize * 4;
+            drawn(&fb, at, [0; 3], "Xvfb draws the cursor");
+            assert!(cap.snapshot(true).unwrap().is_none(), "no damage from it");
+            drawn(&fb, at, [0; 3], "Xvfb draws the cursor again");
+            let shot = cap.snapshot(false).unwrap().unwrap();
+            cap.changes.clear();
+            assert!(
+                shot.chunks_exact(4).all(|p| p[..3] == [255; 3]),
+                "the pointer at {x},{y} is in the picture"
+            );
+            drawn(&fb, at, [0; 3], "Xvfb draws the cursor again");
+        }
+        conn.xfixes_hide_cursor(root).unwrap().check().unwrap();
+        let at = offset + 44 * stride + 20 * 4;
+        drawn(&fb, at, [255; 3], "a hidden cursor leaves the framebuffer");
     }
 }

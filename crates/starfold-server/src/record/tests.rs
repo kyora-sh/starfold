@@ -1824,3 +1824,186 @@ fn a_recording_dir_inside_the_shared_folder_refuses_to_start() {
     assert!(s.dir.is_absolute());
     std::fs::remove_dir_all(&root).unwrap();
 }
+
+/// Answers screenshot requests as the capture thread does, for a 2x1 screen whose first
+/// pixel is `pixel`. Counts the copies.
+fn screen(
+    hub: &Arc<Hub>,
+    pixel: Arc<AtomicU64>,
+) -> (Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+    hub.activity.reset(2, 1);
+    let copies = Arc::new(AtomicUsize::new(0));
+    let (hub, n) = (hub.clone(), copies.clone());
+    let task = tokio::spawn(async move {
+        loop {
+            for s in std::mem::take(&mut *hub.snapshots.lock()) {
+                let seq = hub.activity.seq();
+                let shot = (s.have != Some(seq)).then(|| {
+                    n.fetch_add(1, Ordering::Relaxed);
+                    let p = pixel.load(Ordering::Relaxed) as u8;
+                    Arc::new(Snapshot {
+                        width: 2,
+                        height: 1,
+                        bgrx: vec![p, 2, 3, 0, 4, 5, 6, 0],
+                        seq,
+                        tracked: true,
+                    })
+                });
+                let _ = s.tx.send(shot);
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    });
+    (copies, task)
+}
+
+/// Status, `ETag`, seq and body of `/screenshot`, asked with these `If-None-Match` values.
+async fn shoot(r: &Arc<Recorder>, tags: &[&str]) -> (StatusCode, String, String, Vec<u8>) {
+    let mut h = HeaderMap::new();
+    for t in tags {
+        h.append(header::IF_NONE_MATCH, t.parse().unwrap());
+    }
+    let res = screenshot(State(r.clone()), h).await;
+    let get = |n: &str| res.headers()[n].to_str().unwrap().to_string();
+    assert_eq!(get("cache-control"), "no-store");
+    let (code, tag, seq) = (res.status(), get("etag"), get("x-starfold-seq"));
+    (code, tag, seq, body(res).await.to_vec())
+}
+
+fn blue(png: &[u8]) -> u8 {
+    let mut r = png::Decoder::new(io::Cursor::new(png)).read_info().unwrap();
+    let mut px = vec![0; r.output_buffer_size().unwrap()];
+    r.next_frame(&mut px).unwrap();
+    px[2]
+}
+
+#[tokio::test]
+async fn a_screenshot_is_kept_until_a_change() {
+    let (hub, pixel) = (Hub::new(), Arc::new(AtomicU64::new(1)));
+    let r = recorder(&hub, Limits::default());
+    let (copies, task) = screen(&hub, pixel.clone());
+    let first = shoot(&r, &[]).await;
+    assert_eq!((first.0, blue(&first.3)), (StatusCode::OK, 1));
+    assert_eq!(shoot(&r, &[]).await, first);
+    assert_eq!(copies.load(Ordering::Relaxed), 1);
+
+    pixel.store(9, Ordering::Relaxed);
+    hub.activity.note(&[(0, 0, 1, 1)]);
+    let second = shoot(&r, &[&first.1]).await;
+    assert_eq!((second.0, blue(&second.3)), (StatusCode::OK, 9));
+    assert_ne!(second.1, first.1);
+    assert_eq!((&*first.2, &*second.2), ("1", "2"));
+
+    hub.activity.reset(2, 1);
+    let resized = shoot(&r, &[&second.1]).await;
+    assert_eq!(resized.0, StatusCode::OK);
+    assert_ne!(resized.1, second.1);
+    assert_eq!(copies.load(Ordering::Relaxed), 3);
+    task.abort();
+}
+
+#[tokio::test]
+async fn a_known_screenshot_answers_304() {
+    let hub = Hub::new();
+    let r = recorder(&hub, Limits::default());
+    let (_, task) = screen(&hub, Arc::default());
+    let (_, tag, seq, png) = shoot(&r, &[]).await;
+    let weak = format!("W/{tag}");
+    let list = format!("\"x\", {tag}");
+    for tags in [&[&*tag][..], &[&weak], &[&list], &["\"x\"", &tag], &["*"]] {
+        let got = shoot(&r, tags).await;
+        assert_eq!(
+            got,
+            (StatusCode::NOT_MODIFIED, tag.clone(), seq.clone(), vec![])
+        );
+    }
+    assert_eq!(shoot(&r, &["\"x\""]).await.3, png);
+    assert_eq!(shoot(&r, &["\"a,*,b\""]).await.0, StatusCode::OK);
+    let other = recorder(&hub, Limits::default());
+    let got = shoot(&other, &[&tag]).await;
+    assert_eq!(
+        (got.0, got.2),
+        (StatusCode::OK, seq),
+        "another server's tag"
+    );
+    task.abort();
+}
+
+#[tokio::test]
+async fn concurrent_screenshots_never_go_back() {
+    let (hub, pixel) = (Hub::new(), Arc::new(AtomicU64::new(0)));
+    let r = recorder(&hub, Limits::default());
+    let (_, task) = screen(&hub, pixel.clone());
+    for i in 1..=50u8 {
+        pixel.store(i.into(), Ordering::Relaxed);
+        hub.activity.note(&[(0, 0, 1, 1)]);
+        let all = tokio::join!(shoot(&r, &[]), shoot(&r, &[]), shoot(&r, &[]));
+        for got in [&all.0, &all.1, &all.2] {
+            assert_eq!((got.0, blue(&got.3)), (StatusCode::OK, i));
+            assert_eq!(got, &all.0);
+        }
+    }
+    task.abort();
+}
+
+#[tokio::test]
+async fn a_slower_older_screenshot_does_not_replace_a_newer_one() {
+    let hub = Hub::new();
+    let r = recorder(&hub, Limits::default());
+    let ask = || tokio::spawn(screenshot(State(r.clone()), HeaderMap::new()));
+    let (old, new) = (ask(), ask());
+    while hub.snapshots.lock().len() < 2 {
+        tokio::task::yield_now().await;
+    }
+    let mut asked = std::mem::take(&mut *hub.snapshots.lock());
+    let shot = |seq, p| {
+        Some(Arc::new(Snapshot {
+            width: 1,
+            height: 1,
+            bgrx: vec![p, 0, 0, 0],
+            seq,
+            tracked: true,
+        }))
+    };
+    let _ = asked.pop().unwrap().tx.send(shot(8, 80));
+    assert_eq!(blue(&body(new.await.unwrap()).await), 80);
+    let _ = asked.pop().unwrap().tx.send(shot(7, 70));
+    assert_eq!(blue(&body(old.await.unwrap()).await), 70);
+    let last = r.shot.lock().clone().unwrap();
+    assert_eq!((last.seq, blue(&last.png)), (8, 80));
+}
+
+#[tokio::test]
+async fn an_untracked_screenshot_is_never_kept() {
+    let hub = Hub::new();
+    let r = recorder(&hub, Limits::default());
+    // The one kept while changes were still tracked goes too.
+    *r.shot.lock() = Some(Shot {
+        seq: 5,
+        tracked: true,
+        png: Bytes::new(),
+    });
+    for have in [Some(5), None] {
+        let p = if have.is_some() { 10 } else { 20 };
+        let mut h = HeaderMap::new();
+        h.insert(header::IF_NONE_MATCH, HeaderValue::from_static("*"));
+        let res = tokio::spawn(screenshot(State(r.clone()), h));
+        while hub.snapshots.lock().is_empty() {
+            tokio::task::yield_now().await;
+        }
+        let asked = hub.snapshots.lock().pop().unwrap();
+        assert_eq!(asked.have, have);
+        let _ = asked.tx.send(Some(Arc::new(Snapshot {
+            width: 1,
+            height: 1,
+            bgrx: vec![p, 0, 0, 0],
+            seq: 5,
+            tracked: false,
+        })));
+        let res = res.await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert!(!res.headers().contains_key(header::ETAG));
+        assert_eq!(res.headers()["x-starfold-seq"], "5");
+        assert_eq!(blue(&body(res).await), p);
+    }
+}

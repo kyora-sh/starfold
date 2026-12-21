@@ -487,7 +487,7 @@ pub struct Hub {
     /// Server settings sent in every `hello` besides the geometry (audio, files, ...).
     pub hello_extra: Mutex<serde_json::Map<String, serde_json::Value>>,
     /// Screenshot requests, answered by the capture thread with the current screen.
-    pub snapshots: Mutex<Vec<tokio::sync::oneshot::Sender<Arc<crate::record::Snapshot>>>>,
+    pub snapshots: Mutex<Vec<crate::record::SnapshotRequest>>,
     /// When each part of the screen last changed (`/wait`).
     pub activity: crate::wait::Activity,
     /// What the server can stream at the current size (`videoOffers` in the hello), and

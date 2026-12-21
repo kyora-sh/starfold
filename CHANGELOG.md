@@ -13,6 +13,7 @@
 - A desktop enlarged to exactly twice its size in device pixels, by the pixel ratio the browser reports, is shown with sharp pixels instead of smoothed ones
 - The browser client's 1:1 view shows one desktop pixel on one device pixel. Use the toolbar button, `?view=1:1`, or `view` and `setView()` in an embed. The scroll bars, or the wheel with Alt (Option) held, move the view. The plain wheel, touch gestures and keys go to the desktop
 - The browser client asks for video as soon as it knows which codecs it can decode, without first measuring the display's refresh rate, which follows in a message of its own: the first picture after a page load comes about 0.3 to 0.45 s sooner
+- On Linux, `GET /screenshot` answers from the last PNG until the X server reports a change, instead of making a new one on every call, and carries an `ETag`: `If-None-Match` gets a 304. With `STARFOLD_DIRECT_FB=1` in use, or when the X server refuses to watch the screen with XDamage, every call makes a new one as before, as on macOS and Windows
 
 ### Fixes
 
