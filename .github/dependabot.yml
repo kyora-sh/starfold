@@ -11,7 +11,7 @@ updates:
     groups:
       cargo:
         applies-to: version-updates
-        patterns: ["*"]
+        patterns: ['*']
 
   - package-ecosystem: github-actions
     directory: /
@@ -22,7 +22,7 @@ updates:
     groups:
       actions:
         applies-to: version-updates
-        patterns: ["*"]
+        patterns: ['*']
 
   - package-ecosystem: uv
     directories: [/python/starfold, /python/starfold-server]
@@ -35,7 +35,7 @@ updates:
     groups:
       python:
         applies-to: version-updates
-        patterns: ["*"]
+        patterns: ['*']
 
   - package-ecosystem: bun
     directories: [/, /docs]
@@ -48,4 +48,4 @@ updates:
     groups:
       bun:
         applies-to: version-updates
-        patterns: ["*"]
+        patterns: ['*']
