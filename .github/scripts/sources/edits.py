@@ -3,9 +3,20 @@ import sys
 
 crate = "crates/starfold-aom-sys"
 x264 = "third_party/x264"
+cve = r"CVE-[0-9]{4}-[0-9]{4,7}"
+cve_title = "CVEs in upstream notes or subjects"
+header = r"aom/[A-Za-z0-9_]+\.h"
+header_note = "Check layout.c and the bindings in src if public headers changed.\nChanged headers"
 dav1d_note = ("dav1d.wasm and COPYING-dav1d are still from the old version.\n"
               "The CI job dav1d builds the new files and uploads them as the artifact dav1d-build.\n"
               "A maintainer commits them to this branch and marks the pull request ready.")
+
+
+def feed_line(name, value):
+    if (isinstance(value, str) and len(value) <= 64 and "www" not in value.lower()
+            and re.fullmatch(r"(?:[0-9]+:)?r?[0-9]+(?:[.+~-][0-9A-Za-z]+)*", value)):
+        return f"{name} ships {value.replace('~', '-')}"
+    return f"{name} unavailable"
 
 
 def match(pattern, text):

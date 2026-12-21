@@ -1,11 +1,10 @@
 from pathlib import Path
-import re
 import subprocess
 import sys
 
 import update as u
-from archive import x264_abi
-from edits import x264_files
+from archive import abi, check_archive
+from edits import feed_line, x264_files
 
 url = "https://code.videolan.org/videolan/x264"
 root = Path("third_party/x264")
@@ -24,12 +23,9 @@ for name, feed, version in [
 ]:
     try:
         value = version(u.api(feed))
-        if not re.fullmatch(r"r?[0-9][A-Za-z0-9.+~:-]{0,63}", value):
-            value = "unavailable"
     except (subprocess.CalledProcessError, ValueError, KeyError, TypeError, StopIteration):
-        value = "unavailable"
-    value = value.replace("~", " (tilde) ")
-    feeds.append(f"{name} ships {value}" if value != "unavailable" else f"{name} unavailable")
+        value = ""
+    feeds.append(feed_line(name, value))
 
 u.drop_token()
 tree = u.work / "stable"
@@ -48,13 +44,13 @@ u.scan(u.run("git", "log", "--format=%s", f"{old}..{sha}", cwd=tree))
 
 archive = root / f"x264-{sha}.tar.gz"
 u.download(f"{url}/-/archive/{sha}/{archive.name}", archive)
-with archive.open("rb") as stream:
-    abi = x264_abi(stream, sha, tree)
+check_archive(archive, tree, sha)
+header = subprocess.check_output(["git", "cat-file", "blob", f"{sha}:x264.h"], cwd=tree)
 (root / f"x264-{old}.tar.gz").unlink()
 u.run("git", "add", "-f", archive)
 u.pin("X264_COMMIT", sha)
 u.pin("X264_REV", new)
-u.apply(x264_files, old, sha, rev, new, abi, u.digest(archive, 512))
+u.apply(x264_files, old, sha, rev, new, abi(header), u.digest(archive, 512))
 build = root / "build.sh"
 files = [archive, build, root / "README.md", *root.glob("patches/*"), *root.glob("vcpkg-port/*")]
 for bits in (256, 512):

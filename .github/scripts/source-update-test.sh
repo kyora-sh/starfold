@@ -46,7 +46,7 @@ git -C aom commit -qm 'CVE-2030-1234 fixes @name #123 `bad` $(touch injected)'
 git -C aom tag -a v98.1.0 -m release
 git -C aom tag v99.0.0-rc1
 git -C ports tag 2099.01.01
-git -C dav1d tag 98.2.0
+git -C dav1d tag -a 98.2.0 -m release
 git -C dav1d tag 99.0.0-rc1
 
 mkdir seed
@@ -93,8 +93,10 @@ touch "$root/executed"; exit 1
 	git commit -qm CVE-2030-1234
 )
 new=$(git -C "$root/x264" rev-parse HEAD)
-git -C "$root/x264" archive --format=tar.gz --prefix="x264-$new/" HEAD >"$root/source.tar.gz"
+git -C "$root/x264" -c tar.umask=0002 archive --format=tar.gz --prefix="x264-$new/" HEAD >"$root/source.tar.gz"
+git config --global tar.umask 0077
 build=packages/web/dav1d/build.sh
+has 'https://github.com/videolan/dav1d/archive/$DAV1D_COMMIT.tar.gz' "$build"
 sed -i.bak '/^fetch()/,$d' "$build"
 echo 'touch "$root/executed"' >>"$build"
 sed -i.bak '2i\
@@ -126,7 +128,6 @@ GUARD
 cat >guard/git <<'GUARD'
 #!/bin/bash
 set -eu
-case "$*" in *check-attr*) exec "$real_git" "$@" ;; esac
 if env | grep -q test-token || grep -q test-token; then touch "$root/leaked"; exit 1; fi
 case "$0" in */tar)
 	if [[ "$RUNNER_TEMP" == */run-dav1d ]]; then touch "$root/executed"; exit 1; fi
@@ -139,6 +140,8 @@ case "$*" in
 	echo worktree >LICENSE
 	exit ;;
 *clone*stable*) [[ "$*" == *core.symlinks=false* ]] || exit 1 ;;
+"cat-file blob "*:x264.h) echo "$3" >"$root/git-header" ;;
+*" archive "*) if [ -f "$root/archive-error" ]; then "$real_git" "$@"; exit 1; fi ;;
 *diff*'aom/*.h'*) if [ -e "$root/header" ]; then printf 'aom/https://bad.h\0'; exit; fi ;;
 *"apply -v"*) if [ -e "$root/spoof" ]; then echo "applying patches/https://bad"; exit 1; fi ;;
 esac
@@ -156,12 +159,15 @@ set -eu
 case "$*" in *test-token*) echo "token on command line" >&2; exit 1 ;; esac
 config=
 redirect=no
+limit=
 while [ $# -gt 1 ]; do
 	case $1 in --location | -L* | -[!-]*L*) redirect=yes ;; esac
 	if [ "$1" = --config ]; then [ "$2" = - ]; config=$(cat); shift; fi
+	if [ "$1" = --max-filesize ]; then limit=$2; shift; fi
 	if [ "$1" = -o ]; then out=$2; shift; fi
 	shift
 done
+if [ -n "${out:-}" ]; then [ "$limit" = 500000000 ] || exit 1; fi
 case "$RUNNER_TEMP:$1" in
 */run-dav1d:https://api.github.com/* | */run-vcpkg:https://api.github.com/*)
 	[ "$redirect" = no ] || exit 1
@@ -172,8 +178,8 @@ case $1 in
 */libyuv/+log/*) echo ")]}'"; echo '{"log":[{"message":"CVE-2030-4567"}]}' ;;
 */compare/*) echo '{"total_commits":1,"commits":[{"commit":{"message":"CVE-2030-1234 CVE-2030-12345678 fixes #1 @name `cmd` $(touch injected)"}}]}' ;;
 */x264/-/archive/*) cp "$root/source.tar.gz" "$out" ;;
-*/src/x264/) echo '{"versions":[{"suites":["sid"],"version":"1://evil"}]}' ;;
-*/x264.json) echo '{"versions":{"stable":"r1.0+build~rc:123"}}' ;;
+*/src/x264/) echo '{"versions":[{"suites":["sid"],"version":"1.WwW"}]}' ;;
+*/x264.json) echo '{"versions":{"stable":"123:r1.0+build~rc"}}' ;;
 */x264/vcpkg.json) printf '{"version":"%065d"}\n' 1 ;;
 */ports/opus/vcpkg.json) echo '{"version":"98.0.0"}' ;;
 */ports/opus/portfile.cmake) printf '    SHA512 %0128d\n' 1 ;;
@@ -222,7 +228,7 @@ step() {
 		found && /^        run: \|/ { script=1; next }
 		script && !/^          / { exit }
 		script { print }
-	' "$workflow" | bash -e
+	' "${2:-$workflow}" | bash -e
 }
 checkout() {
 	cd "$root"
@@ -262,6 +268,66 @@ has "if: always() && matrix.source != 'audit'" "$workflow"
 if grep -Eq 'pattern:|actions: write|sudo|GITHUB_TOKEN:' "$workflow"; then fail workflow; fi
 [ "$(grep -c 'persist-credentials: false' "$workflow")" = 2 ] || fail "checkout credentials"
 mkdir -p .github/scripts "$RUNNER_TEMP/updates/update-opus-1"
+has '          TOKEN: ${{ github.token }}' "$workflow"
+cat >.github/scripts/source-update.sh <<'SH'
+#!/bin/bash
+set -eu
+read -r token
+test "$1" = opus
+test "$token" = test-token
+test -z "${TOKEN+x}"
+echo "::error::prepare"
+SH
+chmod +x .github/scripts/source-update.sh
+SOURCE=opus TOKEN=test-token step "Prepare update" >log
+grep -Eq '^::stop-commands::[0-9a-f]{32}$' log
+[ "$(sed 1d log)" = "::error::prepare" ] || fail "prepare commands"
+(
+	mkdir -p "$root/workflow/packages/web"
+	cp -R packages/web/dav1d "$root/workflow/packages/web/"
+	cd "$root/workflow"
+	mkdir mock
+	export PATH="$PWD/mock:$PATH"
+	printf '#!/bin/sh\n/usr/bin/mktemp -d "$root/build.XXXXXXXX"\n' >mock/mktemp
+	cat >mock/sudo <<'SH'
+#!/bin/bash
+set -eu
+case "$*" in
+"chown nobody "*) exit ;;
+"pkill -KILL -u nobody") touch killed; exit 1 ;;
+"-u nobody env "*) rm -f killed ;;
+"-u nobody test "* | "-u nobody head "*) test -f killed; echo "$3" >>checks ;;
+*) exit 1 ;;
+esac
+shift 2
+exec "$@"
+SH
+	chmod +x mock/*
+	cat >packages/web/dav1d/build.sh <<'SH'
+#!/bin/bash
+set -eu
+cd "$HOME"
+test -z "${stop+x}"
+printf '::error::upstream'
+head -c 5000000 /dev/zero >dav1d.wasm
+head -c 65536 /dev/zero >COPYING-dav1d
+case $bad in
+link) ln -sf COPYING-dav1d dav1d.wasm ;;
+directory) rm COPYING-dav1d; mkdir COPYING-dav1d ;;
+failed) exit 1 ;;
+?*) printf x >>"$bad" ;;
+esac
+SH
+	ci=$here/../workflows/ci.yml
+	bad='' step "Build dav1d" "$ci" >log
+	stop=$(sed -n '1s/^::stop-commands:://p' log)
+	[[ $stop =~ ^[0-9a-f]{32}$ ]] || fail "dav1d stop"
+	printf '::stop-commands::%s\n::error::upstream\n::%s::\n' "$stop" "$stop" | cmp - log
+	[ "$(grep -c test checks)" = 4 ] && [ "$(grep -c head checks)" = 2 ] || fail "checks as nobody"
+	for bad in link directory failed dav1d.wasm COPYING-dav1d; do
+		if bad=$bad step "Build dav1d" "$ci" >log 2>&1; then fail "dav1d $bad"; fi
+	done
+)
 echo updated >"$RUNNER_TEMP/updates/update-opus-1/status"
 echo 'import sys; print(sys.argv[-1])' >.github/scripts/open-update.py
 open_step="Open or update the pull request"
@@ -356,6 +422,14 @@ extra_lines bench bench/arms/libs.sh
 echo "ok   extra lines"
 
 prepared dav1d
+for key in DAV1D DAV1D_COMMIT DAV1D_SHA256; do
+	sed -i.bak "s/^$key=.*/$(grep "^$key=" "$root/seed/$build")/" "$build"
+	bad_diff dav1d "inconsistent dav1d pins"
+	git restore "$build"
+done
+sed -i.bak 's/^DAV1D_COMMIT=./DAV1D_COMMIT=z/' "$build"
+bad_diff dav1d "expected one match"
+git restore "$build"
 for file in packages/web/dav1d/{dav1d.wasm,COPYING-dav1d}; do
 	echo added >>"$file"
 	bad_diff dav1d "unexpected path"
@@ -382,11 +456,27 @@ git restore "$build"
 prepared opus
 for edit in '$a\
 https://example.com
-' 's|github.com|other.com|' 's|...v98|...v97|' 's|https://|prefix https://|' '/https:/d' 's/to 98/to 97/'; do
+' 's|github.com|other.com|' 's|...v98|...v97|' 's|https://|prefix https://|' '/https:/d'; do
 	sed -i.bak "$edit" "$out/body"
 	reject opus "compare link"
 	mv "$out/body.bak" "$out/body"
 done
+bad_body() {
+	prepared "$1"
+	cp "$out/body" "$out/saved"
+	for line in "${@:2}"; do
+		echo "$line" >>"$out/body"
+		reject "$1" "invalid update body"
+		cp "$out/saved" "$out/body"
+	done
+}
+bad_body libaom 'Failed at absent.patch' 'Updated third_party/libaom/README' 'aom/../bad.h'
+bad_body x264 'Failed at build.sh' 'Homebrew ships 1~test' 'Homebrew ships 1..0' 'vcpkg ships 1.WWW' \
+	"Debian unstable ships $(printf '%065d' 1)" 'Unknown ships 1.0'
+bad_body vcpkg 'Windows Opus unchanged' 'libyuv unchanged'
+bad_body opus 'More notes' 'Homebrew Opus 1.0.0 to 97.0.0' 'CVE-2030-1234, CVE-2030-12345678' \
+	"$(python3 -c 'print(", ".join(["CVE-2030-1234"] * 151))')" \
+	'Failed at test.patch' 'Homebrew unavailable' 'Changed headers' 'aom/new.h' 'libyuv unchanged'
 sed -i.bak 's/98\.0\.0/98.0.0-rc/' "$linked"
 bad_diff opus "expected one match"
 git restore "$linked"
@@ -532,42 +622,93 @@ for bad in symlink executable parent header; do
 done
 
 checkout unsafe-archive
-mv "$root/source.tar.gz" "$root/good.tar.gz"
-for bad in link hardlink device parent absolute second duplicate content missing extra; do
-	python3 - "$root" "$new" "$bad" <<'PY'
+touch "$root/archive-error"
+if PATH="$root/guard:$PATH" "$here/source-update.sh" x264 >log 2>&1; then fail "git archive exit"; fi
+has "git archive failed" log
+rm "$root/archive-error"
+python3 -B - "$here/sources" "$root" "$new" <<'PY'
+import gzip
 import io
+from pathlib import Path
 import sys
 import tarfile
 
-root, sha, bad = sys.argv[1:]
+sys.path.insert(0, sys.argv[1])
+from archive import check_archive, x264_abi
+from edits import feed_line
+
+for value in (None, "1..0", "1:2:3", "r1a", "1.WwW", "1" * 65):
+    assert feed_line("vcpkg", value) == "vcpkg unavailable"
+assert feed_line("vcpkg", "1" * 64) == "vcpkg ships " + "1" * 64
+
+root = Path(sys.argv[2])
+sha = sys.argv[3]
 prefix = f"x264-{sha}/"
-with tarfile.open(root + "/good.tar.gz") as src, tarfile.open(root + "/source.tar.gz", "w:gz") as dst:
-    for member in src:
-        data = src.extractfile(member) if member.isfile() else None
-        if member.name == prefix + "configure":
-            if bad == "missing":
-                continue
-            if bad == "content":
-                data = io.BytesIO(b"x" * member.size)
-        dst.addfile(member, data)
-    if bad not in ("missing", "content"):
-        name = {"parent": prefix + "../bad", "absolute": "/bad", "second": "other/bad",
-                "duplicate": prefix + "x264.h"}.get(bad, prefix + "bad")
-        member = tarfile.TarInfo(name)
-        member.type = {"link": tarfile.SYMTYPE, "hardlink": tarfile.LNKTYPE,
-                       "device": tarfile.CHRTYPE}.get(bad, tarfile.REGTYPE)
-        if bad in ("link", "hardlink"):
-            member.linkname = prefix + "configure"
-        dst.addfile(member)
+data = gzip.decompress((root / "source.tar.gz").read_bytes())
+tar = tarfile.open(fileobj=io.BytesIO(data))
+bad = root / "bad.tar.gz"
+
+
+def reject(reason, func, *args):
+    try:
+        func(*args)
+    except SystemExit as exc:
+        assert reason in str(exc), exc
+    else:
+        sys.exit(f"expected {reason}")
+
+
+def differs(raw):
+    bad.write_bytes(gzip.compress(raw, 1))
+    reject("differs from git", check_archive, bad, root / "x264", sha)
+
+
+assert tar.extractfile(prefix + "substitute").read().strip() == sha.encode()
+for name in ("configure", "substitute"):
+    pos = tar.getmember(prefix + name).offset_data
+    differs(data[:pos] + b"!" + data[pos + 1:])
+differs(data + b"extra")
+differs(data[:-1])
+bad.write_bytes(gzip.compress(b"!" * 131072) + b"broken")
+reject("differs from git", check_archive, bad, root / "x264", sha)
+longname = tarfile.TarInfo(prefix + "a" * 110).tobuf(tarfile.GNU_FORMAT)[:-512]
+member = tarfile.TarInfo(prefix + "short")
+member.pax_headers = {"path": prefix + "other"}
+pos = tar.getmember(prefix + "configure").offset
+conflict = data[:pos] + longname + member.tobuf() + data[pos:]
+differs(conflict)
+reject("unsafe", x264_abi, io.BytesIO(gzip.compress(conflict)), sha)
+
+
+def check(member, reason="unsafe", base=data[:pos]):
+    raw = base + member.tobuf(tarfile.GNU_FORMAT if member.size < 0 else tarfile.PAX_FORMAT)
+    reject(reason, x264_abi, io.BytesIO(gzip.compress(raw)), sha)
+
+
+check(tarfile.TarInfo(prefix[:-1]), base=b"")
+for name in ("other/file", prefix + "../bad", prefix + ".GiT/config", prefix + "Makefile"):
+    check(tarfile.TarInfo(name))
+for kind in (tarfile.SYMTYPE, tarfile.LNKTYPE, tarfile.CHRTYPE):
+    member = tarfile.TarInfo(prefix + "bad")
+    member.type = kind
+    check(member)
+for key in ("linkpath", "GNU.sparse.name"):
+    member = tarfile.TarInfo(prefix + "bad")
+    member.pax_headers = {key: prefix + "test"}
+    check(member)
+member = tarfile.TarInfo(prefix + "big")
+member.size = 64_000_000
+check(member)
+member.size = -512
+member.type = tarfile.DIRTYPE
+check(member)
+member = tarfile.TarInfo(prefix + "x264.h")
+member.size = 1_000_001
+check(member, "oversized")
+start = tar.getmember(prefix.rstrip("/")).offset
+reject("missing", x264_abi, io.BytesIO(gzip.compress(data[start + 512:])), sha)
+reject("missing", x264_abi, io.BytesIO(gzip.compress(data[:pos])), sha)
 PY
-	if "$here/source-update.sh" x264 >log 2>&1; then fail "x264 $bad"; fi
-	case $bad in
-	content) has "archive differs from git" log ;;
-	missing | extra) has "$bad x264 file" log ;;
-	*) has "unsafe x264 archive member" log ;;
-	esac
-done
-mv "$root/good.tar.gz" "$root/source.tar.gz"
 touch "$root/spoof"
 PATH="$root/guard:$PATH" "$here/source-update.sh" x264
 has "Failed at patches/0001-" "$out/body"
@@ -580,7 +721,8 @@ prepared x264
 has "x264-$new.tar.gz" "$diff"
 has '+X264_REV=r2' "$diff"
 has "Debian unstable unavailable" "$out/body"
-has "Homebrew ships r1.0+build (tilde) rc:123" "$out/body"
+has "Homebrew ships 123:r1.0+build-rc" "$out/body"
+grep -Fxq "$new:x264.h" "$root/git-header"
 has "vcpkg unavailable" "$out/body"
 (cd third_party/x264 && sha256sum -c SHA256SUMS && sha512sum -c SHA512SUMS) >/dev/null
 open_pr x264
@@ -597,7 +739,17 @@ for patch in third_party/x264/{patches/0001-*,vcpkg-port/configure.patch,vcpkg-p
 	"$here/source-update.sh" x264
 	grep -qx true "$out/draft" || fail "${patch##*/} did not give a draft"
 	has "${patch##*/}" "$out/body"
+	open_pr x264 "$PWD"
 done
+
+checkout symlink
+ln -s configure "$root/x264/link"
+git -C "$root/x264" add link
+git -C "$root/x264" commit -qm symlink
+ref=$(git -C "$root/x264" rev-parse HEAD)
+git -C "$root/x264" -c tar.umask=0002 archive --format=tar.gz --prefix="x264-$ref/" HEAD >"$root/source.tar.gz"
+if "$here/source-update.sh" x264 >log 2>&1; then fail "x264 symlink"; fi
+has "unsupported x264 git entry" log
 
 prepared vcpkg
 has CVE-2030-4567 "$out/body"
@@ -678,7 +830,11 @@ prepared dav1d
 has '+DAV1D=98.2.0' "$diff"
 has '+WASI_SDK=99' "$diff"
 sha() { echo "https://github.com/$1" | sha256sum | cut -d' ' -f1; }
-has "+DAV1D_SHA256=$(sha videolan/dav1d/archive/refs/tags/98.2.0.tar.gz)" "$diff"
+dav1d=$(git -C "$root/dav1d" rev-parse HEAD)
+previous=$(sed -n 's/^DAV1D_COMMIT=//p' "$root/seed/$build")
+has "+DAV1D_COMMIT=$dav1d" "$diff"
+has "https://github.com/videolan/dav1d/compare/$previous...$dav1d" "$out/body"
+has "+DAV1D_SHA256=$(sha videolan/dav1d/archive/$dav1d.tar.gz)" "$diff"
 has "+WASI_SDK_SHA256=$(sha WebAssembly/wasi-sdk/releases/download/wasi-sdk-99/wasi-sdk-99.0-x86_64-linux.tar.gz)" "$diff"
 [ "$(git diff --cached --name-only)" = "$build" ] || fail "dav1d files"
 has "dav1d.wasm and COPYING-dav1d" "$out/body"
@@ -693,6 +849,10 @@ git commit -qam "same version"
 if "$here/source-update.sh" dav1d >log 2>&1; then fail "changed download"; fi
 grep -qx failed "$out/status" || fail "changed download status"
 has 'dav1d checksum changed without a new version' log
+sed -i.bak "s/^DAV1D_SHA256=.*/DAV1D_SHA256=$(sha videolan/dav1d/archive/$previous.tar.gz)/" "$build"
+git commit -qam "sdk only"
+"$here/source-update.sh" dav1d
+if grep -q '^+DAV1D' "$diff"; then fail "sdk changed dav1d"; fi
 prepared dav1d
 dav1d_pr() {
 	head=$(git -C "$root/origin" rev-parse update/dav1d)
@@ -733,6 +893,7 @@ cat >"$root/pulls" <<PULL
 [[{"head":{"repo":{"full_name":"example/project"},"sha":"$head"},"state":"closed",
 "merged_at":"2030-01-01T00:00:00Z","body":$(jq -Rs . "$root/sent")}]]
 PULL
+git -C "$root/dav1d" commit -q --allow-empty -m next
 git -C "$root/dav1d" tag 98.2.2
 "$here/source-update.sh" dav1d
 git -C "$root/maintainer" commit -q --allow-empty -m "after merge"
@@ -802,10 +963,10 @@ advance_main
 open_pr opus
 [ "$(git -C "$root/origin" rev-parse update/opus)" = "$head" ] || fail "main alone caused a push"
 if grep -q '^pr ' "$root/calls"; then fail duplicate; fi
-echo "More notes" >>"$out/body"
+sed -i.bak 's/CVE-2030-1234/CVE-2030-1234, CVE-2030-5678/' "$out/body"
 open_pr opus
 has "pr edit 9" "$root/calls"
-has "More notes" "$root/sent"
+has "CVE-2030-5678" "$root/sent"
 [ "$(git -C "$root/origin" rev-parse update/opus)" = "$head" ] || fail "body alone caused a push"
 pull open true
 open_pr opus

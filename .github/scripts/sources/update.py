@@ -5,7 +5,7 @@ import re
 import subprocess
 import sys
 
-from edits import match
+from edits import cve, cve_title, match
 
 token = sys.stdin.readline().strip()
 sys.stdin.close()
@@ -44,7 +44,7 @@ def api(url):
 
 
 def download(url, path):
-    run("curl", "-fsSL", "--retry", "3", "--max-time", "600", "-o", path, url)
+    run("curl", "-fsSL", "--retry", "3", "--max-time", "600", "--max-filesize", "500000000", "-o", path, url)
     return digest(path)
 
 
@@ -96,7 +96,7 @@ def latest(url, prefix="", pattern=semver):
 
 
 def scan(text):
-    cves.update(re.findall(r"\bCVE-[0-9]{4}-[0-9]{4,7}\b", text.upper()))
+    cves.update(re.findall(rf"\b{cve}\b", text.upper()))
 
 
 def compare(repo, old, new):
@@ -119,7 +119,7 @@ def change(name, old, new, url):
 def finish(title, failure=None, draft=False):
     drop_token()
     if cves:
-        body.append("CVEs in upstream notes or subjects\n" + ", ".join(sorted(cves)[:150]))
+        body.append(cve_title + "\n" + ", ".join(sorted(cves)[:150]))
     if failure:
         body.append(f"Failed at {failure}")
     run("git", "add", "-u", "--", ".", ":(exclude)crates/starfold-aom-sys/aom")

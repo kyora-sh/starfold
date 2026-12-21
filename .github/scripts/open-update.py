@@ -10,7 +10,8 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "sources"))
 from archive import x264_abi
-from edits import crate, dav1d_note, libaom_files, match, x264, x264_files
+from edits import (crate, cve, cve_title, dav1d_note, feed_line, header, header_note,
+                   libaom_files, match, x264, x264_files)
 
 source, directory = sys.argv[1:]
 artifact = Path(directory)
@@ -87,7 +88,7 @@ def validate():
     require(draft in ("true", "false"), "invalid draft flag")
     notices = False
     body = read("body", 30000)
-    require(re.fullmatch(r"[a-zA-Z0-9 \n.,:/+=_()-]+", body), "invalid update body")
+    allowed = {"", cve_title}
     diff = artifact / "update.diff"
     require(diff.is_file() and not diff.is_symlink() and 0 < diff.stat().st_size <= 16000000,
             "invalid update diff")
@@ -157,21 +158,29 @@ def validate():
         subject = "benchmark libraries"
     elif source == "dav1d":
         values = assignments("packages/web/dav1d/build.sh", {
-            "DAV1D": semver, "WASI_SDK": r"[0-9]+", "DAV1D_SHA256": sha256, "WASI_SDK_SHA256": sha256})
-        for key, name, repo, prefix in [("DAV1D", "dav1d", "videolan/dav1d", ""),
-                                        ("WASI_SDK", "wasi-sdk", "WebAssembly/wasi-sdk", "wasi-sdk-")]:
-            old, new = values[key]
-            if old != new:
-                change(name, old, new, compare(repo, old, new, prefix))
-            else:
-                before, sha = values[key + "_SHA256"]
-                require(before == sha, "checksum changed without a new version")
-        tag, sdk = values["DAV1D"][1], values["WASI_SDK"][1]
+            "DAV1D": semver, "DAV1D_COMMIT": commit, "DAV1D_SHA256": sha256,
+            "WASI_SDK": r"[0-9]+", "WASI_SDK_SHA256": sha256})
+        old, tag = values["DAV1D"]
+        before, sha = values["DAV1D_COMMIT"]
+        previous, checksum = values["DAV1D_SHA256"]
+        require((old != tag) == (before != sha) == (previous != checksum), "inconsistent dav1d pins")
+        if old != tag:
+            change("dav1d", old, tag, compare("videolan/dav1d", before, sha))
+        old, sdk = values["WASI_SDK"]
+        if old != sdk:
+            change("wasi-sdk", old, sdk, compare("WebAssembly/wasi-sdk", old, sdk, "wasi-sdk-"))
+        else:
+            before, sha = values["WASI_SDK_SHA256"]
+            require(before == sha, "checksum changed without a new version")
         version = f"{tag}-{sdk}"
         subject = f"dav1d {tag}"
         require(dav1d_note in body, "missing dav1d instructions")
+        allowed.update(dav1d_note.splitlines())
         draft = "true"
     elif source == "libaom":
+        allowed.update(header_note.splitlines())
+        allowed.add("None")
+        allowed.update(f"Failed at {p.name}" for p in Path(crate, "patches").glob("*.patch"))
         link = f"{crate}/aom"
         require(link in paths, "missing libaom gitlink")
         mode, after, before, sha, _ = paths.pop(link)
@@ -193,6 +202,7 @@ def validate():
                     sys.exit("invalid notice encoding")
                 require(not re.search(r"[\x00-\x08\x0b\x0d-\x1f\x7f-\x9f]", text), "invalid notice text")
                 notices = True
+                allowed.add(f"Updated {path}")
         change("libaom", old, version, f"https://aomedia.googlesource.com/aom/+log/{before}..{sha}")
         subject = f"libaom {version}"
     elif source == "opus":
@@ -212,8 +222,12 @@ def validate():
         if win != opus:
             increase(win, opus)
             change("Windows Opus", win, opus, compare("xiph/opus", win, opus, "v"))
+        else:
+            allowed.add("Windows Opus checksum changed" if previous != checksum else "Windows Opus unchanged")
         if yuv != ref:
             change("libyuv", yuv, ref, f"https://chromium.googlesource.com/libyuv/libyuv/+log/{yuv}..{ref}")
+        else:
+            allowed.add("libyuv unchanged")
         ports = fields(linked, rf"^vcpkg-ports-({commit})\.tar\.gz$")
         require(ports == (before, sha), "vcpkg commits disagree")
         text = head(linked).replace(f"vcpkg-ports-{before}.tar.gz", f"vcpkg-ports-{sha}.tar.gz")
@@ -234,6 +248,12 @@ def validate():
         for path, text in x264_files(head, old, sha, rev, version, abi, hashlib.sha512(data).hexdigest()):
             expect(path, text)
         files = git("ls-tree", "-r", "--name-only", "HEAD", "--", f"{x264}/patches", f"{x264}/vcpkg-port").splitlines()
+        for path in files:
+            if path.endswith(".patch"):
+                allowed.add(f"Failed at {Path(path).name}")
+                if path.startswith(f"{x264}/patches/"):
+                    allowed.add(f"Failed at {path[len(x264) + 1:]}")
+        allowed.add("Failed at version.diff.in")
         files.extend([archive, f"{x264}/build.sh", f"{x264}/README.md"])
         blobs = {p.removeprefix(x264 + "/"): staged(p) for p in sorted(files)}
         for bits in (256, 512):
@@ -244,10 +264,17 @@ def validate():
     require(not paths, "unexpected path in source update")
     require(title == f"chore: {subject}", "title does not match the update")
     require(links, "missing version change")
+    allowed.update(links.values())
     previous = ""
-    for line in body.splitlines():
+    for line in body.split("\n"):
         if "://" in line:
             require(links.pop(line, None) == previous, "invalid compare link")
+        elif line not in allowed:
+            require(re.fullmatch(rf"{cve}(?:, {cve}){{0,149}}", line)
+                    or source == "libaom" and re.fullmatch(header, line)
+                    or source == "x264" and any(line == feed_line(name, line.rpartition(" ")[2])
+                                                 for name in ("Debian unstable", "Homebrew", "vcpkg")),
+                    "invalid update body")
         previous = line
     require(not links, "missing compare link")
     return title, version, draft == "true", notices, body

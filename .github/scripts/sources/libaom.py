@@ -4,7 +4,7 @@ import subprocess
 import sys
 
 import update as u
-from edits import libaom_files
+from edits import header, header_note, libaom_files
 
 u.drop_token()
 url = "https://aomedia.googlesource.com/aom"
@@ -30,9 +30,8 @@ u.scan(u.run("git", "log", "--format=%s", span, cwd=tree))
 headers = subprocess.check_output(["git", "diff", "-z", "--name-only", "--no-renames", span,
                                    "--", "aom/*.h"], cwd=tree).decode().split("\0")[:-1]
 for name in headers:
-    u.check(r"aom/[A-Za-z0-9_]+\.h", name)
-u.body.append("Check layout.c and the bindings in src if public headers changed.\n"
-              "Changed headers\n" + ("\n".join(headers) or "None"))
+    u.check(header, name)
+u.body.append(header_note + "\n" + ("\n".join(headers) or "None"))
 
 for notice in sorted(Path("third_party/libaom").iterdir()):
     path = notice.name

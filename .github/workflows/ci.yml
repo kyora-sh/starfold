@@ -615,15 +615,28 @@ jobs:
           fi
       - if: steps.paths.outputs.run == 'true'
         run: sudo apt-get update && sudo apt-get install -y meson ninja-build
-      - if: steps.paths.outputs.run == 'true'
+      - name: Build dav1d
+        if: steps.paths.outputs.run == 'true'
         run: |
           work=$(mktemp -d /tmp/dav1d.XXXXXXXX)
           cp packages/web/dav1d/{build.sh,shim.c} "$work/"
           sudo chown nobody "$work"
-          sudo -u nobody env HOME="$work" "$work/build.sh" "$work/build"
-          for file in dav1d.wasm COPYING-dav1d; do
-            sudo -u nobody cat "$work/$file" >"packages/web/dav1d/$file"
-          done
+          stop=$(openssl rand -hex 16)
+          echo "::stop-commands::$stop"
+          status=0
+          sudo -u nobody env HOME="$work" "$work/build.sh" "$work/build" || status=$?
+          sudo pkill -KILL -u nobody || true
+          printf '\n::%s::\n' "$stop"
+          if [ "$status" != 0 ]; then exit "$status"; fi
+          copy() {
+            local src="$work/$1" dst="packages/web/dav1d/$1"
+            sudo -u nobody test -f "$src"
+            sudo -u nobody test ! -L "$src"
+            sudo -u nobody head -c "$(($2 + 1))" "$src" >"$dst"
+            test "$(wc -c <"$dst")" -le "$2"
+          }
+          copy dav1d.wasm 5000000
+          copy COPYING-dav1d 65536
       - if: steps.paths.outputs.run == 'true'
         uses: actions/upload-artifact@v4
         with:

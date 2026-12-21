@@ -57,8 +57,11 @@ jobs:
         if: matrix.source != 'audit'
         env:
           SOURCE: ${{ matrix.source }}
+          TOKEN: ${{ github.token }}
         run: |
-          .github/scripts/source-update.sh "$SOURCE" <<< '${{ github.token }}'
+          stop=$(openssl rand -hex 16)
+          echo "::stop-commands::$stop"
+          exec env -u TOKEN .github/scripts/source-update.sh "$SOURCE" <<<"$TOKEN"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always() && matrix.source != 'audit'
         with:
