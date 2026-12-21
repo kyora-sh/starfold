@@ -35,6 +35,7 @@ export interface LifeOptions {
 	reconnect?: Reconnector;
 	/** The client's own reaction to an open socket (not an embedder callback; run at once). */
 	opened?(): void;
+	closed?(): void;
 	/** Where a throwing callback's error goes (default: reportError). */
 	report?: Report;
 }
@@ -47,7 +48,7 @@ export class PageLife {
 	private ended = false;
 	/** An onClose is queued and has not run yet. */
 	private closeQueued = false;
-	private readonly dispatch: Dispatcher;
+	readonly dispatch: Dispatcher;
 	private readonly listener = (e: MessageEvent<LifeUp>) => this.onUp(e.data);
 
 	constructor(
@@ -201,6 +202,7 @@ export class PageLife {
 	 * another.
 	 */
 	private closed(code: number, reason: string, openMs?: number | null) {
+		this.o.closed?.();
 		const onClose = this.o.onClose;
 		if (onClose) {
 			this.closeQueued = true;

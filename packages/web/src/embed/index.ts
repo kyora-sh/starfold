@@ -6,8 +6,8 @@
 // server's data; every embedder callback goes through one queued dispatcher (dispatch.ts); and
 // everything mount() sets up is undone by one disposer list (disposers.ts) on unmount(), which
 // stops the worker at once. v1 keeps the picture, keyboard and pointer input, pasting into the
-// desktop, the cursor, read-only display and (opt-in) audio; no toolbar, files, microphone or
-// resizing.
+// desktop, the cursor, read-only display and (opt-in) audio and resizing; no toolbar, files or
+// microphone.
 import type { App } from '../client/app';
 import { blocksInput } from '../client/app';
 import { createAudio } from '../client/audio';
@@ -15,8 +15,8 @@ import { createClipboard } from '../client/clipboard';
 import { createCursor } from '../client/cursor';
 import { setupKeyboard } from '../client/keyboard';
 import { setupPointer } from '../client/pointer';
+import { createResize } from '../client/resize';
 import { createVideo } from '../client/video';
-import { onDprChange } from '../client/view';
 import { displayHz } from '../pace';
 import { cmd } from '../protocol';
 import type { FromWorker, ToWorker } from '../protocol';
@@ -39,6 +39,7 @@ import type {
 	ReconnectOptions,
 	Status,
 	ViewMode,
+	Viewport,
 } from './types.js';
 
 export type {
@@ -49,6 +50,7 @@ export type {
 	ReconnectWhy,
 	Status,
 	ViewMode,
+	Viewport,
 } from './types.js';
 export {
 	NO_COMMON_CODEC,
@@ -86,6 +88,16 @@ export interface MountOptions {
 	 * definite height: with `height: auto` the view grows to the desktop's height.
 	 */
 	view?: ViewMode;
+	/**
+	 * Ask a server that resizes (`--enable-resize`) for a desktop of the container's size in
+	 * device pixels, again when that changes. Default: an embed never resizes the desktop.
+	 */
+	resize?: 'device';
+	/**
+	 * The container's size in device pixels: soon after mount, then 250 ms after the last change
+	 * of size or pixel ratio. For a host that resizes the desktop itself.
+	 */
+	onViewport?(viewport: Viewport): void;
 	/** Play the desktop's audio (after the first user gesture). Default off. */
 	audio?: boolean;
 	/**
@@ -251,6 +263,32 @@ export function mount(
 		if (tickFrame) cancelAnimationFrame(tickFrame);
 	});
 
+	const life = new PageLife(lifeChannel.port1, {
+		preamble: options.connect.preamble,
+		onClose: options.onClose,
+		onStatus: options.onStatus,
+		onReconnect: options.onReconnect,
+		reconnect,
+		opened: () => updateVisibility(true),
+		closed: () => resize.setup(undefined),
+	});
+	const viewport = () => ({
+		w: container.clientWidth,
+		h: container.clientHeight,
+	});
+	const { onViewport, resize: resizeMode } = options;
+	const resize = createResize(
+		app,
+		container,
+		viewport,
+		() => {
+			video.layout();
+			updateVisibility();
+		},
+		'device',
+		onViewport && ((v) => life.dispatch.call(() => onViewport(v)))
+	);
+	disposers.add('resize', resize.dispose);
 	const cursor = createCursor(app);
 	const useVideo = typeof MediaStreamTrackGenerator !== 'undefined';
 	const video = createVideo(
@@ -259,7 +297,8 @@ export function mount(
 		useVideo,
 		cursor.apply,
 		() => {},
-		() => ({ w: container.clientWidth, h: container.clientHeight }),
+		viewport,
+		resize.size,
 		STRIPE,
 		true
 	);
@@ -308,27 +347,10 @@ export function mount(
 	const resized = new ResizeObserver((entries) => {
 		if (disposed) return;
 		content = entries[entries.length - 1].contentRect;
-		video.layout();
-		updateVisibility();
+		resize.changed();
 	});
 	resized.observe(container);
 	disposers.add('resize observer', () => resized.disconnect());
-	disposers.add(
-		'pixel ratio listener',
-		onDprChange(() => {
-			video.layout();
-			updateVisibility();
-		})
-	);
-
-	const life = new PageLife(lifeChannel.port1, {
-		preamble: options.connect.preamble,
-		onClose: options.onClose,
-		onStatus: options.onStatus,
-		onReconnect: options.onReconnect,
-		reconnect,
-		opened: () => updateVisibility(true),
-	});
 	const onWorkerError = (e: Event) => {
 		if (disposed) return;
 		e.preventDefault();
@@ -351,6 +373,7 @@ export function mount(
 				app.readOnly = !!m.readOnly;
 				video.build(m.stripes && m.stripes.length ? m.stripes : [[0, m.h]]);
 				video.layout();
+				if (resizeMode === 'device') resize.setup(m.resize);
 			},
 			codec: (m) => {
 				if (m.error !== undefined) return;

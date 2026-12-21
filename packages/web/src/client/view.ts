@@ -3,7 +3,7 @@ import { listeners } from './listeners';
 
 export type ViewMode = 'fit' | '1:1';
 
-interface Size {
+export interface Size {
 	w: number;
 	h: number;
 }
@@ -13,6 +13,56 @@ interface Size {
  * out a zoomed page's ratio in single precision (1.8 is 1.7999999523).
  */
 const EPS = 1e-6;
+
+/** The size of `el` in whole device pixels: measured where the browser can (not in Safari), else worked out from `css`. */
+export function deviceBox(
+	el: HTMLElement,
+	css: () => Size,
+	onChange: () => void
+) {
+	let observed: ResizeObserverSize | undefined;
+	let observer: ResizeObserver | undefined;
+	if (
+		typeof ResizeObserver !== 'undefined' &&
+		typeof ResizeObserverEntry !== 'undefined' &&
+		'devicePixelContentBoxSize' in ResizeObserverEntry.prototype
+	) {
+		observer = new ResizeObserver((entries) => {
+			observed = entries[entries.length - 1].devicePixelContentBoxSize[0];
+			onChange();
+		});
+		observer.observe(el, { box: 'device-pixel-content-box' });
+	}
+
+	// allow for rounded CSS pixels, but ignore stale measurements and padding
+	function size(): Size {
+		const port = css();
+		const dpr = window.devicePixelRatio || 1;
+		const w = port.w * dpr;
+		const h = port.h * dpr;
+		const tolerance = Math.max(1, dpr);
+		if (
+			observed &&
+			w &&
+			h &&
+			Math.abs(observed.inlineSize - w) <= tolerance &&
+			Math.abs(observed.blockSize - h) <= tolerance
+		)
+			return { w: observed.inlineSize, h: observed.blockSize };
+		return { w: Math.floor(w + EPS), h: Math.floor(h + EPS) };
+	}
+
+	return { size, dispose: () => observer?.disconnect() };
+}
+
+/** Smaller than the viewport by no more than a server's rounding: widths to 8, heights to 2. */
+export function fitsOneToOne(desk: Size, dev: Size): boolean {
+	return (
+		dev.w >= desk.w &&
+		dev.h >= desk.h &&
+		(dev.w < desk.w + 8 || dev.h < desk.h + 2)
+	);
+}
 
 /**
  * The height in device pixels of a desktop fitted into `port` (CSS px). `q` is the smallest
@@ -25,8 +75,10 @@ export function fitHeight(
 	port: Size,
 	dpr: number,
 	q: number,
-	contain: boolean
+	contain: boolean,
+	dev?: Size
 ): number {
+	if (dev && fitsOneToOne(desk, dev)) return desk.h;
 	const fit = (Math.min(port.w / desk.w, port.h / desk.h) || 1) * desk.h * dpr;
 	if (Math.abs(fit / (2 * desk.h) - 1) < EPS) return 2 * desk.h;
 	const snapped = Math.floor(fit / q) * q;
@@ -34,6 +86,18 @@ export function fitHeight(
 }
 
 const snap = (v: number, dpr: number) => Math.round(v * dpr) / dpr;
+
+function place(surface: HTMLElement, origin: HTMLElement, dpr: number) {
+	const { left, top } = origin.getBoundingClientRect();
+	surface.style.left = `${snap(left, dpr) - left}px`;
+	surface.style.top = `${snap(top, dpr) - top}px`;
+}
+
+/** Puts a surface shown 1:1 in fit on a whole device pixel: centring can leave it between two. */
+export function alignFit(surface: HTMLElement, dpr: number, actual: boolean) {
+	surface.style.left = surface.style.top = '';
+	if (actual) place(surface, surface, dpr);
+}
 
 // styled scroll bars stay shown in Chromium and Safari, where overlay ones hide until a scroll
 const BARS = `[data-starfold-port]::-webkit-scrollbar{width:12px;height:12px}
@@ -106,9 +170,7 @@ export function setupScroll(surface: HTMLElement) {
 
 	// the port's origin stays put even when the surface has scrolled
 	function align(dpr: number) {
-		const { left, top } = port.getBoundingClientRect();
-		surface.style.left = `${snap(left, dpr) - left}px`;
-		surface.style.top = `${snap(top, dpr) - top}px`;
+		place(surface, port, dpr);
 		settle();
 	}
 

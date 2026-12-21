@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { mount } from '../src/embed/index';
 import type { MountOptions, ViewHandle } from '../src/embed/index';
-import { fitHeight, setupScroll } from '../src/client/view';
+import { fitHeight, fitsOneToOne, setupScroll } from '../src/client/view';
 import { FakeResizeObserver, FakeWorker, container, install } from './fakedom';
 import type { Env, FakeEl } from './fakedom';
 
@@ -9,6 +9,42 @@ const desk = { w: 1920, h: 1080 };
 const measure = () => FakeResizeObserver.all.at(-1)!.fire();
 
 describe('fitHeight', () => {
+	test('server rounding leaves a 1:1 fit, even with one side clamped', () => {
+		for (const dpr of [1, 1.25, 1.5, 2])
+			for (const [w, h] of [
+				[1920, 1080],
+				[1927, 1081],
+				[3024, 1081],
+				[1927, 1700],
+			]) {
+				const port = { w: Math.round(w / dpr), h: Math.round(h / dpr) };
+				for (const q of [1, 135])
+					expect(fitHeight(desk, port, dpr, q, true, { w, h })).toBe(desk.h);
+			}
+	});
+
+	test('all other fits still use the CSS size, even if the device box differs', () => {
+		for (const [w, h, dpr, q] of [
+			[1928, 1082, 1, 1],
+			[1928, 1700, 1, 1],
+			[3024, 1082, 1, 1],
+			[3024, 1700, 2, 4],
+			[1919, 1081, 1, 1],
+			[1927, 1079, 1.25, 1],
+			[3839, 2159, 2, 135],
+			[125, 125, 1.25, 135],
+			[1499, 899, 1.5, 4],
+		]) {
+			const port = { w: Math.round(w / dpr), h: Math.round(h / dpr) };
+			expect(fitsOneToOne(desk, { w, h })).toBe(false);
+			for (const contain of [true, false]) {
+				const before = fitHeight(desk, port, dpr, q, contain);
+				expect(fitHeight(desk, port, dpr, q, contain, { w, h })).toBe(before);
+				if (w >= 1928 && h >= 1082) expect(before).toBeGreaterThan(desk.h);
+			}
+		}
+	});
+
 	test('an exact 2x fit loses no row to rounding, at any ratio', () => {
 		for (let h = 480; h <= 2160; h += 2)
 			for (const dpr of [1, 1.1, 1.25, 1.5, 1.8, 2]) {
@@ -67,6 +103,48 @@ describe('the picture of an embed', () => {
 				.map((e) => e.style.imageRendering);
 		return { box, handle, worker, paint, rendering };
 	}
+
+	test('only the rounded 1:1 fit aligns the surface to whole device pixels', () => {
+		env.window.devicePixelRatio = 1.25;
+		const { box, handle } = open(1539, 865);
+		box.padding = 5.3;
+		const surface = box.children[0];
+		for (let i = 0; i < 2; i++) {
+			measure();
+			const r = surface.getBoundingClientRect();
+			expect(r.left * 1.25).toBeCloseTo(7, 6);
+			expect(r.top * 1.25).toBeCloseTo(7, 6);
+			expect(r.height * 1.25).toBeCloseTo(1080, 6);
+		}
+		for (const [w, h] of [
+			[1543, 866],
+			[3072, 1728],
+			[800, 450],
+		]) {
+			box.clientWidth = w;
+			box.clientHeight = h;
+			measure();
+			expect(surface.style.left).toBe('');
+			expect(surface.style.top).toBe('');
+		}
+		handle.unmount();
+	});
+
+	test('an observed pixel can decide alignment even when the fitted height stays the same', () => {
+		FakeResizeObserver.supportDeviceBox();
+		env.window.devicePixelRatio = 1.25;
+		const { box, handle } = open(1536, 864);
+		const surface = box.children[0];
+		const observer = FakeResizeObserver.all[0];
+		observer.fire({ inlineSize: 1919, blockSize: 1080 });
+		expect(surface.style.height).toBe('864px');
+		expect(surface.style.left).toBe('');
+		box.clientHeight = 863;
+		observer.fire({ inlineSize: 1920, blockSize: 1080 });
+		expect(surface.style.height).toBe('864px');
+		expect(surface.style.left).toBe('0px');
+		handle.unmount();
+	});
 
 	test('is pixelated at exactly 2x only, in stripes made before and after', () => {
 		const { box, handle, paint, rendering } = open(1920, 1080);

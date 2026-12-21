@@ -1,8 +1,8 @@
 // Presenting decoded frames and fitting the desktop to the window.
 import type { Stripe, StripeFrame } from '../protocol';
 import type { App } from './app';
-import { fitHeight, setupScroll } from './view';
-import type { ViewMode } from './view';
+import { alignFit, fitHeight, fitsOneToOne, setupScroll } from './view';
+import type { Size, ViewMode } from './view';
 
 interface StripeOut {
 	video: HTMLVideoElement;
@@ -48,10 +48,8 @@ export function createVideo(
 	onLayout: () => void,
 	onFirstPaint: () => void,
 	/** The CSS pixels the desktop is fitted into: the window, unless embedded. */
-	viewport: () => { w: number; h: number } = () => ({
-		w: window.innerWidth,
-		h: window.innerHeight,
-	}),
+	viewport: () => Size,
+	device: () => Size,
 	/** Inline styles for each stripe <video>; the served page styles `.stripe` in its CSS. */
 	stripeStyle: Partial<Record<keyof CSSStyleDeclaration, string>> = {},
 	/**
@@ -164,10 +162,12 @@ export function createVideo(
 		const dpr = window.devicePixelRatio || 1;
 		if (view.mode === 'fit') {
 			const q = desk.h / stripes.reduce((g, [y]) => gcd(g, y), desk.h);
-			const devH = fitHeight(desk, viewport(), dpr, q, contain);
+			const dev = device();
+			const devH = fitHeight(desk, viewport(), dpr, q, contain, dev);
 			view.scale = devH / dpr / desk.h;
 			el.style.width = `${desk.w * view.scale}px`;
 			el.style.height = `${desk.h * view.scale}px`;
+			alignFit(el, dpr, fitsOneToOne(desk, dev));
 			rendering = devH === 2 * desk.h ? 'pixelated' : '';
 		} else {
 			view.scale = 1 / dpr;

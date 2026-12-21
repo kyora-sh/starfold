@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { mount } from '../src/embed/index';
-import type { MountOptions } from '../src/embed/index';
+import type { MountOptions, Viewport } from '../src/embed/index';
 import { PageLife } from '../src/embed/attempts';
 import { STRIPE } from '../src/embed/styles';
 import { UNMOUNTED, WORKER_FAILED } from '../src/embed/types';
@@ -57,6 +57,7 @@ function workerSide(w: FakeWorker) {
 }
 
 const tick = () => sleep(0);
+const measure = () => FakeResizeObserver.all.at(-1)!.fire();
 
 /** The input commands the page posted to the worker. */
 const sends = (w: FakeWorker) =>
@@ -116,6 +117,100 @@ describe('callbacks run only from the queued dispatcher', () => {
 		expect(calls.at(-1)!.what).toBe(
 			`close:${UNMOUNTED.code}:${UNMOUNTED.reason}`
 		);
+	});
+});
+
+describe('the container in device pixels', () => {
+	const hello = { t: 'hello', w: 1280, h: 720, resize: { scale: 1.5 } };
+
+	test('resize needs both opt-ins and ignores later hellos for the same size', async () => {
+		const { o } = recording({ resize: 'device' });
+		const box = container(801, 450);
+		env.window.devicePixelRatio = 1.25;
+		const h = mount(box as never, o);
+		const w = FakeWorker.all[0];
+		w.emit({ ...hello, resize: undefined });
+		expect(sends(w)).toEqual([]);
+		w.emit(hello);
+		w.emit({ ...hello, w: 1000 });
+		expect(sends(w)).toEqual(['sz,1001,562']);
+		box.clientHeight = 0;
+		measure();
+		await sleep(300);
+		expect(sends(w)).toHaveLength(1);
+		box.clientHeight = 600;
+		measure();
+		await sleep(150);
+		box.clientWidth = 900;
+		measure();
+		await sleep(150);
+		expect(sends(w)).toHaveLength(1);
+		await sleep(150);
+		expect(sends(w)).toEqual(['sz,1001,562', 'sz,1125,750']);
+		h.unmount();
+	});
+
+	test('onViewport works without resizing and reports only settled changes', async () => {
+		const seen: Viewport[] = [];
+		const { o } = recording({
+			onViewport(v) {
+				seen.push(v);
+				if (seen.length === 1) throw new Error('viewport');
+			},
+		});
+		const box = container(800, 450);
+		const h = mount(box as never, o);
+		expect(seen).toEqual([]);
+		const w = FakeWorker.all[0];
+		w.emit(hello);
+		measure();
+		expect(seen).toEqual([]);
+		await sleep(20);
+		expect(seen).toEqual([{ width: 800, height: 450, devicePixelRatio: 1 }]);
+		expect(env.reported).toEqual([new Error('viewport')]);
+		box.clientWidth = 500;
+		measure();
+		await sleep(150);
+		box.clientWidth = 400;
+		box.clientHeight = 225;
+		env.window.devicePixelRatio = 2;
+		env.media.at(-1)!.dispatchEvent(new Event('change'));
+		await sleep(150);
+		expect(seen).toHaveLength(1);
+		await sleep(150);
+		expect(seen[1]).toEqual({ width: 800, height: 450, devicePixelRatio: 2 });
+		measure();
+		await sleep(300);
+		expect(seen).toHaveLength(2);
+		expect(sends(w)).toEqual([]);
+		h.unmount();
+	});
+
+	test('zero size and unmount suppress sends and queued or pending callbacks', async () => {
+		const seen: Viewport[] = [];
+		const { o } = recording({
+			resize: 'device',
+			onViewport: (v) => seen.push(v),
+		});
+		mount(container() as never, o).unmount();
+		const box = container(0, 400);
+		const h = mount(box as never, o);
+		const w = FakeWorker.all.at(-1)!;
+		w.emit(hello);
+		await tick();
+		expect(seen).toEqual([]);
+		expect(sends(w)).toEqual([]);
+		box.clientWidth = 600;
+		measure();
+		await sleep(300);
+		expect(seen).toEqual([{ width: 600, height: 400, devicePixelRatio: 1 }]);
+		expect(sends(w)).toEqual(['sz,600,400']);
+		box.clientWidth = 700;
+		measure();
+		h.unmount();
+		await sleep(300);
+		expect(seen).toHaveLength(1);
+		expect(w.late).toEqual([]);
 	});
 });
 

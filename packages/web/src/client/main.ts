@@ -16,7 +16,8 @@ import { setupPointer } from './pointer';
 import { createResize } from './resize';
 import { setupToolbar } from './toolbar';
 import { createVideo } from './video';
-import { onDprChange } from './view';
+
+const viewport = () => ({ w: window.innerWidth, h: window.innerHeight });
 
 function main() {
 	const canvas = el<HTMLCanvasElement>('screen');
@@ -92,7 +93,22 @@ function main() {
 		window.starfoldFirstFrame = performance.now();
 		window.dispatchEvent(new Event('starfold:firstframe'));
 	};
-	const video = createVideo(app, canvas, useVideo, cursor.apply, onFirstPaint);
+	const resize = createResize(
+		app,
+		document.body,
+		viewport,
+		() => video.layout(),
+		params.get('scale')
+	);
+	const video = createVideo(
+		app,
+		canvas,
+		useVideo,
+		cursor.apply,
+		onFirstPaint,
+		viewport,
+		resize.size
+	);
 	const clipboard = createClipboard(app);
 	const audio = createAudio(app);
 	// Browsers only allow audio and clipboard writes after a user gesture.
@@ -103,10 +119,8 @@ function main() {
 	setupPointer(app, onInteract);
 	setupKeyboard(app, clipboard, onInteract);
 	setupToolbar(app, video.layout, video.setMode);
-	onDprChange(video.layout);
 	const files = createFiles(app);
 	const mic = createMic(app);
-	const resize = createResize(app);
 
 	const offscreen = canvas.transferControlToOffscreen();
 	post(
@@ -181,6 +195,7 @@ function main() {
 				break;
 			case 'status':
 				if (m.s === 'closed') {
+					resize.setup(undefined);
 					mic.stop();
 					statusEl.style.display = '';
 					statusEl.textContent = 'Reconnecting…';

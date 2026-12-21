@@ -13,9 +13,23 @@ Every server serves its client at `/`: open the link it prints. The page takes t
 | `?stats`            | an FPS overlay                                                                                     |
 | `?present=canvas`   | paint into a canvas instead of a `<video>`                                                         |
 | `?view=1:1`         | start in the [1:1 view](#11-view)                                                                  |
+| `?scale=device`     | ask for a [desktop the size of the window](#desktop-size) in device pixels                         |
+| `?scale=<number>`   | override the server's desktop pixels per CSS pixel for this viewer                                 |
 | `?framed=1`         | for a server started with `--framed`                                                               |
 
 A page that embeds it in an iframe can wait for the `starfold:firstframe` event on `window` rather than `load`.
+
+## Desktop size
+
+With `--enable-resize`, the server's page asks for a desktop sized to the window. The Linux default stays at 1.5 desktop pixels per CSS pixel. `?scale=<number>` overrides it for one viewer. Use `?scale=device` or, in an embed, `resize: 'device'` to match device pixels and show the desktop 1:1 in the fitted view.
+
+With several viewers, the latest request wins. Each viewer asks again only when its own window or container changes size or its pixel ratio changes. Moving the window to a screen with another ratio triggers a new request.
+
+Programs on the desktop don't know the viewer's pixel ratio. At 2×, text is half the size it is at 1× unless the host raises the desktop's DPI with `Xft.dpi` or the desktop environment's scale setting. starfold leaves that setting alone. At the same window size, 2× gives the encoder about 1.8 times as many pixels as 1.5×.
+
+On Linux, the server limits each side to the screen size it started with. The client fits the smaller desktop, enlarging it if both sides fall short beyond rounding. A full-size window on a 14-inch MacBook Pro is about 3024 × 1700 device pixels, so a desktop limited to 2560 × 1440 is still enlarged about 1.18 times there.
+
+For a 1:1 fit, a host that resizes the desktop itself should clamp each side to its own limit, then round the width down to a multiple of 8 and the height down to an even number.
 
 ## 1:1 view
 
@@ -29,8 +43,8 @@ In an embed, give the container a definite height (a fixed height, or a size fro
 
 <Pkg path="web.npm" /> is the same client as an ES module, to mount in an
 element of another page. It keeps the picture, keyboard and pointer input,
-pasting into the desktop, the cursor, read-only display and (opt-in) audio; it
-has no toolbar, files, microphone or resizing.
+pasting into the desktop, the cursor, read-only display and optional audio and
+resizing. It has no toolbar, files or microphone.
 
 <Install which="web" />
 
@@ -63,10 +77,14 @@ desktop.unmount();
 | `assetBase`                 | the directory with `worker.js`, `dav1d.js`, `dav1d.wasm` and `audio.js`; default: the module's own directory. It must be on the page's own origin                  |
 | `audio`                     | play the desktop's audio, after the first user gesture; default off                                                                                                |
 | `view`                      | `fit` (default) scales the desktop to the container, `1:1` shows it in the [1:1 view](#11-view), with scroll bars as needed                                        |
+| `resize`                    | `'device'` asks a server with resizing enabled to match the [desktop size](#desktop-size) to the container in device pixels. Off by default                        |
+| `onViewport(viewport)`      | reports the container's `width` and `height` in device pixels and `devicePixelRatio` after mount and 250 ms after the last change, even with resizing off          |
 | `reconnect`                 | `true` for the defaults, or an object with limits (below); default off                                                                                             |
 | `onStatus(status, detail?)` | `connecting`, `open`, `closed`, `preamble-failed`, `connect-failed`, `reconnecting`, `gave-up`                                                                     |
 | `onClose(code, reason)`     | once per connection whose socket was asked for, with the close frame's code and reason                                                                             |
 | `onReconnect(event)`        | with `reconnect`: `reconnecting`, `reconnected` and `gave-up` events                                                                                               |
+
+`resize` and `onViewport` skip zero-sized containers. `onViewport` receives a `Viewport` only when the size or ratio differs from the last report.
 
 `mount()` returns a handle with `connect()` (connect again; while waiting to reconnect, connect now), `setView(view)` (change the `view` option) and `unmount()` (stop at once and remove everything `mount()` added).
 

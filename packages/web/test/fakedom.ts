@@ -178,24 +178,36 @@ export class FakeWorker extends Tracked {
 
 export class FakeResizeObserver {
 	static all: FakeResizeObserver[] = [];
+	static supportDeviceBox() {
+		Object.assign(globalThis, {
+			ResizeObserverEntry: { prototype: { devicePixelContentBoxSize: [] } },
+		});
+	}
+	box?: ResizeObserverBoxOptions;
 	observing = 0;
 	disconnected = false;
 	private target: FakeEl | null = null;
 	constructor(private readonly cb: (entries: unknown[]) => void) {
 		FakeResizeObserver.all.push(this);
 	}
-	observe(target: FakeEl) {
+	observe(target: FakeEl, options?: ResizeObserverOptions) {
+		this.box = options?.box;
 		this.target = target;
 		this.disconnected = false;
 		this.observing++;
 	}
 	/** What the browser does after the target was laid out with another size. */
-	fire() {
+	fire(device?: ResizeObserverSize) {
 		const { padding } = this.target!;
 		const rect = this.target!.getBoundingClientRect();
 		const width = Math.max(0, rect.width - 2 * padding);
 		const height = Math.max(0, rect.height - 2 * padding);
-		this.cb([{ contentRect: { width, height } }]);
+		this.cb([
+			{
+				contentRect: { width, height },
+				devicePixelContentBoxSize: device ? [device] : [],
+			},
+		]);
 	}
 	disconnect() {
 		this.disconnected = true;
@@ -231,6 +243,7 @@ const KEYS = [
 	'document',
 	'Worker',
 	'ResizeObserver',
+	'ResizeObserverEntry',
 	'requestAnimationFrame',
 	'cancelAnimationFrame',
 	'MediaStreamTrackGenerator',
