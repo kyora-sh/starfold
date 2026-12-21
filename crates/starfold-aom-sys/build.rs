@@ -28,7 +28,7 @@ fn main() {
 
     // docs.rs has no cmake or nasm and links nothing: the bindings are all its build reads.
     if std::env::var_os("DOCS_RS").is_some() {
-        bindings(&src, &out);
+        bindings(&patched(&src, &out), &out);
         return;
     }
     // A crate cargo packaged (it writes .cargo_vcs_info.json) carries aom/ without its git

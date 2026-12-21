@@ -16,6 +16,7 @@
 - Releases now attach libaom, its patches and the locked Rust crates, adding about 35 MB per release
 - The x264 builds use less CPU when little of the screen changes. On a 4 vCPU Linux VM, typing and small windows took 19 to 39 % less encode time and CPU. Scrolling, video and games were unchanged within the noise
 - Linux x264 builds move from x264 r3108 to r3222 and no longer need `libx264-164`
+- `--scroll-hints` (off by default) tells libaom how far text has scrolled, so scrolling a page in AV1 takes fewer bytes: 16 to 39 % fewer in our recordings
 
 ## 0.5.0
 

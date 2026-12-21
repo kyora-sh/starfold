@@ -6,6 +6,8 @@ mod aom;
 #[cfg(feature = "sw-arm")]
 mod arms;
 mod av1;
+#[cfg(feature = "libaom")]
+mod scroll;
 #[cfg(feature = "x264")]
 mod x264_streams;
 
@@ -297,9 +299,14 @@ fn decode_as(stream: &[u8], codec: Codec) -> ((usize, usize), usize, Vec<u8>) {
 
 /// Runs `on_frame` on the luma and the chroma of every picture ffmpeg decodes from `stream`;
 /// returns the picture size.
-fn decode_each(
+fn decode_each(stream: &[u8], codec: Codec, on_frame: impl FnMut(&[u8], &[u8])) -> (usize, usize) {
+    decode_with(stream, codec, None, on_frame)
+}
+
+fn decode_with(
     stream: &[u8],
     codec: Codec,
+    decoder: Option<&str>,
     mut on_frame: impl FnMut(&[u8], &[u8]),
 ) -> (usize, usize) {
     use std::io::{BufRead, Read, Write};
@@ -308,8 +315,13 @@ fn decode_each(
         Codec::Av1 => "obu",
         _ => "h264",
     };
-    let mut child = Command::new("ffmpeg")
-        .args(["-v", "error", "-xerror", "-f", format, "-i", "-"])
+    let mut command = Command::new("ffmpeg");
+    command.args(["-v", "error", "-xerror", "-f", format]);
+    if let Some(name) = decoder {
+        command.args(["-c:v", name]);
+    }
+    let mut child = command
+        .args(["-i", "-"])
         .args(["-noautoscale", "-fps_mode", "passthrough"])
         .args(["-pix_fmt", "yuv420p", "-f", "yuv4mpegpipe", "-"])
         .stdin(Stdio::piped())
@@ -355,6 +367,318 @@ fn decode_each(
         done.status
     );
     (w, h)
+}
+
+#[cfg(feature = "libaom")]
+mod scroll_streams {
+    use super::super::aom::{Aom, Screen};
+    use super::*;
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum Hints {
+        Off,
+        On,
+        Wrong,
+    }
+
+    // A page of hexadecimal words in a 5 by 7 font: lines of uneven length, some empty.
+    fn text(w: usize, h: usize) -> Vec<u8> {
+        const FONT: [[u8; 7]; 16] = [
+            [14, 17, 19, 21, 25, 17, 14],
+            [4, 12, 4, 4, 4, 4, 14],
+            [14, 17, 1, 2, 4, 8, 31],
+            [30, 1, 1, 14, 1, 1, 30],
+            [2, 6, 10, 18, 31, 2, 2],
+            [31, 16, 16, 30, 1, 1, 30],
+            [6, 8, 16, 30, 17, 17, 14],
+            [31, 1, 2, 4, 8, 8, 8],
+            [14, 17, 17, 14, 17, 17, 14],
+            [14, 17, 17, 15, 1, 2, 12],
+            [14, 17, 17, 31, 17, 17, 17],
+            [30, 17, 17, 30, 17, 17, 30],
+            [14, 17, 16, 16, 16, 17, 14],
+            [30, 17, 17, 17, 17, 17, 30],
+            [31, 16, 16, 30, 16, 16, 31],
+            [31, 16, 16, 30, 16, 16, 16],
+        ];
+        let mut page = vec![232; w * h];
+        let mut seed = 41u32;
+        for line in page.chunks_mut(w * 18) {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            let end = match seed >> 29 {
+                0 => 0,
+                n => (w - 5) * n as usize / 7,
+            };
+            for x in (8..end).step_by(8) {
+                if x % 72 == 0 {
+                    continue;
+                }
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                let glyph = FONT[(seed >> 28) as usize];
+                for (y, row) in line.chunks_exact_mut(w).take(14).enumerate() {
+                    for bit in 0..5 {
+                        if glyph[y / 2] & (16 >> bit) != 0 {
+                            row[x + bit] = 28;
+                        }
+                    }
+                }
+            }
+        }
+        page
+    }
+
+    fn unchanged(last: &[u8], p: &Picture) -> Vec<u8> {
+        let cell = |i: usize| {
+            let (x, y) = (i % p.w.div_ceil(16) * 16, i / p.w.div_ceil(16) * 16);
+            (y..(y + 16).min(p.h)).all(|r| {
+                let row = r * p.w + x..r * p.w + (x + 16).min(p.w);
+                last[row.clone()] == p.y[row]
+            })
+        };
+        let cells = p.w.div_ceil(16) * p.h.div_ceil(16);
+        (0..cells).map(|i| u8::from(cell(i))).collect()
+    }
+
+    fn check(stream: &[u8], frames: &[Vec<u8>], w: usize, h: usize) {
+        if without_ffmpeg("scroll hints") {
+            return;
+        }
+        let decoders = std::process::Command::new("ffmpeg")
+            .args(["-hide_banner", "-decoders"])
+            .output()
+            .unwrap();
+        let list = String::from_utf8_lossy(&decoders.stdout);
+        for decoder in ["libdav1d", "libaom-av1"] {
+            if decoder == "libaom-av1" && !list.split_whitespace().any(|d| d == decoder) {
+                continue;
+            }
+            let mut shown = 0;
+            let size = decode_with(stream, Codec::Av1, Some(decoder), |y, uv| {
+                assert!(
+                    frames[shown] == [y, uv].concat(),
+                    "{decoder}, frame {shown}"
+                );
+                shown += 1;
+            });
+            assert_eq!((size, shown), ((w, h), frames.len()), "{decoder}");
+        }
+    }
+
+    fn run(
+        w: usize,
+        h: usize,
+        threads: u32,
+        hints: Hints,
+        count: usize,
+        dy: i16,
+        mut draw: impl FnMut(&mut Picture, usize),
+    ) -> Vec<u8> {
+        let cfg = EncoderConfig {
+            threads,
+            rate: RateConfig::new(12.0, 0, 30),
+            ..config(Backend::Libaom, w as u32, h as u32, 0)
+        };
+        let mut enc = Aom::new(&cfg).unwrap();
+        enc.scroll_hints(hints != Hints::Off, hints == Hints::Wrong);
+        let mut p = Picture::new(w, h);
+        let mut stream = Vec::new();
+        let mut frames = Vec::new();
+        for f in 0..count {
+            let last = p.y.clone();
+            draw(&mut p, f);
+            let mut map = unchanged(&last, &p);
+            let opts = EncodeOptions {
+                pts_ms: f as i64 * 33,
+                static_mbs: Some(&mut map),
+                ..Default::default()
+            };
+            let aus = enc.encode(&p.view(), opts).unwrap();
+            assert_eq!(aus.len(), 1);
+            assert_eq!(aus[0].keyframe, f == 0);
+            let expected = match hints {
+                Hints::Off => None,
+                _ if f == 0 || dy == 0 => None,
+                Hints::Wrong => Some(-dy),
+                Hints::On => Some(dy),
+            };
+            assert_eq!(enc.last_scroll, expected, "frame {f}");
+            stream.extend_from_slice(&aus[0].data);
+            if hints != Hints::Off {
+                frames.push(enc.reconstruction().unwrap());
+            }
+        }
+        assert!(enc.drain().unwrap().is_empty());
+        if hints != Hints::Off {
+            check(&stream, &frames, w, h);
+        }
+        stream
+    }
+
+    fn scroll(w: usize, h: usize, dy: usize, threads: u32, hints: Hints, count: usize) -> usize {
+        let still = text(w, h);
+        let page = text(w, h + dy * (count - 1));
+        run(w, h, threads, hints, count, dy as i16, |p, f| {
+            p.y.copy_from_slice(&still);
+            for y in 88..h - 40 {
+                let from = (y + f * dy) * w;
+                p.y[y * w + 232..(y + 1) * w - 200]
+                    .copy_from_slice(&page[from + 232..from + w - 200]);
+            }
+        })
+        .len()
+    }
+
+    // libaom's own search ends at 512 rows.
+    #[test]
+    fn a_scroll_past_libaoms_search_saves_at_least_fifteen_percent() {
+        for threads in [1, 2, 4] {
+            let bytes = |hints| scroll(1920, 1080, 600, threads, hints, 8);
+            let plain = bytes(Hints::Off);
+            let hinted = bytes(Hints::On);
+            assert!(
+                100 * hinted <= 85 * plain,
+                "{threads} threads, {hinted} vs {plain}"
+            );
+        }
+    }
+
+    #[test]
+    fn scrolls_to_the_edges_decode() {
+        let (w, h, count) = (958, 538, 8);
+        for (dy, threads) in [(22, 1), (22, 4), (-22, 4)] {
+            let mut page = Picture::new(w, h + 22 * count);
+            page.y = text(w, page.h);
+            for (i, (u, v)) in page.u.iter_mut().zip(&mut page.v).enumerate() {
+                let (x, y) = (i % (w / 2), i / (w / 2));
+                *u = (96 + 32 * (y / 7 % 3)) as u8;
+                *v = (96 + 32 * (x / 16 % 3)) as u8;
+            }
+            run(w, h, threads, Hints::On, count, dy, |p, f| {
+                let top = 22 * if dy > 0 { f } else { count - 1 - f };
+                p.y.copy_from_slice(&page.y[top * w..][..w * h]);
+                let (from, len) = (top / 2 * (w / 2), w / 2 * (h / 2));
+                p.u.copy_from_slice(&page.u[from..][..len]);
+                p.v.copy_from_slice(&page.v[from..][..len]);
+            });
+        }
+    }
+
+    #[test]
+    fn scroll_hint_limit_counts_only_visible_pixels() {
+        let (w, h) = (192, 634);
+        let mut key = Picture::new(w, h);
+        key.y.fill(32);
+        for y in 0..32 {
+            key.y[y * w + 64..y * w + 80].fill(160 + y as u8);
+        }
+        // Unique detail beyond the 512-row search, with row 57 repeated for edge padding.
+        for y in 48..64 {
+            let mut seed = y.min(57) as u32;
+            for x in 176..192 {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                key.y[y * w + x] = 80 + (seed >> 25) as u8;
+            }
+        }
+
+        let stream = |hints, error: u8| {
+            let mut enc = Aom::new(&config(Backend::Libaom, w as u32, h as u32, 0)).unwrap();
+            enc.scroll_hints(hints, false);
+            assert!(encode_one(&mut enc, &key, 0, true)[0].keyframe);
+            let last = enc.reconstruction().unwrap();
+            let mut p = key.clone();
+            // 24 rows vote for -576. Blank every fourth row to put both voting cells
+            // over either limit. The two superblocks get only 2 and 1 of 16 votes.
+            p.y.copy_within(..32 * w, 576 * w);
+            for y in (576..608).step_by(4) {
+                p.y[y * w + 64..y * w + 80].fill(32);
+            }
+            for y in 624..h {
+                for x in 176..192 {
+                    p.y[y * w + x] = last[(y - 576) * w + x] + error;
+                }
+            }
+            let mut map = unchanged(&key.y, &p);
+            let opts = EncodeOptions {
+                pts_ms: 33,
+                static_mbs: Some(&mut map),
+                ..Default::default()
+            };
+            let mut aus = enc.encode(&p.view(), opts).unwrap();
+            assert_eq!(enc.last_scroll, hints.then_some(-576));
+            let frame = aus.pop().unwrap();
+            assert!(!frame.keyframe);
+            frame.data
+        };
+        // 16x10 visible: 320 < 480 < 512. The control costs only 160.
+        assert!(stream(true, 3) == stream(false, 3));
+        assert!(stream(true, 1) != stream(false, 1));
+    }
+
+    #[test]
+    fn no_scroll_is_byte_identical() {
+        for kind in ["typing", "noise", "still"] {
+            let stream = |hints| {
+                run(640, 384, 1, hints, 8, 0, |p, f| match kind {
+                    "typing" => p.texture(3 << 29, 16 * f, 32, 16 * f + 16, 48, 3),
+                    "noise" => p.video(f),
+                    _ => {}
+                })
+            };
+            assert!(stream(Hints::Off) == stream(Hints::On), "{kind}");
+        }
+    }
+
+    #[test]
+    fn wrong_hints_stay_within_five_percent() {
+        let bytes = |hints| scroll(958, 540, 37, 2, hints, 8);
+        let plain = bytes(Hints::Off);
+        let wrong = bytes(Hints::Wrong);
+        assert!(
+            100 * wrong.abs_diff(plain) <= 5 * plain,
+            "{wrong} vs {plain}"
+        );
+    }
+
+    #[test]
+    fn refinements_returns_and_keys_update_signatures_without_hints() {
+        let (w, h) = (640, 384);
+        let page = text(w, h + 111);
+        let mut p = Picture::new(w, h);
+        let mut enc = Aom::new(&config(Backend::Libaom, w as u32, h as u32, 0)).unwrap();
+        enc.scroll_hints(true, false);
+        enc.stored_screens(true);
+        for (f, offset) in [0, 37, 74, 37, 0, 74, 111].into_iter().enumerate() {
+            p.y.copy_from_slice(&page[offset * w..(offset + h) * w]);
+            let opts = EncodeOptions {
+                pts_ms: f as i64 * 33,
+                force_keyframe: f == 5,
+                refine: (f == 1).then_some(Refine {
+                    qp: 12,
+                    max_bytes: None,
+                }),
+                ..Default::default()
+            };
+            let units = enc.encode(&p.view(), opts).unwrap();
+            assert_eq!(units.len(), 1);
+            assert_eq!(units[0].keyframe, f == 0 || f == 5);
+            if f == 3 {
+                assert!(matches!(enc.last_screen(), Screen::Back(_)));
+            }
+            let expected = match f {
+                2 | 6 => Some(37),
+                4 => Some(-37),
+                _ => None,
+            };
+            assert_eq!(enc.last_scroll, expected, "frame {f}");
+        }
+    }
+
+    // A resize drains the old encoder and opens one at the new size.
+    #[test]
+    fn excessive_motion_and_resize_to_a_partial_band() {
+        scroll(640, 1440, 1024, 2, Hints::On, 3);
+        scroll(958, 538, 37, 2, Hints::On, 4);
+    }
 }
 
 fn decode_all_as(aus: &[AccessUnit], codec: Codec) -> Vec<(usize, usize)> {

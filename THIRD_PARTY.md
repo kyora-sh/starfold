@@ -18,10 +18,11 @@
   source (the git submodule `crates/starfold-aom-sys/aom`) and linked statically by the default
   build (the `libaom` feature), which stays under starfold's MIT licence. It is modified: the build
   applies the patches in `crates/starfold-aom-sys/patches` to a copy of that source, each under
-  libaom's own licence. There is one,
-  [0001-intrabc-reference-borders.patch](crates/starfold-aom-sys/patches/0001-intrabc-reference-borders.patch),
-  which adds a line to `av1/encoder/encoder.c` so that the borders of a frame that may use intra
-  block copy are extended with any number of threads. Licence and patent licence:
+  libaom's own licence.
+  [0001-intrabc-reference-borders.patch](crates/starfold-aom-sys/patches/0001-intrabc-reference-borders.patch)
+  extends the borders of a frame that may use intra block copy with any number of threads.
+  [0002-scroll-hints.patch](crates/starfold-aom-sys/patches/0002-scroll-hints.patch)
+  lets the encoder use vertical motion hints from the server. Licence and patent licence:
   [third_party/libaom/LICENSE](third_party/libaom/LICENSE) and
   [third_party/libaom/PATENTS](third_party/libaom/PATENTS); a binary distribution must carry both.
   The library starfold builds also contains three components libaom bundles in its

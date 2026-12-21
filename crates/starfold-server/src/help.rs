@@ -98,6 +98,7 @@ THREADS_ENTRY
   --adaptive-threads            encode on one thread, fanning out only under
                                 sustained heavy motion (default false)
 STORED_ENTRY
+SCROLL_ENTRY
 PAINTOVER_ENTRY
   --stripes                     encode the screen as N independent streams
                                 (experimental, default 1)
@@ -315,9 +316,17 @@ fn encoder_entries(usage: &str) -> String {
         }
         false => "accepted and ignored: this build's encoders keep no stored screens",
     };
+    let scroll = match cfg!(feature = "libaom") {
+        true => {
+            "libaom gets the distance text has scrolled, found from the picture, so a scroll \
+             can take fewer bytes (default false)"
+        }
+        false => "accepted and ignored: this build's encoders take no scroll hints",
+    };
     usage
         .replace("THREADS_ENTRY\n", &entry("--encoder-threads", threads))
         .replace("STORED_ENTRY\n", &entry("--stored-screens", stored))
+        .replace("SCROLL_ENTRY\n", &entry("--scroll-hints", scroll))
         .replace("CRF_ENTRY\n", &entry("--crf", &crf))
         .replace("ENCODER_ENTRY\n", &entry("--encoder", &encoder))
         .replace("PRESET_ENTRY\n", &entry("--preset", &preset))
@@ -441,6 +450,17 @@ mod tests {
         assert!(words.contains("--stored-screens"), "{text}");
         assert_eq!(
             words.contains("accepted and ignored: this build's encoders keep no stored screens"),
+            !cfg!(feature = "libaom"),
+            "{text}"
+        );
+        assert!(words.contains("--scroll-hints"), "{text}");
+        assert_eq!(
+            words.contains("so a scroll can take fewer bytes (default false)"),
+            cfg!(feature = "libaom"),
+            "{text}"
+        );
+        assert_eq!(
+            words.contains("accepted and ignored: this build's encoders take no scroll hints"),
             !cfg!(feature = "libaom"),
             "{text}"
         );

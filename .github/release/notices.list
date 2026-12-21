@@ -11,4 +11,5 @@ third_party/libaom/PATENTS libaom-PATENTS.txt all
 third_party/libaom/LICENSE-fastfeat libaom-LICENSE-fastfeat.txt all
 third_party/libaom/LICENSE-vector libaom-LICENSE-vector.txt all
 crates/starfold-aom-sys/patches/0001-intrabc-reference-borders.patch libaom-0001-intrabc-reference-borders.patch all
+crates/starfold-aom-sys/patches/0002-scroll-hints.patch libaom-0002-scroll-hints.patch all
 third_party/libaom/LICENSE-x86inc libaom-LICENSE-x86inc.txt all

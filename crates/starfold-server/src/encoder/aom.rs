@@ -19,6 +19,7 @@ pub(crate) use kept::Plan;
 
 use starfold_aom_sys as ffi;
 
+use super::scroll::Scroll;
 use super::sharpness::Sharpness;
 use super::{
     av1, AccessUnit, BitstreamFormat, Codec, ColorInfo, EncodeError, EncodeOptions, EncoderConfig,
@@ -165,10 +166,13 @@ pub struct Aom {
     sharpness: Sharpness,
     /// None with `--stored-screens=false`.
     kept: Option<Box<Kept>>,
+    scroll: Option<Box<Scroll>>,
     #[cfg(test)]
     hashed: u64,
     #[cfg(test)]
     pub(crate) last_plan: Plan,
+    #[cfg(test)]
+    pub(super) last_scroll: Option<i16>,
 }
 
 unsafe impl Send for Aom {}
@@ -318,10 +322,13 @@ impl Aom {
                 kept: STORED_SCREENS
                     .load(Ordering::Relaxed)
                     .then(|| Box::new(Kept::new(blocks))),
+                scroll: Scroll::enabled(c.width as usize, c.height as usize),
                 #[cfg(test)]
                 hashed: 0,
                 #[cfg(test)]
                 last_plan: Plan::default(),
+                #[cfg(test)]
+                last_scroll: None,
             };
             enc.controls(speed)?;
             Ok(enc)
@@ -341,6 +348,18 @@ impl Aom {
     #[cfg(test)]
     pub(crate) fn stored_screens(&mut self, on: bool) {
         self.kept = on.then(|| Box::new(Kept::new(self.sharpness.qp.len())));
+    }
+
+    #[cfg(test)]
+    pub(super) fn scroll_hints(&mut self, on: bool, wrong: bool) {
+        self.scroll = if on {
+            Scroll::new(self.cfg.g_w as usize, self.cfg.g_h as usize)
+        } else {
+            None
+        };
+        if let Some(scroll) = &mut self.scroll {
+            scroll.wrong = wrong;
+        }
     }
 
     #[cfg(test)]
@@ -594,6 +613,53 @@ impl Aom {
         }
     }
 
+    fn submit(
+        &mut self,
+        img: &ffi::aom_image_t,
+        flags: ffi::aom_enc_frame_flags_t,
+        p: &FrameView<'_>,
+        still: Option<&[u8]>,
+        search: bool,
+    ) -> Result<Vec<AccessUnit>, EncodeError> {
+        let rows = self
+            .scroll
+            .as_mut()
+            .and_then(|scroll| scroll.detect(p, still, search));
+        #[cfg(test)]
+        {
+            self.last_scroll = rows.and_then(|m| m.iter().copied().find(|&dy| dy != 0));
+        }
+        let control = |ctx: &mut ffi::aom_codec_ctx_t, map: *const ffi::aom_scroll_hints_t| unsafe {
+            ffi::aom_codec_control(
+                ctx,
+                ffi::aome_enc_control_id_AV1E_SET_SCROLL_HINTS as c_int,
+                map,
+            )
+        };
+        if let Some(rows) = rows {
+            let map = ffi::aom_scroll_hints_t {
+                rows: rows.as_ptr(),
+                cols: p.width.div_ceil(16) as c_int,
+                lines: p.height.div_ceil(16) as c_int,
+            };
+            if control(&mut self.ctx, &map) != ffi::aom_codec_err_t_AOM_CODEC_OK {
+                return Err(self.error("scroll hints"));
+            }
+        }
+        let r = unsafe {
+            ffi::aom_codec_encode(&mut *self.ctx, img, self.pts, self.duration as _, flags)
+        };
+        let clear = rows.is_some();
+        let error = (r != ffi::aom_codec_err_t_AOM_CODEC_OK).then(|| self.error("encode"));
+        if clear && control(&mut self.ctx, ptr::null()) != ffi::aom_codec_err_t_AOM_CODEC_OK {
+            return Err(self.error("clear scroll hints"));
+        }
+        if let Some(e) = error {
+            return Err(e);
+        }
+        self.collect()
+    }
+
     fn encode_frame(
         &mut self,
         p: &FrameView<'_>,
@@ -685,14 +751,8 @@ impl Aom {
                 return Err(e);
             }
         }
-        let r = unsafe {
-            ffi::aom_codec_encode(&mut *self.ctx, &img, self.pts, self.duration as _, flags)
-        };
-        let out = if r == ffi::aom_codec_err_t_AOM_CODEC_OK {
-            self.collect()
-        } else {
-            Err(self.error("encode"))
-        };
+        let search = !key && fixed.is_none() && !matches!(plan.screen, Screen::Back(_));
+        let out = self.submit(&img, flags, p, still.filter(|_| !key), search);
         let q = match out {
             Ok(_) => self.last_quantizer(),
             Err(_) => Ok(0),

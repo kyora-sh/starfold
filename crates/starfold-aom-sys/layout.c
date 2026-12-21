@@ -25,6 +25,7 @@ static const size_t layout[] = {
     sizeof(aom_svc_params_t),
     sizeof(aom_svc_ref_frame_config_t),
     sizeof(aom_active_map_t),
+    sizeof(aom_scroll_hints_t),
     sizeof(aom_rational_t),
 };
 
