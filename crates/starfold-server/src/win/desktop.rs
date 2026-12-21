@@ -245,7 +245,7 @@ fn dib_to_png(dib: &[u8]) -> Option<Vec<u8>> {
     }
     // Most 32-bit DIBs leave alpha at zero: they are opaque.
     if bpp == 32 && !any_alpha {
-        for p in rgba.chunks_exact_mut(4) {
+        for p in rgba.as_chunks_mut::<4>().0.iter_mut() {
             p[3] = 255;
         }
     }
@@ -300,8 +300,10 @@ fn clipboard_loop(hub: Arc<Hub>, state: Arc<Mutex<ClipState>>) {
             };
             drop(open);
             let units: Vec<u16> = raw
-                .chunks_exact(2)
-                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&c| u16::from_le_bytes(c))
                 .collect();
             let text = super::from_wide(&units);
             if text.is_empty() {
@@ -411,7 +413,7 @@ fn cursor_image(c: HICON) -> Option<(usize, usize, u32, u32, Vec<u8>)> {
     if let Some((w, h, px)) = color {
         // A colour cursor: premultiplied alpha, or (old style) opaque where the AND
         // mask is clear.
-        let has_alpha = px.chunks_exact(4).any(|p| p[3] != 0);
+        let has_alpha = px.as_chunks::<4>().0.iter().any(|p| p[3] != 0);
         let mut rgba = vec![0u8; w * h * 4];
         for i in 0..w * h {
             let p = &px[i * 4..][..4];
@@ -425,13 +427,10 @@ fn cursor_image(c: HICON) -> Option<(usize, usize, u32, u32, Vec<u8>)> {
                 }
             };
             let un = |c: u8| {
-                if a == 0 {
-                    0
-                } else if has_alpha {
-                    ((c as u32 * 255 + a as u32 / 2) / a as u32).min(255) as u8
-                } else {
-                    c
-                }
+                let a = a as u32;
+                (c as u32 * 255 + a / 2)
+                    .checked_div(a)
+                    .map_or(0, |v| v.min(255) as u8)
             };
             rgba[i * 4..][..4].copy_from_slice(&[un(p[2]), un(p[1]), un(p[0]), a]);
         }

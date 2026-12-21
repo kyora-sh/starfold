@@ -147,7 +147,13 @@ pub fn convert_nv12_band(
             let src = std::slice::from_raw_parts(suv_src.get().add(r * stride_uv), cw * 2);
             let u = std::slice::from_raw_parts_mut(up.get().add(r * suv), cw);
             let v = std::slice::from_raw_parts_mut(vp.get().add(r * suv), cw);
-            for ((uv, u), v) in src.chunks_exact(2).zip(u.iter_mut()).zip(v.iter_mut()) {
+            for ((uv, u), v) in src
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .zip(u.iter_mut())
+                .zip(v.iter_mut())
+            {
                 *u = uv[0];
                 *v = uv[1];
             }
@@ -169,7 +175,7 @@ pub fn nv12_to_bgrx(
     let clamp = |v: i32| (v >> 8).clamp(0, 255) as u8;
     for (row, line) in out.chunks_exact_mut(w * 4).take(h).enumerate() {
         let (yr, cr) = (&y[row * y_stride..][..w], &uv[(row / 2) * uv_stride..]);
-        for (x, px) in line.chunks_exact_mut(4).enumerate() {
+        for (x, px) in line.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             let c = 298 * (yr[x] as i32 - 16);
             let d = cr[x / 2 * 2] as i32 - 128;
             let e = cr[x / 2 * 2 + 1] as i32 - 128;

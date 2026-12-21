@@ -591,11 +591,12 @@ unsafe fn copy_nv12(pb: CVPixelBufferRef, f: &FrameView<'_>) -> Result<(), Encod
     for r in 0..ch {
         let (u, v) = (&f.u[r * f.stride_uv..][..cw], &f.v[r * f.stride_uv..][..cw]);
         for (d, (&u, &v)) in uv[r * bpr..][..2 * cw]
-            .chunks_exact_mut(2)
+            .as_chunks_mut::<2>()
+            .0
+            .iter_mut()
             .zip(u.iter().zip(v))
         {
-            d[0] = u;
-            d[1] = v;
+            *d = [u, v];
         }
     }
     Ok(())

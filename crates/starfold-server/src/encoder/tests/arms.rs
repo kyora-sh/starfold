@@ -233,7 +233,9 @@ fn page(path: &str, w: usize) -> Picture {
     );
     let h = (raw.len() / (w * 4)) & !1;
     let mut rgb: Vec<[i32; 3]> = raw[..w * h * 4]
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .map(|px| [px[2] as i32, px[1] as i32, px[0] as i32])
         .collect();
     i420(&mut rgb, w, h)

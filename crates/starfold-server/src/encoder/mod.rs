@@ -548,11 +548,7 @@ impl Selection {
     }
 
     pub fn is_arm(self) -> bool {
-        #[cfg(feature = "sw-arm")]
-        if matches!(self, Selection::Arm(..)) {
-            return true;
-        }
-        false
+        !matches!(self, Selection::Auto | Selection::Pinned(_))
     }
 
     pub fn name(self) -> &'static str {
