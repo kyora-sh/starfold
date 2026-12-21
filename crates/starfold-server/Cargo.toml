@@ -98,7 +98,7 @@ h3-webtransport = "0.1.2"
 http = "1"
 
 [target.'cfg(unix)'.dependencies]
-nix = { version = "0.31", features = ["dir", "fs", "poll", "time"] }
+nix = { version = "0.32", features = ["dir", "fs", "poll", "time"] }
 
 [target.'cfg(any(target_os = "linux", windows))'.dependencies]
 # libva and NVENC are opened at runtime, so hosts without them start as usual.
