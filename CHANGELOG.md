@@ -1,10 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.5.0
 
-### Breaking: the Python package's dependencies
-
-- From 0.4.1, `starfold-server` on PyPI depends on nothing; up to 0.4.0 it installed the client. `pip install starfold-server` installs the binary and the `starfold` command alone. The command imports only Python's standard library, then on Linux and macOS replaces its process with the binary, and on Windows runs the binary as a child process and exits with its status. The client (`starfold` at the same version, and httpx) is the `client` extra: `pip install "starfold-server[client]"`. Without it, `start_server()`, `LocalServer.client()` and `LocalServer.async_client()` raise an `ImportError` that names the extra, and `import starfold` raises `ModuleNotFoundError`. `binary_path()`, `check_libraries()` and their errors work without it (the errors are `starfold.StarfoldError`s when the client is installed, plain `Exception`s otherwise)
+Video and audio travel on QUIC by default, beside the WebSocket: the server also listens on a UDP port (see below for moving it or turning it off). The browser client gains a 1:1 view and sharp pixels at exactly 2x, and the libaom encoder predicts from the picture you just left. It also fixes wrong pixels at the picture's edges from AV1 with two or more encoder threads, which 0.3.2, 0.4.0 and 0.4.1 have.
 
 ### Features
 
@@ -19,6 +17,14 @@
 ### Fixes
 
 - AV1 from libaom with two or more encoder threads (what the server streams with by default) could leave wrong pixels at the picture's edges after a keyframe that used intra block copy; later frames built on them until the next keyframe, after which it could happen again. starfold now builds libaom with a one-line fix, `crates/starfold-aom-sys/patches/0001-intrabc-reference-borders.patch`
+
+## 0.4.1
+
+### Breaking: the Python package's dependencies
+
+- From 0.4.1, `starfold-server` on PyPI depends on nothing; up to 0.4.0 it installed the client. `pip install starfold-server` installs the binary and the `starfold` command alone. The command imports only Python's standard library, then on Linux and macOS replaces its process with the binary, and on Windows runs the binary as a child process and exits with its status. The client (`starfold` at the same version, and httpx) is the `client` extra: `pip install "starfold-server[client]"`. Without it, `start_server()`, `LocalServer.client()` and `LocalServer.async_client()` raise an `ImportError` that names the extra, and `import starfold` raises `ModuleNotFoundError`. `binary_path()`, `check_libraries()` and their errors work without it (the errors are `starfold.StarfoldError`s when the client is installed, plain `Exception`s otherwise)
+
+Nothing else changed.
 
 ## 0.4.0
 
