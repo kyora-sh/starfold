@@ -110,6 +110,10 @@ the binary, `LICENSE` (starfold's MIT licence), this file and `README.md`, and i
   `COPYING` is GPL-3.0. `SOURCE.txt` explains how to rebuild. The release statically links
   x264 r3222 modified to avoid work on unchanged macroblocks.
 
+Both flavours statically link Opus on macOS and Windows and libyuv on Windows.
+The release attaches Homebrew's Opus source and vcpkg's Opus and libyuv sources,
+ports and patches.
+
 The binary includes Apache-2.0-only code in `gethostname` (Linux only), `sync_wrapper` and `ring`
 (Apache-2.0 AND ISC, with code from BoringSSL under Apache-2.0).
 The [FSF](https://www.gnu.org/licenses/quick-guide-gplv3.html) considers Apache-2.0 compatible

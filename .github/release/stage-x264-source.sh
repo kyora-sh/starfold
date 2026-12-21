@@ -15,20 +15,59 @@ pack() {
 		-cf - "$@"
 }
 archive() { pack "$@" | gzip -n; }
-libaom() (
-	local pin=${1#libaom-}
+retry() {
+	local i
+	for i in 1 2 3; do
+		"$@" && return
+		[ "$i" = 3 ] || sleep $((i * 30))
+	done
+	return 1
+}
+git_source() (
+	local file=$1 pin=${1##*-} repo=$work/$1/repo
+	local paths=(.)
 	pin=${pin%.tar.gz}
-	cd "$sys"
-	[ -e aom/.git ] || fail "missing libaom submodule"
-	[ "$(git -C aom rev-parse HEAD)" = "$pin" ] || fail "libaom HEAD isn't $pin"
-	mkdir "$work/aom" "$work/tree"
-	git -C aom archive "$pin" | tar -xf - -C "$work/aom"
-	archive -C "$work/aom" . >"$out/$1"
-	tar -xzf "$out/$1" -C "$work/tree"
-	git -C "$work/tree" init -q
-	git -C "$work/tree" -c core.autocrlf=false add -f .
-	[ "$(git -C "$work/tree" write-tree)" = "$(git -C aom rev-parse "$pin^{tree}")" ] ||
-		fail "extracted libaom tree differs from $pin"
+	mkdir "$work/$file"
+	cd "$work/$file"
+	if [[ $file = libaom-* ]]; then
+		repo=$sys/aom
+		[ -e "$repo/.git" ] || fail "missing libaom submodule"
+	else
+		git init -q "$repo"
+		git -C "$repo" remote add origin "$2"
+		shift 2
+		retry git -C "$repo" fetch --depth 1 "$@" origin "$pin"
+		git -C "$repo" update-ref HEAD FETCH_HEAD
+	fi
+	[ "$(git -C "$repo" rev-parse HEAD)" = "$pin" ] || fail "$file HEAD isn't $pin"
+	mkdir src tree
+	if [[ $file = vcpkg-ports-* ]]; then
+		paths=(LICENSE.txt ports/opus ports/libyuv)
+		retry git -C "$repo" checkout "$pin" -- "${paths[@]}"
+	fi
+	git -C "$repo" archive "$pin" "${paths[@]}" | tar -xf - -C src
+	archive -C src . >"$out/$file"
+	tar -xzf "$out/$file" -C tree
+	if [[ $file = vcpkg-ports-* ]]; then
+		diff -qr -x .git "$repo" tree || fail "extracted ports differ from $pin"
+	else
+		git -C tree init -q
+		git -C tree -c core.autocrlf=false add -f .
+		[ "$(git -C tree write-tree)" = "$(git -C "$repo" rev-parse "$pin^{tree}")" ] ||
+			fail "extracted tree differs from $pin"
+	fi
+)
+opus() (
+	local version=${1#opus-} url bits sum
+	case $1 in
+	*-vcpkg.tar.gz) bits=512 url=https://github.com/xiph/opus/archive/v${version%-vcpkg.tar.gz}.tar.gz ;;
+	*) bits=256 url=https://ftp.osuosl.org/pub/xiph/releases/opus/$1 ;;
+	esac
+	sum=$(awk -v file="$1" '$1 == file {print $2}' "$here/linked-sources.list")
+	cd "$work"
+	curl -fsSL --retry 3 --max-time 120 -o "$1" "$url"
+	echo "$sum  $1" | "sha${bits}sum" -c --strict - || fail "$1 doesn't match linked-sources.list"
+	cp "$1" "$out/"
 )
 aom_patches() (
 	mkdir "$work/sys" "$work/patches"
@@ -109,7 +148,10 @@ while read -r file; do
 	"$src") cp "$src" "$out/$file" ;;
 	x264-*-patches.tar.gz) archive README.md build.sh patches -C "$work" SHA256SUMS SHA512SUMS >"$out/$file" ;;
 	*-vcpkg-port.tar.gz) archive -C "$work/expected" vcpkg-port >"$out/$file" ;;
-	libaom-*.tar.gz) libaom "$file" ;;
+	libaom-*.tar.gz) git_source "$file" ;;
+	libyuv-*.tar.gz) git_source "$file" https://chromium.googlesource.com/libyuv/libyuv ;;
+	vcpkg-ports-*.tar.gz) git_source "$file" https://github.com/microsoft/vcpkg --filter=blob:none ;;
+	opus-*.tar.gz) opus "$file" ;;
 	starfold-aom-sys-patches.tar.gz) aom_patches "$file" ;;
 	starfold-*-crates.tar.xz) crates "$file" ;;
 	*) fail "unknown source file $file" ;;

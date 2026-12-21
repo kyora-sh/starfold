@@ -16,7 +16,7 @@ name: Release
 # (BSD-2-Clause, with the Alliance for Open Media Patent License 1.0) and is distributed under MIT;
 # starfold-x264-<version>-<platform> links libaom and x264 and is GPL-3.0-or-later as a combined
 # work. THIRD_PARTY.md, in every archive, lists the licences each flavour's binary carries. The
-# release also attaches x264, libaom, their patches, the Windows overlay and the locked crates.
+# release also attaches x264, libaom, Opus, libyuv, their patches, vcpkg ports and the locked crates.
 #
 # A dry run builds and checks everything and uploads the files as workflow artifacts only, and
 # runs each registry job's dry run (cargo package and publish --dry-run, npm publish --dry-run,
@@ -392,6 +392,9 @@ jobs:
           brew install opus pkgconf esbuild cmake nasm
           brew list --versions opus
           echo "PKG_CONFIG_LIBDIR=$(brew --prefix opus)/lib/pkgconfig" >> "$GITHUB_ENV"
+      - name: Opus source
+        if: matrix.flavour.x264
+        run: .github/release/linked-sources.sh macos
       - name: Static x264
         if: matrix.flavour.x264
         run: |
@@ -531,9 +534,11 @@ jobs:
           else
             retry "$VCPKG_ROOT/vcpkg" install libyuv opus --triplet "$VCPKGRS_TRIPLET"
           fi
-      - name: x264's source is the one built against
+      - name: x264, Opus and libyuv sources
         if: matrix.flavour.x264
-        run: .github/release/x264-source.sh windows "$VCPKG_ROOT"
+        run: |
+          .github/release/x264-source.sh windows "$VCPKG_ROOT"
+          .github/release/linked-sources.sh windows "$VCPKG_ROOT"
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
@@ -1138,6 +1143,10 @@ jobs:
           - `libaom-<commit>.tar.gz` is the pinned libaom submodule.
           - `starfold-aom-sys-patches.tar.gz` contains its patches, checksums and README.
           - `starfold-<version>-crates.tar.xz` contains the locked Rust crates and Cargo configuration.
+          - `opus-<version>.tar.gz` is Homebrew's Opus source for macOS.
+          - `opus-<version>-vcpkg.tar.gz` is vcpkg's Opus source for Windows.
+          - `libyuv-<commit>.tar.gz` is the libyuv source for Windows.
+          - `vcpkg-ports-<commit>.tar.gz` contains the Opus and libyuv ports, their patches and vcpkg's MIT licence.
           NOTES
           .github/release/publish.sh "$GITHUB_REF_NAME" '${{ needs.version.outputs.commit }}' x264-notes.md dist ${{ needs.version.outputs.flavour_names }}
 

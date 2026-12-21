@@ -52,3 +52,8 @@ Add `--overlay-ports=vcpkg-port` to
 On Windows, after switching between the overlay and stock vcpkg x264, run `cargo clean` before building.
 
 Without the archive override or overlay, source builds use stock x264 from the system.
+
+Both flavours statically link Opus on macOS and Windows and libyuv on Windows.
+The release attaches Homebrew's `opus-<version>.tar.gz` for macOS and
+`opus-<version>-vcpkg.tar.gz` and `libyuv-<commit>.tar.gz` for Windows.
+`vcpkg-ports-<commit>.tar.gz` holds both Windows ports and their patches.

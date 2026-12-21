@@ -16,7 +16,7 @@
 #     three as <artifact directory>/<file>, the wheel "-" when LINUX_WHEELS=0 leaves it out. The
 #     archive is the default (MIT) flavour's, which is the only one the packages carry.
 #   expected-files.sh x264-source <version>
-#     x264, libaom, patches, the vcpkg overlay and vendored crates.
+#     x264, libaom, Opus, libyuv, patches, vcpkg ports and vendored crates.
 set -euo pipefail
 targets=(x86_64-linux:tar.gz aarch64-linux:tar.gz aarch64-macos:tar.gz x86_64-windows:zip)
 # target, @starfold/server-<suffix>, the wheel's platform tag. The macOS tag carries the binary's
@@ -29,7 +29,7 @@ packages=(
 	"x86_64-windows win32-x64 win_amd64"
 )
 sources() {
-	local pin
+	local pin linked file
 	pin=$(git -C "$(dirname "$0")/../.." ls-tree HEAD crates/starfold-aom-sys/aom | awk '$1 == "160000" {print $3}')
 	[[ $pin =~ ^[0-9a-f]{40}$ ]] || fail "no libaom gitlink in HEAD"
 	x264_source=(
@@ -40,6 +40,8 @@ sources() {
 		starfold-aom-sys-patches.tar.gz
 		"starfold-$1-crates.tar.xz"
 	)
+	linked=$("$(dirname "$0")/linked-sources.sh" files)
+	while read -r file; do x264_source+=("$file"); done <<<"$linked"
 }
 fail() {
 	echo "expected-files.sh: $*" >&2

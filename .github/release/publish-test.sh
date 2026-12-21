@@ -142,7 +142,10 @@ check "a fresh release holds every expected file, published" 'run && [ "$(releas
 for source in x264-b35605ace3ddf7c1a5d67a2eb553f034aef41d55.tar.gz \
 	x264-starfold-r3222-patches.tar.gz x264-starfold-r3222-vcpkg-port.tar.gz \
 	libaom-b141d9c45db236335351c8a4b2a14b3ade27c937.tar.gz \
-	starfold-aom-sys-patches.tar.gz starfold-0.0.1-crates.tar.xz; do
+	starfold-aom-sys-patches.tar.gz starfold-0.0.1-crates.tar.xz \
+	opus-1.6.1.tar.gz opus-1.6.1-vcpkg.tar.gz \
+	libyuv-d98915a654d3564e4802a0004add46221c4e4348.tar.gz \
+	vcpkg-ports-9eec002df1cd109f8f104cd966a763daf9751489.tar.gz; do
 	check "$source and its checksum are published" '[ -f "$(rel)/assets/$source" ] && [ -f "$(rel)/assets/$source.sha256" ]'
 done
 check "a complete release re-runs without uploading or publishing" 'run && [ ! -e "$GH_STATE/uploads.log" ] && [ ! -e "$GH_STATE/edits.log" ] && grep -q "0 missing" "$root/out" && [ "$(releases)" = 1 ]'

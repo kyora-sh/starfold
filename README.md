@@ -929,7 +929,8 @@ fixes that [THIRD_PARTY.md](THIRD_PARTY.md) lists, and
 the Alliance for Open Media Patent License 1.0) statically, so the binary is distributed under
 starfold's MIT licence. A build with `--features x264` links x264 (GPL-2.0-or-later), so that
 binary is GPL-3.0-or-later as a combined work. Releases after 0.5.0 attach
-[x264](third_party/x264/README.md), libaom, their patches and the locked Rust crates.
+[x264](third_party/x264/README.md), libaom, Opus for macOS and Windows, libyuv for Windows,
+their patches, the vcpkg ports and the locked Rust crates.
 `starfold --version` lists the encoders a binary includes and that licence.
 A binary built with GCC includes GCC's runtime code (on Linux
 its startup files; the prebuilt Windows binaries also its C++ runtime libraries) under

@@ -88,6 +88,10 @@ if [ $x264 = 1 ]; then
 	required+=(licenses/x264-copyright.txt licenses/x264-LICENSE-x86inc.txt)
 	commit=$(git -C "$root" rev-parse HEAD)
 	aom=$(grep '^x264-source/libaom-.*\.tar\.gz$' <<<"$expected")
+	opus=$(grep '^x264-source/opus-[0-9.]*\.tar\.gz$' <<<"$expected")
+	win_opus=$(grep '^x264-source/opus-.*-vcpkg\.tar\.gz$' <<<"$expected")
+	libyuv=$(grep '^x264-source/libyuv-.*\.tar\.gz$' <<<"$expected")
+	ports=$(grep '^x264-source/vcpkg-ports-.*\.tar\.gz$' <<<"$expected")
 	cat >"$dir/SOURCE.txt" <<EOF
 This binary is GPL-3.0-or-later as a combined work (COPYING).
 starfold's own source and the default build are MIT (LICENSE).
@@ -121,8 +125,12 @@ licenses/x264-COPYING.txt). Build x264 and then starfold offline.
 
 .github/workflows/release.yml at that commit has the exact commands.
 macOS: aarch64-apple-darwin, OPUS_STATIC=1, PKG_CONFIG_LIBDIR=\$(brew --prefix opus)/lib/pkgconfig
+  Statically linked Opus (BSD-3-Clause) from Homebrew's ${opus#*/}.
 Linux aarch64 (cross-built): aarch64-unknown-linux-gnu, --host aarch64-linux-gnu for x264, CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc, CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc, CXX_aarch64_unknown_linux_gnu=aarch64-linux-gnu-g++, PKG_CONFIG_ALLOW_CROSS=1, PKG_CONFIG_LIBDIR=/usr/lib/aarch64-linux-gnu/pkgconfig:/usr/share/pkgconfig
 Windows: x86_64-pc-windows-gnu, VCPKGRS_TRIPLET=x64-mingw-static, vcpkg 2026.10.16 with the x264 overlay (x264-starfold-r3222-vcpkg-port.tar.gz, --triplet x64-mingw-static)
+  Statically linked Opus (${win_opus#*/}) and libyuv
+  (${libyuv#*/}), both BSD-3-Clause.
+  ${ports#*/} contains the patches vcpkg applies to both.
 For building x264 offline with vcpkg see licenses/x264-source-README.md.
 EOF
 	required+=(COPYING licenses/x264-COPYING.txt SOURCE.txt)
