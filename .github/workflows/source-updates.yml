@@ -8,7 +8,7 @@ on:
       source:
         description: Source to update
         type: choice
-        options: [all, libaom, x264, vcpkg, opus, dav1d, bench, tools]
+        options: [all, libaom, x264, vcpkg, opus, dav1d, bench, tools, rust]
         default: all
 
 permissions: {}
@@ -26,7 +26,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        source: ${{ fromJSON((!inputs.source || inputs.source == 'all') && '["libaom","x264","vcpkg","opus","dav1d","bench","tools","audit"]' || format('["{0}"]', inputs.source)) }}
+        source: ${{ fromJSON((!inputs.source || inputs.source == 'all') && '["libaom","x264","vcpkg","opus","dav1d","bench","tools","rust","audit"]' || format('["{0}"]', inputs.source)) }}
     steps:
       - name: Initialize update
         if: matrix.source != 'audit'
@@ -82,7 +82,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        source: ${{ fromJSON((!inputs.source || inputs.source == 'all') && '["libaom","x264","vcpkg","opus","dav1d","bench","tools"]' || format('["{0}"]', inputs.source)) }}
+        source: ${{ fromJSON((!inputs.source || inputs.source == 'all') && '["libaom","x264","vcpkg","opus","dav1d","bench","tools","rust"]' || format('["{0}"]', inputs.source)) }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
