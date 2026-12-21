@@ -70,11 +70,11 @@ pub(crate) fn screen_hash(p: &FrameView<'_>) -> u64 {
     let w = p.width as usize;
     for y in (0..p.height as usize).step_by(4) {
         let row = &p.y[y * p.stride_y..y * p.stride_y + w];
-        let mut words = row.chunks_exact(8);
-        for c in &mut words {
-            h = (h ^ u64::from_le_bytes(c.try_into().unwrap())).wrapping_mul(FNV_PRIME);
+        let (words, rest) = row.as_chunks::<8>();
+        for &c in words {
+            h = (h ^ u64::from_le_bytes(c)).wrapping_mul(FNV_PRIME);
         }
-        for &b in words.remainder() {
+        for &b in rest {
             h = (h ^ b as u64).wrapping_mul(FNV_PRIME);
         }
     }

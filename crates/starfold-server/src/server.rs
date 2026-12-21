@@ -486,7 +486,9 @@ fn acl_lets_others_write(dir: &std::os::fd::OwnedFd) -> std::io::Result<bool> {
         };
     }
     let entries: Vec<(u16, u16)> = buf[4.min(n as usize)..n as usize]
-        .chunks_exact(8)
+        .as_chunks::<8>()
+        .0
+        .iter()
         .map(|e| {
             (
                 u16::from_le_bytes([e[0], e[1]]),

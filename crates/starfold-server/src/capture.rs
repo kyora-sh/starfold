@@ -752,8 +752,10 @@ fn find_xvfb_framebuffer(
                     break;
                 };
                 same += fb
-                    .chunks_exact(4)
-                    .zip(im.chunks_exact(4))
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(im.as_chunks::<4>().0)
                     .filter(|(a, c)| a[..3] == c[..3])
                     .count();
             }
@@ -1125,7 +1127,7 @@ mod tests {
             let shot = cap.snapshot(false).unwrap().unwrap();
             cap.changes.clear();
             assert!(
-                shot.chunks_exact(4).all(|p| p[..3] == [255; 3]),
+                shot.as_chunks::<4>().0.iter().all(|p| p[..3] == [255; 3]),
                 "the pointer at {x},{y} is in the picture"
             );
             drawn(&fb, at, [0; 3], "Xvfb draws the cursor again");
