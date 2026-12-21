@@ -124,7 +124,10 @@ impl X264 {
             param.vui.i_colmatrix = c.matrix as i32;
             param.vui.b_fullrange = c.full_range as i32;
             let profile = c"high";
-            ffi::x264_param_apply_profile(&mut param, profile.as_ptr());
+            // fails below CRF 1, which x264 would code losslessly in High 4:4:4 Predictive
+            if ffi::x264_param_apply_profile(&mut param, profile.as_ptr()) < 0 {
+                return Err(EncodeError("x264 needs --crf 1 or higher".into()));
+            }
 
             let h = ffi::x264_encoder_open(&mut param);
             if h.is_null() {

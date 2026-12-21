@@ -735,6 +735,24 @@ fn idr_on_request_with_parameter_sets() {
 
 #[cfg(feature = "x264")]
 #[test]
+fn x264_rejects_crf_below_one_and_signals_high_at_one() {
+    let mut cfg = config(Backend::X264, 640, 480, 4000);
+    cfg.preset = "superfast".into();
+    cfg.rate.quality = 0.5;
+    let e = open(&cfg).err().expect("CRF below 1");
+    assert!(e.0.contains("--crf"), "{e}");
+
+    cfg.rate.quality = 1.0;
+    let mut enc = open(&cfg).unwrap();
+    let au = encode_one(&mut *enc, &Picture::new(640, 480), 0, false).remove(0);
+    let sps = nal_units(&au.data)
+        .find(|n| nal_type(n) == NAL_SPS)
+        .unwrap();
+    assert_eq!(sps[1], 100);
+}
+
+#[cfg(feature = "x264")]
+#[test]
 fn x264_signals_srgb_and_its_codec_string() {
     let mut enc = open(&config(Backend::X264, 640, 480, 4000)).unwrap();
     let au = encode_one(&mut *enc, &Picture::new(640, 480), 0, false).remove(0);
