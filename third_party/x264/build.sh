@@ -132,6 +132,10 @@ s/^version=""$/version=" r3222 b35605a"/' version.sh
 		export ZERO_AR_DATE=1
 		args+=(--extra-cflags=-mmacosx-version-min=11.0 --extra-ldflags=-mmacosx-version-min=11.0)
 	fi
+	if [ "$(uname -s)" = Linux ] && [[ ${host:-$(uname -m)} == aarch64* ]]; then
+		# rustc's link line doesn't resolve the helpers gcc calls for atomics.
+		args+=(--extra-cflags=-mno-outline-atomics)
+	fi
 	./configure "${args[@]}"
 	grep -Fxq '#define HAVE_THREAD 1' x264_config.h config.h || fail "threads are off"
 	grep -Eq '^asm:[[:space:]]+yes$' config.log && grep -Eq '^#define HAVE_(MMX|NEON) 1$' config.h ||
