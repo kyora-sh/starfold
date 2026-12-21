@@ -12,39 +12,38 @@ afterEach(() => env.restore());
 
 const viewport = () => ({ w: window.innerWidth, h: window.innerHeight });
 
-test('deviceBox floors each measurement without device pixel observations', () => {
-	env.window.devicePixelRatio = 1.25;
+test('deviceBox works out the size without device pixel observations', () => {
+	const el = container(803.4, 720.5);
 	env.window.innerWidth = 803;
-	for (const entry of [undefined, { prototype: {} }]) {
-		Object.assign(globalThis, { ResizeObserverEntry: entry });
-		const box = deviceBox(container() as never, viewport, () => {});
-		expect(box.size()).toEqual({ w: 1003, h: 900 });
-		env.window.innerHeight = 401;
-		expect(box.size()).toEqual({ w: 1003, h: 501 });
-		env.window.innerHeight = 720;
-		box.dispose();
-	}
-	FakeResizeObserver.supportDeviceBox();
-	Reflect.deleteProperty(globalThis, 'ResizeObserver');
-	const box = deviceBox(container() as never, viewport, () => {});
-	expect(box.size()).toEqual({ w: 1003, h: 900 });
-	expect(FakeResizeObserver.all).toHaveLength(0);
-	box.dispose();
+	env.window.innerHeight = 721;
+	env.window.devicePixelRatio = 1.25;
+	const box = deviceBox(el as never, viewport, () => {});
+	expect(box.size()).toEqual({ w: 1003, h: 901 });
+	FakeResizeObserver.all[0].fire();
+	expect(box.size()).toEqual({ w: 1004, h: 900 });
+	env.window.devicePixelRatio = Math.fround(1.8);
+	env.window.innerWidth = 1200;
+	env.window.innerHeight = 600;
+	expect(box.size()).toEqual({ w: 2160, h: 1080 });
 });
 
-test('deviceBox trusts both observed sides together, within one CSS pixel', () => {
+test('deviceBox drops a measurement once the size or ratio is another', () => {
 	FakeResizeObserver.supportDeviceBox();
 	env.window.devicePixelRatio = 2;
 	let changes = 0;
 	const box = deviceBox(container() as never, viewport, () => changes++);
 	const observer = FakeResizeObserver.all[0];
 	expect(observer.box).toBe('device-pixel-content-box');
-	observer.fire({ inlineSize: 2558, blockSize: 1441 });
-	expect(box.size()).toEqual({ w: 2558, h: 1441 });
-	env.window.innerWidth = 1281;
-	expect(box.size()).toEqual({ w: 2562, h: 1440 });
-	observer.fire({ inlineSize: 2561, blockSize: 1437 });
-	expect(box.size()).toEqual({ w: 2562, h: 1440 });
+	observer.fire({ inlineSize: 2559, blockSize: 1439 });
+	expect(box.size()).toEqual({ w: 2559, h: 1439 });
+	env.window.innerWidth = 1279;
+	expect(box.size()).toEqual({ w: 2558, h: 1440 });
+	env.window.innerWidth = 1280;
+	env.window.devicePixelRatio = 1;
+	expect(box.size()).toEqual({ w: 1280, h: 720 });
+	env.window.devicePixelRatio = 2;
+	observer.fire({ inlineSize: 2560, blockSize: 1500 });
+	expect(box.size()).toEqual({ w: 2560, h: 1440 });
 	expect(changes).toBe(2);
 	box.dispose();
 	expect(observer.disconnected).toBe(true);
@@ -108,4 +107,14 @@ test('observations and window changes settle once and disposal cancels a send', 
 	await Bun.sleep(300);
 	expect(resize.sent).toHaveLength(3);
 	expect(observer.disconnected).toBe(true);
+});
+
+test('repeated hellos ask nothing, a new connection asks again', () => {
+	const r = start('device');
+	expect(r.sent).toEqual(['sz,1280,720']);
+	r.setup({ scale: 1.5 });
+	expect(r.sent).toHaveLength(1);
+	r.reopened();
+	expect(r.sent).toEqual(['sz,1280,720', 'sz,1280,720']);
+	r.dispose();
 });

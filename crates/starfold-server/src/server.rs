@@ -1817,7 +1817,10 @@ fn handle_text(s: &AppState, c: &Arc<Client>, t: &str, rtts: &mut std::collectio
                     s.hub.width.load(Ordering::Relaxed),
                     s.hub.height.load(Ordering::Relaxed),
                 );
-                *s.hub.resize_req.lock() = (want != current).then_some(want);
+                let mut req = s.hub.resize_req.lock();
+                // A request stays until its size is up: `current` is then the size before it.
+                *req = (want != current || req.is_some()).then_some(want);
+                drop(req);
                 s.hub.wake();
             }
         }
@@ -2069,6 +2072,23 @@ mod tests {
         assert!(input >= 10, "{input} input events");
         assert_eq!(mic, 3, "the mi command and two binary packets");
         assert!(resized);
+    }
+
+    #[test]
+    fn a_request_for_the_old_size_while_another_is_applied_is_kept() {
+        let hub = Hub::new();
+        hub.width.store(1280, Ordering::Relaxed);
+        hub.height.store(800, Ordering::Relaxed);
+        *hub.resize_max.lock() = Some((2560, 1600));
+        let s = app(&hub, false, None);
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let c = hub.add_client(tx);
+        let mut rtts = Default::default();
+        handle_text(&s, &c, "sz,1280,800", &mut rtts);
+        assert_eq!(*hub.resize_req.lock(), None, "it has that size");
+        handle_text(&s, &c, "sz,1600,900", &mut rtts);
+        handle_text(&s, &c, "sz,1280,800", &mut rtts);
+        assert_eq!(*hub.resize_req.lock(), Some((1280, 800)));
     }
 
     #[test]

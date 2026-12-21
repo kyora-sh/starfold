@@ -28,16 +28,14 @@ export function createResize(
 
 	function send() {
 		if (!scale) return;
-		const s = numeric > 0 ? numeric : scale;
-		const { w, h } =
-			override === 'device'
-				? box.size()
-				: {
-						w: Math.round(window.innerWidth * s),
-						h: Math.round(window.innerHeight * s),
-					};
+		const device = override === 'device';
+		const port = device ? box.size() : viewport();
+		if (!port.w || !port.h) return;
+		const s = device ? 1 : numeric > 0 ? numeric : scale;
+		const w = Math.round(port.w * s);
+		const h = Math.round(port.h * s);
 		const key = `${w},${h}`;
-		if (!w || !h || key === last) return;
+		if (key === last) return;
 		last = key;
 		app.send(cmd.resize(w, h));
 	}
@@ -49,6 +47,12 @@ export function createResize(
 		scale = next;
 		if (!scale) last = '';
 		else send();
+	}
+
+	/** A new connection: what was asked on the last one, or between them, may be lost. */
+	function reopened() {
+		last = '';
+		send();
 	}
 
 	function report() {
@@ -92,5 +96,5 @@ export function createResize(
 	}
 
 	window.addEventListener('resize', schedule);
-	return { setup, size: box.size, changed, dispose };
+	return { setup, reopened, size: box.size, changed, dispose };
 }

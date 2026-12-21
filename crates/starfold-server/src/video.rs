@@ -1808,7 +1808,7 @@ pub fn spawn(
             }
             drop(cap);
             drop(engine);
-            let req = hub.resize_req.lock().take();
+            let req = *hub.resize_req.lock();
             if let (Some(s), Some((w, h))) = (screen.as_mut(), req) {
                 if let Err(e) = s.resize(w, h) {
                     log::warn!("resize to {w}x{h} failed: {e}");
@@ -1821,6 +1821,11 @@ pub fn spawn(
                     std::process::exit(1);
                 }
             };
+            // A newer request, made while this one was applied, is next.
+            let mut now = hub.resize_req.lock();
+            if *now == req {
+                *now = None;
+            }
         })
         .unwrap();
     Ok(())

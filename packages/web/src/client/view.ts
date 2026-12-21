@@ -14,54 +14,64 @@ export interface Size {
  */
 const EPS = 1e-6;
 
-/** The size of `el` in whole device pixels: measured where the browser can (not in Safari), else worked out from `css`. */
+/**
+ * The content size of `el` in whole device pixels: measured where the browser can (not in
+ * Safari), else worked out. `css` is its size in rounded CSS pixels: a measurement counts only
+ * while that and the pixel ratio are what they were then, and never beyond it.
+ */
 export function deviceBox(
 	el: HTMLElement,
 	css: () => Size,
 	onChange: () => void
 ) {
-	let observed: ResizeObserverSize | undefined;
-	let observer: ResizeObserver | undefined;
-	if (
-		typeof ResizeObserver !== 'undefined' &&
+	const exact =
 		typeof ResizeObserverEntry !== 'undefined' &&
-		'devicePixelContentBoxSize' in ResizeObserverEntry.prototype
-	) {
-		observer = new ResizeObserver((entries) => {
-			observed = entries[entries.length - 1].devicePixelContentBoxSize[0];
-			onChange();
-		});
-		observer.observe(el, { box: 'device-pixel-content-box' });
-	}
+		'devicePixelContentBoxSize' in ResizeObserverEntry.prototype;
+	let seen: { css: Size; dpr: number; box: Size } | undefined;
+	const observer = new ResizeObserver((entries) => {
+		const e = entries[entries.length - 1];
+		const dpr = window.devicePixelRatio || 1;
+		const [d] = exact ? e.devicePixelContentBoxSize : [];
+		const box = d
+			? { w: d.inlineSize, h: d.blockSize }
+			: whole({ w: e.contentRect.width, h: e.contentRect.height }, dpr);
+		seen = { css: css(), dpr, box };
+		onChange();
+	});
+	observer.observe(el, exact ? { box: 'device-pixel-content-box' } : undefined);
 
-	// allow for rounded CSS pixels, but ignore stale measurements and padding
 	function size(): Size {
 		const port = css();
 		const dpr = window.devicePixelRatio || 1;
-		const w = port.w * dpr;
-		const h = port.h * dpr;
-		const tolerance = Math.max(1, dpr);
 		if (
-			observed &&
-			w &&
-			h &&
-			Math.abs(observed.inlineSize - w) <= tolerance &&
-			Math.abs(observed.blockSize - h) <= tolerance
+			seen &&
+			seen.dpr === dpr &&
+			seen.css.w === port.w &&
+			seen.css.h === port.h &&
+			seen.box.w <= (port.w + 1) * dpr &&
+			seen.box.h <= (port.h + 1) * dpr
 		)
-			return { w: observed.inlineSize, h: observed.blockSize };
-		return { w: Math.floor(w + EPS), h: Math.floor(h + EPS) };
+			return seen.box;
+		return whole(port, dpr);
 	}
 
-	return { size, dispose: () => observer?.disconnect() };
+	return { size, dispose: () => observer.disconnect() };
 }
 
-/** Smaller than the viewport by no more than a server's rounding: widths to 8, heights to 2. */
+const whole = (css: Size, dpr: number): Size => ({
+	w: Math.floor(css.w * dpr * (1 + EPS)),
+	h: Math.floor(css.h * dpr * (1 + EPS)),
+});
+
+/**
+ * The desktop is what a server makes of the viewport's size, on the side that limits the fit:
+ * widths are rounded down to a multiple of 8, heights to an even number.
+ */
 export function fitsOneToOne(desk: Size, dev: Size): boolean {
-	return (
-		dev.w >= desk.w &&
-		dev.h >= desk.h &&
-		(dev.w < desk.w + 8 || dev.h < desk.h + 2)
-	);
+	if (dev.w < desk.w || dev.h < desk.h) return false;
+	return dev.w * desk.h <= dev.h * desk.w
+		? dev.w - (dev.w % 8) === desk.w
+		: dev.h - (dev.h % 2) === desk.h;
 }
 
 /**

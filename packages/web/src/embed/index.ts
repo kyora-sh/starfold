@@ -94,7 +94,7 @@ export interface MountOptions {
 	 */
 	resize?: 'device';
 	/**
-	 * The container's size in device pixels: soon after mount, then 250 ms after the last change
+	 * The container's size in device pixels: 250 ms after mount, then 250 ms after the last change
 	 * of size or pixel ratio. For a host that resizes the desktop itself.
 	 */
 	onViewport?(viewport: Viewport): void;
@@ -269,8 +269,10 @@ export function mount(
 		onStatus: options.onStatus,
 		onReconnect: options.onReconnect,
 		reconnect,
-		opened: () => updateVisibility(true),
-		closed: () => resize.setup(undefined),
+		opened: () => {
+			updateVisibility(true);
+			resize.reopened();
+		},
 	});
 	const viewport = () => ({
 		w: container.clientWidth,

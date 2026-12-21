@@ -23,6 +23,15 @@ describe('fitHeight', () => {
 			}
 	});
 
+	test('slack beyond the rounding on the side that limits the fit is no 1:1', () => {
+		for (const [w, h, tall] of [
+			[1927, 1082, 1082],
+			[1928, 1700, 1084],
+			[1919, 1081, 1079],
+		])
+			expect(fitHeight(desk, { w, h }, 1, 1, true, { w, h })).toBe(tall);
+	});
+
 	test('all other fits still use the CSS size, even if the device box differs', () => {
 		for (const [w, h, dpr, q] of [
 			[1928, 1082, 1, 1],
