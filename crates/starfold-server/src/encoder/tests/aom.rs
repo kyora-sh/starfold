@@ -447,6 +447,32 @@ fn stored_screen_hash_cost_at_1080p() {
     );
 }
 
+/// Whether the AV1 frame in `unit` has allow_intrabc set, which libaom clears when no block uses
+/// intra block copy.
+fn copies_blocks(unit: &[u8]) -> bool {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let mut child = Command::new("ffmpeg")
+        .args(["-hide_banner", "-f", "obu", "-i", "-", "-c", "copy"])
+        .args(["-bsf:v", "trace_headers", "-f", "null", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("starting ffmpeg");
+    let mut input = child.stdin.take().unwrap();
+    let data = unit.to_vec();
+    let writer = std::thread::spawn(move || input.write_all(&data));
+    let done = child.wait_with_output().unwrap();
+    writer.join().unwrap().unwrap();
+    let trace = String::from_utf8_lossy(&done.stderr);
+    let bit = trace
+        .lines()
+        .find(|l| l.contains(" allow_intrabc "))
+        .unwrap_or_else(|| panic!("no allow_intrabc in the frame's header: {trace}"));
+    bit.trim_end().ends_with("= 1")
+}
+
 /// libaom's reference is the picture an independent decoder shows, at every thread count. The
 /// keyframe's tiles are six superblocks wide, the least that lets a tile's right half copy its
 /// left one (intra block copy), and the next picture, one pixel to the right, predicts from
@@ -469,11 +495,6 @@ fn a_decoder_agrees_after_an_intra_block_copy_keyframe_at_any_thread_count() {
         for row in pic.y.chunks_exact_mut(width) {
             row.copy_within(..320, 320);
         }
-        let mut without = Aom::new(&cfg).unwrap();
-        without.intra_block_copy(false).unwrap();
-        let without = without
-            .encode(&pic.view(), EncodeOptions::default())
-            .unwrap();
         let (mut stream, mut references) = (Vec::new(), Vec::new());
         for frame in 0..3 {
             let aus = enc
@@ -488,7 +509,7 @@ fn a_decoder_agrees_after_an_intra_block_copy_keyframe_at_any_thread_count() {
             assert_eq!(aus.len(), 1);
             assert_eq!(aus[0].keyframe, frame == 0);
             assert!(
-                frame > 0 || aus[0].data.len() < without[0].data.len(),
+                frame > 0 || copies_blocks(&aus[0].data),
                 "the keyframe copies nothing"
             );
             stream.extend_from_slice(&aus[0].data);

@@ -468,15 +468,6 @@ impl Aom {
         Ok(out)
     }
 
-    /// Turns intra block copy on or off, before the first frame.
-    #[cfg(test)]
-    pub(super) fn intra_block_copy(&mut self, on: bool) -> Result<(), EncodeError> {
-        self.control(
-            ffi::aome_enc_control_id_AV1E_SET_ENABLE_INTRABC,
-            on as c_int,
-        )
-    }
-
     /// Its rate control as applied: target kbit/s, lowest quantizer, frame duration (ms).
     #[cfg(test)]
     pub(super) fn rate_state(&self) -> (u32, u32, u64) {

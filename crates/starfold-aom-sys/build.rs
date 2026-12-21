@@ -177,7 +177,8 @@ fn patched(src: &Path, out: &Path) -> PathBuf {
     copy
 }
 
-/// Copies `from` without its git metadata and what Cargo.toml's `exclude` leaves out whole.
+/// Copies `from` without its git metadata, what Cargo.toml's `exclude` leaves out whole and links
+/// to directories: libaom has none, and one of the user's own may lead back to the copy.
 fn copy_dir(from: &Path, to: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(to)?;
     for entry in std::fs::read_dir(from)? {
@@ -190,9 +191,9 @@ fn copy_dir(from: &Path, to: &Path) -> std::io::Result<()> {
             continue;
         }
         let (path, to) = (entry.path(), to.join(&name));
-        if path.is_dir() {
+        if entry.file_type()?.is_dir() {
             copy_dir(&path, &to)?;
-        } else {
+        } else if path.is_file() {
             std::fs::copy(&path, &to)?;
         }
     }

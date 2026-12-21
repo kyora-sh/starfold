@@ -15,6 +15,9 @@ pub fn apply(root: &Path, diff: &str) -> Result<(), String> {
     let mut files = 0;
     while let Some(line) = lines.next() {
         if !line.starts_with("--- a/") {
+            if ["--- ", "+++ ", "@@ "].iter().any(|h| line.starts_with(h)) {
+                return Err(format!("{line:?} belongs to no file of libaom's"));
+            }
             continue;
         }
         let name = lines
@@ -82,13 +85,15 @@ pub fn apply(root: &Path, diff: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// `@@ -start,removed +start,added @@` as (lines before the hunk, removed, added).
+/// `@@ -start,removed +start,added @@` as (lines before the hunk, removed, added). A hunk without
+/// old lines is refused: its start would be the line before it, and nothing would check its place.
 fn hunk(header: &str) -> Option<(usize, usize, usize)> {
     let mut parts = header.split(' ').skip(1);
     let (start, removed) = parts.next()?.strip_prefix('-')?.split_once(',')?;
     let (_, added) = parts.next()?.strip_prefix('+')?.split_once(',')?;
     let start = start.parse::<usize>().ok()?.checked_sub(1)?;
-    Some((start, removed.parse().ok()?, added.parse().ok()?))
+    let removed = removed.parse().ok().filter(|&n| n > 0)?;
+    Some((start, removed, added.parse().ok()?))
 }
 
 #[cfg(test)]
@@ -133,6 +138,22 @@ mod tests {
         assert!(r.is_err());
         assert_eq!(after, text);
         assert!(on("empty", text, "why\n").0.is_err());
+    }
+
+    #[test]
+    fn refuses_new_files_and_hunks_without_old_lines() {
+        let text = "one\ntwo\nthree\nfour\n";
+        let new = "--- /dev/null\n+++ b/g.c\n@@ -0,0 +1,1 @@\n+one\n";
+        let bare = "--- a/f.c\n+++ b/f.c\n@@ -2,0 +3,1 @@\n+2.5\n";
+        for (name, diff) in [
+            ("new", format!("{new}{DIFF}")),
+            ("bare", bare.into()),
+            ("stray", format!("@@ -1,1 +1,1 @@\n{DIFF}")),
+        ] {
+            let (r, after) = on(name, text, &diff);
+            assert!(r.is_err(), "{name}");
+            assert_eq!(after, text);
+        }
     }
 
     #[test]
