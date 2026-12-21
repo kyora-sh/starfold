@@ -158,7 +158,7 @@ const fn hardware(name: &'static str, built: bool, qp: Qp) -> Encoder {
 }
 
 /// The flags whose meaning depends on the encoder.
-pub const FLAGS: [&str; 3] = ["preset", "crf", "paintover-crf"];
+pub const FLAGS: [&str; 4] = ["preset", "crf", "paintover-crf", "scroll-hints"];
 
 fn built() -> impl Iterator<Item = &'static Encoder> {
     ENCODERS.iter().filter(|e| e.built)
@@ -215,6 +215,7 @@ fn meaning(e: &Encoder, flag: &str) -> Option<&'static str> {
     match flag {
         "preset" => e.preset,
         "crf" => e.crf,
+        "scroll-hints" if e.name == "libaom" => Some("vertical scroll hints"),
         "paintover-crf" => e
             .paintover_crf
             .then_some(match (e.hardware, e.uncapped_only) {
@@ -374,6 +375,20 @@ mod tests {
         for name in hw {
             assert!(e.contains(name), "{e}");
         }
+    }
+
+    #[test]
+    fn only_libaom_reads_scroll_hints() {
+        assert!(FLAGS.contains(&"scroll-hints"));
+        for e in ENCODERS {
+            for uncapped in [false, true] {
+                assert_eq!(reads(e.name, "scroll-hints", uncapped), e.name == "libaom");
+            }
+        }
+        assert_eq!(
+            readers("scroll-hints").len(),
+            usize::from(cfg!(feature = "libaom"))
+        );
     }
 
     #[test]

@@ -44,9 +44,10 @@ pub fn check_layout() -> Result<(), String> {
         size_of::<aom_svc_params_t>(),
         size_of::<aom_svc_ref_frame_config_t>(),
         size_of::<aom_active_map_t>(),
+        size_of::<aom_scroll_hints_t>(),
         size_of::<aom_rational_t>(),
     ];
-    let mut c = [0usize; 20];
+    let mut c = [0usize; 21];
     let n = unsafe { starfold_aom_layout(c.as_mut_ptr(), c.len()) };
     if n != rust.len() || c != rust {
         return Err(format!(

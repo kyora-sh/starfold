@@ -1,0 +1,175 @@
+use super::super::scroll::Scroll;
+use super::Picture;
+
+fn picture(w: usize, h: usize) -> Picture {
+    let mut p = Picture::new(w, h);
+    p.video(0);
+    p
+}
+
+fn shift(old: &Picture, dy: usize, width: usize, height: usize) -> Picture {
+    let mut next = old.clone();
+    for y in 0..height {
+        let start = y * old.w;
+        let src = start + dy * old.w;
+        next.y[start..start + width].copy_from_slice(&old.y[src..src + width]);
+    }
+    next
+}
+
+fn hints(old: &Picture, next: &Picture) -> Option<Vec<i16>> {
+    let cols = old.w.div_ceil(16);
+    let mut still = vec![1; cols * old.h.div_ceil(16)];
+    for (y, (a, b)) in old.y.chunks(old.w).zip(next.y.chunks(next.w)).enumerate() {
+        for (x, (a, b)) in a.chunks(16).zip(b.chunks(16)).enumerate() {
+            if a != b {
+                still[y / 16 * cols + x] = 0;
+            }
+        }
+    }
+    let mut scroll = Scroll::new(old.w, old.h).unwrap();
+    scroll.detect(&old.view(), None, false);
+    scroll
+        .detect(&next.view(), Some(&still), true)
+        .map(<[i16]>::to_vec)
+}
+
+#[test]
+fn row_scrolls() {
+    let (w, h) = (640, 1080);
+    for (dy, width, repeat) in [(37, 320, false), (504, w, false), (504, w, true)] {
+        let mut old = picture(w, h);
+        if repeat {
+            old.y.copy_within(..(h - 714) * w, 714 * w);
+        }
+        let next = shift(&old, dy, width, h - dy);
+        for (i, hint) in hints(&old, &next).unwrap().into_iter().enumerate() {
+            let inside = i % (w / 16) * 16 < width && (i / (w / 16) + 1) * 16 <= h - dy;
+            assert_eq!(
+                hint,
+                if inside { dy as i16 } else { 0 },
+                "{dy} {repeat} {i}"
+            );
+        }
+    }
+}
+
+#[test]
+fn row_tie_follows_neighbor() {
+    let mut old = picture(256, 320);
+    for y in 64..128 {
+        old.y.copy_within(y * 256..y * 256 + 128, (y + 128) * 256);
+    }
+    let next = shift(&old, 64, 256, 64);
+    assert!(hints(&old, &next).unwrap()[..4 * 16]
+        .iter()
+        .all(|&d| d == 64));
+}
+
+#[test]
+fn row_gaps() {
+    let mut old = picture(256, 192);
+    for y in 64..112 {
+        if y < 80 {
+            old.y[y * 256..(y + 1) * 256].fill(200);
+        } else {
+            old.y.copy_within(0..256, y * 256);
+        }
+    }
+    let mut next = shift(&old, 32, 256, 160);
+    next.y[8 * 256] ^= 1;
+    next.y[16] ^= 1;
+    assert!(hints(&old, &next).unwrap()[..4 * 16]
+        .iter()
+        .all(|&d| d == 32));
+}
+
+#[test]
+fn fill_gaps_but_leave_static_cells_and_the_edge_alone() {
+    let (w, h) = (256, 192);
+    let mut old = picture(w, h);
+    for y in 0..h {
+        if y < 64 {
+            old.y[y * w + 64..y * w + 96].fill(240);
+        }
+        old.y.copy_within(192..224, y * w + 192);
+    }
+    let mut next = shift(&old, 32, w, h - 32);
+    for y in 0..16 {
+        let src = (y + 16) * w;
+        next.y[y * w..y * w + 16].copy_from_slice(&old.y[src..src + 16]);
+    }
+    next.y[(h - 16) * w] ^= 1;
+    let map = hints(&old, &next).unwrap();
+    assert_eq!(
+        (map[0], map[1], map[4], map[15], map[11 * 16]),
+        (32, 32, 0, 32, 0)
+    );
+}
+
+#[test]
+fn fill_uses_each_panes_own_scroll() {
+    let (w, h) = (304, 192);
+    let mut old = picture(w, h);
+    for y in 0..80 {
+        for x in [64, 192] {
+            old.y[y * w + x..y * w + x + 32].fill(240);
+        }
+    }
+    let mut next = shift(&old, 32, 128, h - 32);
+    for y in 0..h - 48 {
+        let src = (y + 48) * w;
+        next.y[y * w + 128..(y + 1) * w].copy_from_slice(&old.y[src + 128..src + w]);
+    }
+    let map = hints(&old, &next).unwrap();
+    for (c, &hint) in map[..w / 16].iter().enumerate() {
+        let dy = match c {
+            4 | 5 | 12 | 13 => 0,
+            0..=7 => 32,
+            _ => 48,
+        };
+        assert_eq!(hint, dy, "{c}");
+    }
+}
+
+#[test]
+fn small_changes_and_too_few_votes() {
+    let old = picture(384, 192);
+    for (w, h) in [(0, 0), (32, 32), (384, 32), (112, 128)] {
+        assert!(hints(&old, &shift(&old, 37, w, h)).is_none());
+    }
+    for height in [23, 24] {
+        let mut next = old.clone();
+        next.video(1);
+        next.y[..height * 384].copy_from_slice(&old.y[37 * 384..(37 + height) * 384]);
+        assert_eq!(hints(&old, &next).is_some(), height == 24);
+    }
+}
+
+#[test]
+fn uninformative_rows_do_not_vote() {
+    for flat in [false, true] {
+        let mut old = picture(256, 192);
+        for y in 0..192 {
+            if flat {
+                old.y[y * 256..(y + 1) * 256].fill(y as u8);
+            } else {
+                let start = (y % 32) * 256;
+                old.y.copy_within(start..start + 256, y * 256);
+            }
+        }
+        assert!(hints(&old, &shift(&old, 37, 256, 144)).is_none());
+    }
+}
+
+#[test]
+fn diagonal_drag_is_not_a_scroll() {
+    let old = picture(384, 192);
+    let mut next = old.clone();
+    for y in 0..144 {
+        let dst = (y + 20) * 384 + 52;
+        let src = (y + 16) * 384 + 32;
+        next.y[dst..dst + 224].copy_from_slice(&old.y[src..src + 224]);
+    }
+    assert!(hints(&old, &next).is_none());
+}

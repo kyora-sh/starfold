@@ -4,9 +4,7 @@
 #[cfg(feature = "libaom")]
 mod aom;
 #[cfg(feature = "libaom")]
-pub use aom::set_stored_screens;
-#[cfg(feature = "libaom")]
-pub use aom::threads as aom_threads;
+pub use aom::{set_scroll_hints, set_stored_screens, threads as aom_threads};
 #[cfg_attr(
     not(any(feature = "libaom", feature = "svt-av1", target_os = "linux", windows)),
     allow(dead_code)
@@ -38,6 +36,8 @@ mod nvenc;
 mod qsv;
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub use qsv::{helper_main, HELPER_FLAG};
+#[cfg(feature = "libaom")]
+mod scroll;
 #[cfg(any(feature = "libaom", feature = "x264"))]
 pub(crate) mod sharpness;
 #[cfg(feature = "svt-av1")]
