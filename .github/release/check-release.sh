@@ -20,7 +20,7 @@
 #     requires exactly starfold==<version> under its client extra;
 #   - the starfold npm tarball is the client alone (no bin, dependencies or optionalDependencies), and
 #     @starfold/server's depends on exactly starfold@<version> and the four server packages at it;
-#   - the x264 source files match third_party/x264's SHA256SUMS;
+#   - the x264 source files match a fresh staging from both manifests;
 #   - the tag has no GitHub release yet (GH, default gh, is asked; RELEASE_LOOKUP=0, for a dry run
 #     that builds a version already released, skips this one). With RELEASE_RESUME=1 (a re-run of
 #     the release job) an existing release passes, and publish.sh completes and verifies it.
@@ -160,12 +160,15 @@ if name != "@starfold/server" or deps != {"starfold": version} or optional != wa
     sys.exit(f"{name}: dependencies {deps}, optionalDependencies {optional}; expected {{starfold: {version}}}, {want}")
 ' "$v" "${servers[@]}" || fail "$wrapper doesn't pin starfold and the four server packages at $v"
 
-while read -r sum name; do
-	case $name in vcpkg-*) continue ;; esac
-	[ -f "$dist/x264-source/$name" ] || continue
-	[ "$sum" = "$(sha256sum "$dist/x264-source/$name" | cut -d' ' -f1)" ] ||
-		fail "x264-source/$name doesn't match third_party/x264/SHA256SUMS"
-done <"$root/third_party/x264/SHA256SUMS"
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+mkdir "$work/port"
+tar -xzf "$dist/x264-source"/*-vcpkg-port.tar.gz -C "$work/port"
+[ "$(links "$work/port")" = 0 ] || fail "x264 port holds a symbolic link"
+"$root/third_party/x264/build.sh" --vcpkg-port "$work/expected/vcpkg-port"
+diff -qr "$work/expected" "$work/port" || fail "archive differs from the generated vcpkg port"
+"$here/stage-x264-source.sh" "$work/x264-source"
+diff -qr "$work/x264-source" "$dist/x264-source" || fail "x264 source differs from third_party/x264"
 
 if [ "${RELEASE_LOOKUP:-1}" = 1 ]; then
 	"$here/release-lookup.sh" "$tag"

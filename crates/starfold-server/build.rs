@@ -156,11 +156,16 @@ fn unix_libs(target: &str) -> X264 {
 /// With STARFOLD_X264_LIB set to a static `libx264.a`, x264 is linked from exactly that file,
 /// not looked up by name, and its headers come from the `include` directory beside its `lib`
 /// directory. The archive's resolved path is written to OUT_DIR/x264-linked, so a release build
-/// can check the archive it linked against the one it attaches the source of. Unset, nothing
-/// changes; set to anything but an existing file, the build fails.
+/// can check the archive it linked against the one it attaches the source of.
 fn x264_archive() -> Option<Vec<std::path::PathBuf>> {
     println!("cargo:rerun-if-env-changed=STARFOLD_X264_LIB");
-    let lib = std::env::var_os("STARFOLD_X264_LIB")?;
+    let marker = std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap()).join("x264-linked");
+    let Some(lib) = std::env::var_os("STARFOLD_X264_LIB") else {
+        if let Err(e) = std::fs::remove_file(&marker) {
+            assert_eq!(e.kind(), std::io::ErrorKind::NotFound, "{e}");
+        }
+        return None;
+    };
     let lib = std::path::Path::new(&lib)
         .canonicalize()
         .unwrap_or_else(|e| panic!("STARFOLD_X264_LIB={lib:?}: {e}"));
@@ -171,8 +176,10 @@ fn x264_archive() -> Option<Vec<std::path::PathBuf>> {
     );
     println!("cargo:rerun-if-changed={}", lib.display());
     println!("cargo:rustc-link-arg={}", lib.display());
-    let out = std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap());
-    std::fs::write(out.join("x264-linked"), lib.to_string_lossy().as_bytes()).unwrap();
+    if std::env::var("CARGO_CFG_TARGET_OS").unwrap() == "linux" {
+        println!("cargo:rustc-link-arg=-lm");
+    }
+    std::fs::write(marker, lib.to_string_lossy().as_bytes()).unwrap();
     let include = lib
         .parent()
         .and_then(|dir| dir.parent())

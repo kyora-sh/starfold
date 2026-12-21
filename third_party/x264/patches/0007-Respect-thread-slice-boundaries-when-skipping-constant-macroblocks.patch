@@ -1,0 +1,29 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Elia <83713217+eliahilse@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 11:07:00 +0100
+Subject: [PATCH 7/8] Respect thread slice boundaries when skipping constant
+ macroblocks
+
+The row above a thread slice is unavailable. Test the slice start as
+common/macroblock.c does so we never read a slice table entry another
+thread may be writing. The encoded stream is unchanged.
+---
+ encoder/encoder.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/encoder/encoder.c b/encoder/encoder.c
+index 07c72d5..8a9a8de 100644
+--- a/encoder/encoder.c
++++ b/encoder/encoder.c
+@@ -2775,7 +2775,7 @@ static int macroblock_skip_constant( x264_t *h, int mb_x, int mb_y )
+      * with a zero vector (x264_mb_predict_mv_pskip); a median that comes to zero takes the full
+      * path. */
+     int zero = h->mb.slice_table[mb_xy - 1] != first
+-            || mb_y == 0 || h->mb.slice_table[mb_xy - h->mb.i_mb_stride] != first;
++            || mb_y == h->i_threadslice_start || h->mb.slice_table[mb_xy - h->mb.i_mb_stride] != first;
+     if( !zero )
+         zero = !( h->mb.ref[0][b8_xy - 1] | M32( h->mb.mv[0][b4_xy - 1] ) )
+             || !( h->mb.ref[0][b8_xy - s8x8] | M32( h->mb.mv[0][b4_xy - s4x4] ) );
+-- 
+2.39.5
+

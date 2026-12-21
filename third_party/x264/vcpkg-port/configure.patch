@@ -1,5 +1,5 @@
 diff --git a/configure b/configure
-index 5116bb97..e4ff41cc 100755
+index dec24d8f..faa57a4b 100755
 --- a/configure
 +++ b/configure
 @@ -1,4 +1,7 @@

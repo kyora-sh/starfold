@@ -107,5 +107,5 @@ the binary, `LICENSE` (starfold's MIT licence), this file and `README.md`, and i
   PulseAudio's client library are the system's shared libraries and are not part of the binary.
 - **x264** (`starfold-x264-<version>-<platform>`), distributed under GPL-2.0-or-later as a combined
   work: all of the above plus x264 (GPL-2.0-or-later; `COPYING`, and `X264-SOURCE.txt` for where
-  its source is). On Linux x264 is the system's shared library, `libx264.so.164`; on macOS and
-  Windows it is linked in.
+  its source is). On every platform the release statically links x264 r3222 modified to
+  avoid work on unchanged macroblocks.

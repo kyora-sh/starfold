@@ -6,6 +6,7 @@
 #
 # readelf runs with LC_ALL=C, and an (RPATH) or (RUNPATH) line whose value this script can't read
 # fails rather than being skipped.
+# A NEEDED libx264 fails as well: the release links its own x264 statically.
 set -euo pipefail
 readelf=${1:?usage: check-rpath.sh <readelf> <binary> <multiarch>}
 bin=$2 multiarch=$3
@@ -16,6 +17,9 @@ refuse() {
 	echo "::error::$bin: $*"
 	bad=1
 }
+if grep -E '\(NEEDED\).*libx264' <<<"$dynamic"; then
+	refuse "depends on shared x264"
+fi
 while IFS= read -r line; do
 	if ! grep -q -E '\((RPATH|RUNPATH)\) +Library r(un)?path: \[.*\]$' <<<"$line"; then
 		refuse "an rpath line this check can't read: '$line'"
