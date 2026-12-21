@@ -4998,3 +4998,54 @@ fn a_pause_does_not_leave_the_next_frames_budgeted_for_the_trickle_before_it() {
     assert!(seen.iter().all(|&f| f == 30), "{seen:?}");
     assert!(seen.iter().all(|&f| spend(30.0, f) <= 1.0));
 }
+
+#[derive(Default)]
+struct FakeCapturer {
+    queued_change: bool,
+    rebuild: bool,
+    pumps: usize,
+}
+
+impl CaptureEvents for FakeCapturer {
+    fn needs_rebuild(&self) -> bool {
+        self.rebuild
+    }
+
+    fn pump(&mut self) -> Result<(), String> {
+        self.pumps += 1;
+        self.rebuild |= std::mem::take(&mut self.queued_change);
+        Ok(())
+    }
+}
+
+const OLD: (u32, u32) = (W, H);
+
+fn request_published_size() -> Arc<Hub> {
+    let hub = Hub::new();
+    hub.width.store(OLD.0, Ordering::Relaxed);
+    hub.height.store(OLD.1, Ordering::Relaxed);
+    *hub.resize_req.lock() = Some(OLD);
+    hub
+}
+
+#[test]
+fn a_queued_display_change_keeps_the_request_for_the_old_size() {
+    let hub = request_published_size();
+    let mut cap = FakeCapturer {
+        queued_change: true,
+        ..Default::default()
+    };
+    assert_eq!(pump_and_check_restart(&mut cap, &hub), Ok(true));
+    assert_eq!(cap.pumps, 1);
+    assert_eq!(hub.resize_req.lock().take(), Some(OLD));
+    assert_eq!(hub.resize_req.lock().take(), None);
+}
+
+#[test]
+fn an_unchanged_display_clears_the_request_for_its_size_without_a_restart() {
+    let hub = request_published_size();
+    let mut cap = FakeCapturer::default();
+    assert_eq!(pump_and_check_restart(&mut cap, &hub), Ok(false));
+    assert_eq!(cap.pumps, 1);
+    assert_eq!(hub.resize_req.lock().take(), None);
+}

@@ -317,7 +317,10 @@ function onText(s: string) {
 		} else mediaOnWs();
 		return;
 	}
-	if (m.t === 'hello') onHello(m);
+	if (m.t === 'hello') {
+		onHello(m);
+		return post({ ...m, conn });
+	}
 	post(m);
 }
 
@@ -815,6 +818,9 @@ self.addEventListener('message', (e: MessageEvent<ToWorker>) => {
 			break;
 		case 'send':
 			send(m.d);
+			break;
+		case 'resize':
+			if (m.conn === conn && proto !== 0) send(cmd.resize(m.w, m.h));
 			break;
 		case 'sendBin':
 			if (ws && ws.readyState === WebSocket.OPEN && sendable(m.d.byteLength))

@@ -163,7 +163,7 @@ function main() {
 				video.layout();
 				files.setup(m.files);
 				mic.setup(!!m.mic && !app.readOnly);
-				resize.setup(m.resize);
+				resize.setup(m.resize, m.conn);
 				statusEl.style.display = 'none';
 				break;
 			case 'codec':
@@ -181,6 +181,7 @@ function main() {
 				break;
 			case 'status':
 				if (m.s === 'closed') {
+					resize.setup(undefined);
 					mic.stop();
 					statusEl.style.display = '';
 					statusEl.textContent = 'Reconnecting…';
