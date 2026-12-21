@@ -59,13 +59,21 @@ pub fn apply(root: &Path, diff: &str) -> Result<(), String> {
                 removed -= takes;
                 added -= puts;
             }
+            if let Some(line) = lines.peek() {
+                if !line.starts_with("@@ ") && !line.starts_with("--- a/") {
+                    return Err(format!("{name}: {line:?} follows the end of {header:?}"));
+                }
+            }
             hunks += 1;
         }
         if hunks == 0 {
             return Err(format!("{name}: no hunks"));
         }
         new.extend(&old[at..]);
-        std::fs::write(&path, new.join("\n") + "\n").map_err(|e| format!("{name}: {e}"))?;
+        // The copy keeps the source's permissions, which may be read-only.
+        std::fs::remove_file(&path)
+            .and_then(|()| std::fs::write(&path, new.join("\n") + "\n"))
+            .map_err(|e| format!("{name}: {e}"))?;
         files += 1;
     }
     if files == 0 {
@@ -118,9 +126,12 @@ mod tests {
     }
 
     #[test]
-    fn refuses_a_truncated_or_empty_patch() {
+    fn refuses_a_truncated_miscounted_or_empty_patch() {
         let text = "one\ntwo\nthree\nfour\n";
         assert!(on("cut", text, DIFF.trim_end_matches(" four\n")).0.is_err());
+        let (r, after) = on("low", text, &DIFF.replace("-2,3 +2,4", "-2,1 +2,1"));
+        assert!(r.is_err());
+        assert_eq!(after, text);
         assert!(on("empty", text, "why\n").0.is_err());
     }
 

@@ -456,19 +456,24 @@ fn a_decoder_agrees_after_an_intra_block_copy_keyframe_at_any_thread_count() {
     if without_ffmpeg("a_decoder_agrees_after_an_intra_block_copy_keyframe_at_any_thread_count") {
         return;
     }
-    const HEIGHT: usize = 16;
+    const HEIGHT: usize = 128;
     let mut drifted = Vec::new();
     for (threads, tiles) in [(1, 2), (2, 2), (3, 2), (4, 4), (8, 8)] {
         let width = 320 * tiles + 2;
-        let mut enc = Aom::new(&EncoderConfig {
+        let cfg = EncoderConfig {
             threads,
-            ..config(Backend::Libaom, width as u32, HEIGHT as u32, 100)
-        })
-        .unwrap();
+            ..config(Backend::Libaom, width as u32, HEIGHT as u32, 1000)
+        };
+        let mut enc = Aom::new(&cfg).unwrap();
         let mut pic = Picture::new(width, HEIGHT);
         for row in pic.y.chunks_exact_mut(width) {
             row.copy_within(..320, 320);
         }
+        let mut without = Aom::new(&cfg).unwrap();
+        without.intra_block_copy(false).unwrap();
+        let without = without
+            .encode(&pic.view(), EncodeOptions::default())
+            .unwrap();
         let (mut stream, mut references) = (Vec::new(), Vec::new());
         for frame in 0..3 {
             let aus = enc
@@ -482,6 +487,10 @@ fn a_decoder_agrees_after_an_intra_block_copy_keyframe_at_any_thread_count() {
                 .unwrap();
             assert_eq!(aus.len(), 1);
             assert_eq!(aus[0].keyframe, frame == 0);
+            assert!(
+                frame > 0 || aus[0].data.len() < without[0].data.len(),
+                "the keyframe copies nothing"
+            );
             stream.extend_from_slice(&aus[0].data);
             references.push(enc.reconstruction().unwrap());
             for row in pic.y.chunks_exact_mut(width) {

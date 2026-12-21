@@ -14,7 +14,7 @@
 
 ### Fixes
 
-- AV1 from libaom with two or more encoder threads (every libaom encoder the server opens by default) could leave wrong pixels at the picture's edges after a keyframe that used intra block copy; later frames built on them until the next keyframe. starfold now builds libaom with a one-line fix, `crates/starfold-aom-sys/patches/0001-intrabc-reference-borders.patch`
+- AV1 from libaom with two or more encoder threads (what the server streams with by default) could leave wrong pixels at the picture's edges after a keyframe that used intra block copy; later frames built on them until the next keyframe. starfold now builds libaom with a one-line fix, `crates/starfold-aom-sys/patches/0001-intrabc-reference-borders.patch`
 
 ## 0.4.0
 

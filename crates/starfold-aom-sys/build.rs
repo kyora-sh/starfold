@@ -190,7 +190,7 @@ fn copy_dir(from: &Path, to: &Path) -> std::io::Result<()> {
             continue;
         }
         let (path, to) = (entry.path(), to.join(&name));
-        if entry.file_type()?.is_dir() {
+        if path.is_dir() {
             copy_dir(&path, &to)?;
         } else {
             std::fs::copy(&path, &to)?;
