@@ -10,9 +10,12 @@ const X: usize = 64;
 const MIN_VOTES: u16 = 24;
 const COPIES: usize = 4;
 
+#[cfg(test)]
 fn signature(p: &FrameView<'_>, x: usize, y: usize) -> u64 {
-    let start = y * p.stride_y + x;
-    let row = &p.y[start..start + 32];
+    row_key(p.y[y * p.stride_y + x..].first_chunk().unwrap())
+}
+
+fn row_key(row: &[u8; 32]) -> u64 {
     let words = |i: usize| u64::from_ne_bytes(row[i..i + 8].try_into().unwrap());
     let (a, b, c, d) = (words(0), words(8), words(16), words(24));
     if a == a.rotate_left(8) && a == b && a == c && a == d {
@@ -41,7 +44,7 @@ struct Strip {
     runs: Vec<Run>,
     picks: Vec<Pick>,
     dominant: Option<i16>,
-    changed: usize,
+    changed: Vec<usize>,
 }
 
 struct Votes {
@@ -64,15 +67,18 @@ impl Votes {
     }
 
     // One-based links let a single fill clear all buckets between strips.
-    fn index(&mut self, keys: &[u64]) {
+    fn index(&mut self, keys: &mut Vec<u64>, full: bool) {
+        if full {
+            std::mem::swap(keys, &mut self.old);
+        } else {
+            self.old.copy_from_slice(keys);
+        }
         self.head.fill(0);
-        self.count.fill(0);
-        let mask = self.head.len() - 1;
-        for (y, (&key, old)) in keys.iter().zip(&mut self.old).enumerate() {
-            *old = key;
+        let mask = self.head.len().checked_sub(1).unwrap();
+        for (y, (&key, next)) in self.old.iter().zip(&mut self.next).enumerate() {
             if key != 0 {
                 let head = &mut self.head[(key >> 1) as usize & mask];
-                self.next[y] = *head;
+                *next = *head;
                 *head = y as u16 + 1;
             }
         }
@@ -80,18 +86,14 @@ impl Votes {
 
     // Only informative rows interrupt a run. A fifth occurrence makes the
     // whole row ambiguous, including its first four matches.
-    fn vote(&mut self, runs: &mut Vec<Run>, prev: &mut u16, y: u16, key: u64) {
-        if key == 0 {
-            return;
-        }
-        let mut link = self.head[(key >> 1) as usize & (self.head.len() - 1)];
+    fn vote(&mut self, runs: &mut Vec<Run>, prev: u16, y: u16, key: u64, mut link: u16) -> u16 {
         let mut matches = [0; COPIES];
         let mut n = 0;
         while link != 0 {
             let row = link - 1;
             if self.old[row as usize] == key {
                 if n == COPIES {
-                    return;
+                    return prev;
                 }
                 matches[n] = row;
                 n += 1;
@@ -104,7 +106,10 @@ impl Votes {
             }
             let dy = row as i16 - y as i16;
             let i = self.old.len() + row as usize - y as usize;
-            if self.count[i] == 0 || runs[self.last[i]].end != *prev {
+            if runs.is_empty() {
+                self.count.fill(0);
+            }
+            if self.count[i] == 0 || runs[self.last[i]].end != prev {
                 self.last[i] = runs.len();
                 runs.push(Run {
                     start: y,
@@ -116,42 +121,45 @@ impl Votes {
             }
             self.count[i] += 1;
         }
-        *prev = y + 1;
+        y + 1
     }
 }
 
 impl Strip {
-    fn update(
-        &mut self,
-        work: &mut Votes,
-        now: &FrameView<'_>,
-        x: usize,
-        still: Option<&[u8]>,
-        cols: usize,
-        search: bool,
-    ) {
-        self.runs.clear();
-        self.picks.fill(Pick::default());
-        self.changed = 0;
-        let mut indexed = false;
+    fn update(&mut self, work: &mut Votes, now: &FrameView<'_>, x: usize, search: bool) {
+        if !self.runs.is_empty() {
+            self.runs.clear();
+            self.picks.fill(Pick::default());
+        }
+        let Some(&last) = self.changed.last() else {
+            return;
+        };
+        // Each changed row can vote at most once for any given displacement.
+        let rows = (self.changed.len() - 1) * 16 + (self.keys.len() - last * 16).min(16);
+        let search = search && rows >= MIN_VOTES as usize;
+        if search {
+            let full = rows == self.keys.len();
+            work.index(&mut self.keys, full);
+        }
+        let stride = now.stride_y;
+        assert!(x <= stride && stride - x >= 32);
+        let mask = work.head.len().checked_sub(1).unwrap();
         let mut prev = 0;
-        for b in 0..self.picks.len() {
-            let i = b * cols + x / 16;
-            if still.is_some_and(|m| m[i] != 0 && m[i + 1] != 0) {
-                continue;
-            }
-            self.changed += 1;
-            if search && !indexed {
-                work.index(&self.keys);
-                indexed = true;
-            }
+        for &b in &self.changed {
             let y = b * 16;
             let end = (y + 16).min(self.keys.len());
-            for r in y..end {
-                let key = signature(now, x, r);
-                self.keys[r] = key;
-                if search {
-                    work.vote(&mut self.runs, &mut prev, r as u16, key);
+            let rows = now.y[y * stride..].chunks(stride);
+            for (r, (row, slot)) in rows.zip(&mut self.keys[y..end]).enumerate() {
+                let key = row_key(row[x..].first_chunk().unwrap());
+                *slot = key;
+                if search && key != 0 {
+                    let link = work.head[(key >> 1) as usize & mask];
+                    let r = (y + r) as u16;
+                    prev = if link == 0 {
+                        r + 1
+                    } else {
+                        work.vote(&mut self.runs, prev, r, key, link)
+                    };
                 }
             }
         }
@@ -222,7 +230,7 @@ impl Scroll {
                 runs: Vec::with_capacity(COPIES * h),
                 picks: vec![Pick::default(); bands],
                 dominant: None,
-                changed: 0,
+                changed: Vec::with_capacity(bands),
             })
             .collect();
         Some(Box::new(Self {
@@ -236,19 +244,31 @@ impl Scroll {
         }))
     }
 
-    fn large(&self, still: &[u8], cols: usize) -> bool {
+    fn damage(&mut self, still: &[u8], cols: usize, search: bool) -> bool {
+        let mut large = false;
         let (mut top, mut left, mut right) = (self.h, self.w, 0);
         for (b, cells) in still.chunks_exact(cols).enumerate() {
-            if let Some(first) = cells.iter().position(|&s| s == 0) {
+            if !cells.contains(&0) {
+                continue;
+            }
+            if search && !large {
+                let first = cells.iter().position(|&s| s == 0).unwrap();
                 top = top.min(b * 16);
                 left = left.min(first * 16);
                 right = right.max((cells.iter().rposition(|&s| s == 0).unwrap() + 1) * 16);
-                if right.min(self.w) - left >= PITCH && ((b + 1) * 16).min(self.h) - top >= 48 {
-                    return true;
+                large = right.min(self.w) - left >= PITCH && ((b + 1) * 16).min(self.h) - top >= 48;
+            }
+            if b * 16 >= self.h {
+                continue;
+            }
+            for (i, strip) in self.strips.iter_mut().enumerate() {
+                let c = (X + i * PITCH) / 16;
+                if cells[c] == 0 || cells[c + 1] == 0 {
+                    strip.changed.push(b);
                 }
             }
         }
-        false
+        large
     }
 
     // After ties the run tables are free to count bands by displacement.
@@ -259,8 +279,11 @@ impl Scroll {
         let mut dominant = None;
         let mut most = 0;
         for strip in &mut self.strips {
-            local.fill(0);
             strip.dominant = None;
+            if strip.runs.is_empty() {
+                continue;
+            }
+            local.fill(0);
             let mut best = 0;
             for &Pick { dy, .. } in &strip.picks {
                 if dy == 0 {
@@ -287,7 +310,7 @@ impl Scroll {
     fn scrolled(&self) -> bool {
         let (mut changed, mut read, mut agree) = (0usize, 0usize, 0usize);
         for strip in &self.strips {
-            changed += strip.changed;
+            changed += strip.changed.len();
             for &Pick { dy, .. } in &strip.picks {
                 if dy != 0 {
                     read += 1;
@@ -312,9 +335,15 @@ impl Scroll {
         if still.is_some_and(|m| !m.contains(&0)) {
             return None;
         }
-        let search = search && still.map_or(self.h >= 48, |m| self.large(m, cols));
+        for strip in &mut self.strips {
+            strip.changed.clear();
+            if still.is_none() {
+                strip.changed.extend(0..strip.picks.len());
+            }
+        }
+        let search = still.map_or(search && self.h >= 48, |m| self.damage(m, cols, search));
         for (i, strip) in self.strips.iter_mut().enumerate() {
-            strip.update(&mut self.work, now, X + i * PITCH, still, cols, search);
+            strip.update(&mut self.work, now, X + i * PITCH, search);
         }
         if !search || self.strips.iter().all(|s| s.runs.is_empty()) {
             return None;

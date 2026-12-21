@@ -17,7 +17,7 @@ fn shift(old: &Picture, dy: usize, width: usize, height: usize) -> Picture {
     next
 }
 
-fn hints(old: &Picture, next: &Picture) -> Option<Vec<i16>> {
+fn still_map(old: &Picture, next: &Picture) -> Vec<u8> {
     let cols = old.w.div_ceil(16);
     let mut still = vec![1; cols * old.h.div_ceil(16)];
     for (y, (a, b)) in old.y.chunks(old.w).zip(next.y.chunks(next.w)).enumerate() {
@@ -27,6 +27,11 @@ fn hints(old: &Picture, next: &Picture) -> Option<Vec<i16>> {
             }
         }
     }
+    still
+}
+
+fn hints(old: &Picture, next: &Picture) -> Option<Vec<i16>> {
+    let still = still_map(old, next);
     let mut scroll = Scroll::new(old.w, old.h).unwrap();
     scroll.detect(&old.view(), None, false);
     scroll
@@ -242,4 +247,160 @@ fn diagonal_drag_is_not_a_scroll() {
         next.y[dst..dst + 224].copy_from_slice(&old.y[src..src + 224]);
     }
     assert!(hints(&old, &next).is_none());
+}
+
+#[test]
+fn detector_output_is_pinned() {
+    const DIGEST: u64 = 0xf508f94e66307fb8;
+    const FOUND: usize = 75;
+
+    let mut digest = 0xcbf2_9ce4_8422_2325u64;
+    let mut found = 0usize;
+    let mut fold = |hints: Option<&[i16]>| {
+        let mut byte = |b: u8| digest = (digest ^ u64::from(b)).wrapping_mul(0x100_0000_01b3);
+        byte(u8::from(hints.is_some()));
+        if let Some(hints) = hints {
+            found += 1;
+            for &dy in hints {
+                for b in dy.to_le_bytes() {
+                    byte(b);
+                }
+            }
+        }
+    };
+
+    // Keep an independent signature history for each kind of damage information.
+    let (w, h) = (638usize, 365usize);
+    let [mut exact, mut coarse, mut blind] = [(); 3].map(|_| Scroll::new(w, h).unwrap());
+    let mut previous = None::<Picture>;
+    let mut play = |next: &Picture, search: bool| {
+        let mut still = previous.as_ref().map(|old| still_map(old, next));
+        let view = next.view();
+        fold(exact.detect(&view, still.as_deref(), search));
+        if let Some(map) = &mut still {
+            for row in map.chunks_mut(w.div_ceil(16)) {
+                if row.contains(&0) {
+                    row.fill(0);
+                }
+            }
+        }
+        fold(coarse.detect(&view, still.as_deref(), search));
+        fold(blind.detect(&view, None, search));
+        previous = Some(next.clone());
+    };
+
+    let base = picture(w, h);
+    play(&base, false);
+    play(&base, true);
+
+    // Returning to the original scrolls back down. The last two steps leave
+    // exactly 24 and 23 votes per strip, straddling the minimum.
+    for dy in [1, 7, 16, 17, 37, 96, 193, 237, h - 24, h - 23] {
+        let mut up = shift(&base, dy, w, h - dy);
+        up.y[(h - dy) * w..].fill(220);
+        play(&up, true);
+        play(&base, true);
+    }
+
+    // Still margins on both sides, a fixed gutter and a lone dirty edge cell.
+    let mut pane = base.clone();
+    for y in 32..320 {
+        for x in [128..240, 256..384] {
+            let dst = y * w + x.start;
+            let src = dst + 21 * w;
+            pane.y[dst..dst + x.len()].copy_from_slice(&base.y[src..src + x.len()]);
+        }
+    }
+    pane.y[(h - 1) * w + 592] ^= 1;
+    play(&pane, true);
+    play(&base, true);
+
+    // Even a skipped search must refresh both panes for the reverse motion.
+    let mut panes = shift(&base, 37, 256, h - 37);
+    for y in 19..h {
+        let src = (y - 19) * w;
+        panes.y[y * w + 256..(y + 1) * w].copy_from_slice(&base.y[src + 256..src + w]);
+    }
+    play(&panes, false);
+    play(&base, true);
+
+    let mut typed = base.clone();
+    for x in [64, 72, 80, 88] {
+        typed.texture(1, x, 80, x + 7, 92, 0);
+        play(&typed, true);
+    }
+    let mut video = shift(&typed, 29, w, h - 29);
+    play(&video, true);
+
+    // Use Picture::video's seeded xorshift inside a window, then drag it diagonally.
+    let mut noise = base.clone();
+    for f in 1..=3 {
+        noise.video(f);
+        for y in 64..288 {
+            let start = y * w + 160;
+            video.y[start..start + 320].copy_from_slice(&noise.y[start..start + 320]);
+        }
+        play(&video, true);
+    }
+    let mut drag = video.clone();
+    for y in 64..288 {
+        let src = y * w + 160;
+        let dst = src + 20 * w + 52;
+        drag.y[dst..dst + 320].copy_from_slice(&video.y[src..src + 320]);
+    }
+    play(&drag, true);
+
+    // Two matching bands out of 115 fail even with unanimous votes. Eight
+    // pass the 1/16 agreement exception but fall short of the usual 1/4.
+    for height in [32, 128] {
+        noise.video(height);
+        for y in 0..height {
+            let src = (y + 32) * w;
+            noise.y[y * w..y * w + 128].copy_from_slice(&drag.y[src..src + 128]);
+        }
+        play(&noise, true);
+        drag.clone_from(&noise);
+    }
+
+    // More than four copies on the left, flat samples on the right.
+    let mut rows = base.clone();
+    for y in 0..h {
+        let src = (y % 32) * w;
+        rows.y.copy_within(src..src + 256, y * w);
+        rows.y[y * w + 256..(y + 1) * w].fill(y as u8);
+    }
+    play(&rows, false);
+    play(&shift(&rows, 37, w, h - 37), true);
+
+    // Four copies still vote. A fifth makes every textured row ambiguous.
+    for copies in [4, 5] {
+        let mut rows = base.clone();
+        let block = 64 * w;
+        for i in 1..copies {
+            rows.y.copy_within(..block, i * block);
+        }
+        rows.y[copies * block..].fill(0);
+        play(&rows, false);
+        play(&shift(&rows, 16, w, h - 16), true);
+    }
+
+    // Two copies make a tie in the first strip that its neighbor can break.
+    let mut ties = base.clone();
+    for y in 64..128 {
+        ties.y.copy_within(y * w..y * w + 128, (y + 128) * w);
+    }
+    play(&ties, false);
+    let tied = shift(&ties, 64, w, 64);
+    play(&tied, true);
+
+    // Cover the test-only sign reversal with a full-width scroll.
+    blind.wrong = true;
+    let last = shift(&tied, 17, w, h - 17);
+    fold(blind.detect(&last.view(), None, true));
+
+    assert_eq!(
+        (digest, found),
+        (DIGEST, FOUND),
+        "const DIGEST: u64 = {digest:#018x}; const FOUND: usize = {found};"
+    );
 }
