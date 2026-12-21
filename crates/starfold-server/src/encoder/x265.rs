@@ -1,4 +1,4 @@
-//! x265 (GPL-2.0, measurement only, only with the `x265` feature): HEVC with a preset and
+//! x265 (GPL-2.0-or-later, measurement only, only with the `x265` feature): HEVC with a preset and
 //! tune zerolatency, CBR through the VBV, repeated headers on every keyframe.
 
 #[allow(

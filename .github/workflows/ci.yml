@@ -138,7 +138,13 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - run: .github/release/about-tree-test.sh
+      - run: python3 -I .github/release/about-tree.py
       - run: .github/release/publish-test.sh
+      - run: .github/release/linked-sources-test.sh
       - run: .github/release/install-step-test.sh
       - run: .github/release/crates-index-test.sh
       - run: .github/release/release-lookup-test.sh

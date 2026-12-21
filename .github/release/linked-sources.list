@@ -1,0 +1,5 @@
+# file and Opus checksum (sha256 for Homebrew, sha512 for vcpkg), or file with git commit
+opus-1.6.1.tar.gz 6ffcb593207be92584df15b32466ed64bbec99109f007c82205f0194572411a1
+opus-1.6.1-vcpkg.tar.gz b9a504f8576c977df57caee808412ab95e7424e9a64e3dd4045f05616c3ed58706bc3549195b61e25721e299547509d15206d246d96f1a307b82562b703b412c
+libyuv-d98915a654d3564e4802a0004add46221c4e4348.tar.gz
+vcpkg-ports-9eec002df1cd109f8f104cd966a763daf9751489.tar.gz

@@ -28,7 +28,7 @@ index 429c33b..c5ba7ff 100644
   *
   * Authors: Laurent Aimar <fenrir@via.ecp.fr>
 diff --git a/common/frame.c b/common/frame.c
-index 231010a..8787912 100644
+index 438886b..17a403a 100644
 --- a/common/frame.c
 +++ b/common/frame.c
 @@ -1,6 +1,10 @@
@@ -36,7 +36,7 @@ index 231010a..8787912 100644
   * frame.c: frame handling
   *****************************************************************************
 + * modified by the starfold project (https://github.com/kyora-sh/starfold)
-+ * and contributors, 2026-11-04, 2026-11-05, 2026-11-19:
++ * and contributors, 2026-11-04, 2026-11-05, 2026-11-19, 2026-12-21:
 + * unchanged macroblocks are skipped; see its third_party/x264/patches
 + *
   * Copyright (C) 2003-2025 x264 project

@@ -86,7 +86,7 @@ fn stream(cfg: &EncoderConfig, scene: &str) -> Vec<u8> {
         };
         let units = enc.encode(&p.view(), opts).unwrap();
         assert!(
-            f >= FRAMES || !units.is_empty(),
+            f == FRAMES + 7 || !units.is_empty(),
             "{scene} frame {f} is empty"
         );
         if f == 0 || force_keyframe {

@@ -55,8 +55,8 @@ rustPlatform.buildRustPackage {
 
   meta = {
     description = "Low-latency X11 desktop streaming server (H.264 from x264 over WebSocket) for the Computer preview";
-    # MIT source; the binary links x264, so it is GPL-2.0-or-later as a combined work.
-    license = lib.licenses.gpl2Plus;
+    # MIT source; the binary links x264, so it is GPL-3.0-or-later as a combined work.
+    license = lib.licenses.gpl3Plus;
     mainProgram = "starfold";
     platforms = ["x86_64-linux"];
   };

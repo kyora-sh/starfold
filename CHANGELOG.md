@@ -11,6 +11,8 @@
 
 ### Features
 
+- The combined x264 build is now labelled GPL-3.0-or-later. x264 stays GPL-2.0-or-later. starfold's source and default build stay MIT
+- Releases now attach libaom, its patches and the locked Rust crates, adding about 35 MB per release
 - The x264 builds use less CPU when little of the screen changes. On a 4 vCPU Linux VM, typing and small windows took 19 to 39 % less encode time and CPU. Scrolling, video and games were unchanged within the noise
 - Linux x264 builds move from x264 r3108 to r3222 and no longer need `libx264-164`
 

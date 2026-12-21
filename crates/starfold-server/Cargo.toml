@@ -34,14 +34,14 @@ default = ["libaom"]
 # crates/starfold-aom-sys/aom (a git submodule) and linked statically; needs cmake, perl and nasm.
 libaom = ["dep:starfold-aom-sys"]
 # libx264 (GPL-2.0-or-later), the software H.264 encoder for protocol 1 viewers and browsers
-# without AV1: a build with it is GPL-2.0-or-later.
+# without AV1: a build with it is GPL-3.0-or-later.
 x264 = ["dep:bindgen"]
 # Software encoders for the bench, picked with --encoder <arm>; native libraries from pkg-config.
 sw-arm = ["dep:bindgen"]
 libvpx = ["sw-arm"]
 svt-av1 = ["sw-arm"]
 kvazaar = ["sw-arm"]
-# GPL-2.0, measurement only.
+# GPL-2.0-or-later, measurement only.
 x265 = ["sw-arm"]
 
 [dependencies]
