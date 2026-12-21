@@ -435,7 +435,7 @@ impl Aom {
         }
     }
 
-    /// The last frame's luma as a decoder sees it, `g_w` bytes a row.
+    /// The last frame's three planes as a decoder should see them, without padding.
     #[cfg(test)]
     pub(crate) fn reconstruction(&mut self) -> Result<Vec<u8>, EncodeError> {
         let mut img: ffi::aom_image_t = unsafe { std::mem::zeroed() };
@@ -447,22 +447,25 @@ impl Aom {
                 &mut img as *mut ffi::aom_image_t,
             )
         };
-        if r != ffi::aom_codec_err_t_AOM_CODEC_OK || img.planes[0].is_null() {
+        if r != ffi::aom_codec_err_t_AOM_CODEC_OK || img.planes[..3].iter().any(|p| p.is_null()) {
             return Err(self.error("reconstruction"));
         }
         let (w, h) = (self.cfg.g_w as usize, self.cfg.g_h as usize);
-        let stride = img.stride[0] as usize;
         let wide = img.fmt & ffi::AOM_IMG_FMT_HIGHBITDEPTH != 0;
-        Ok((0..h)
-            .flat_map(|r| (0..w).map(move |c| (r, c)))
-            .map(|(r, c)| unsafe {
-                if wide {
-                    (img.planes[0].add(r * stride + 2 * c) as *const u16).read_unaligned() as u8
-                } else {
-                    *img.planes[0].add(r * stride + c)
-                }
-            })
-            .collect())
+        let mut out = Vec::new();
+        for (i, sub) in [1, 2, 2].into_iter().enumerate() {
+            for r in 0..h.div_ceil(sub) {
+                let row = unsafe { img.planes[i].add(r * img.stride[i] as usize) };
+                out.extend((0..w.div_ceil(sub)).map(|c| unsafe {
+                    if wide {
+                        (row as *const u16).add(c).read_unaligned() as u8
+                    } else {
+                        *row.add(c)
+                    }
+                }));
+            }
+        }
+        Ok(out)
     }
 
     /// Its rate control as applied: target kbit/s, lowest quantizer, frame duration (ms).

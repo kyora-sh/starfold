@@ -284,6 +284,22 @@ fn without_ffmpeg(test: &str) -> bool {
 /// What ffmpeg decodes from a stream of `codec` (Annex-B H.264, or AV1 in low-overhead
 /// OBUs): the picture size, how many pictures came out, and the last one's luma.
 fn decode_as(stream: &[u8], codec: Codec) -> ((usize, usize), usize, Vec<u8>) {
+    let (mut frames, mut last) = (0, Vec::new());
+    let size = decode_each(stream, codec, |luma, _| {
+        frames += 1;
+        last.clear();
+        last.extend_from_slice(luma);
+    });
+    (size, frames, last)
+}
+
+/// Runs `on_frame` on the luma and the chroma of every picture ffmpeg decodes from `stream`;
+/// returns the picture size.
+fn decode_each(
+    stream: &[u8],
+    codec: Codec,
+    mut on_frame: impl FnMut(&[u8], &[u8]),
+) -> (usize, usize) {
     use std::io::{BufRead, Read, Write};
     use std::process::{Command, Stdio};
     let format = match codec {
@@ -314,7 +330,6 @@ fn decode_as(stream: &[u8], codec: Codec) -> ((usize, usize), usize, Vec<u8>) {
     };
     let (w, h) = (dim('W'), dim('H'));
     let (mut luma, mut chroma) = (vec![0; w * h], vec![0; 2 * w.div_ceil(2) * h.div_ceil(2)]);
-    let mut frames = 0;
     loop {
         line.clear();
         if out.read_until(b'\n', &mut line).unwrap() == 0 {
@@ -327,7 +342,7 @@ fn decode_as(stream: &[u8], codec: Codec) -> ((usize, usize), usize, Vec<u8>) {
         );
         out.read_exact(&mut luma).unwrap();
         out.read_exact(&mut chroma).unwrap();
-        frames += 1;
+        on_frame(&luma, &chroma);
     }
     let wrote = writer.join().unwrap();
     let done = child.wait_with_output().unwrap();
@@ -337,7 +352,7 @@ fn decode_as(stream: &[u8], codec: Codec) -> ((usize, usize), usize, Vec<u8>) {
         "ffmpeg {} ({wrote:?}): {err}",
         done.status
     );
-    ((w, h), frames, luma)
+    (w, h)
 }
 
 fn decode_all_as(aus: &[AccessUnit], codec: Codec) -> Vec<(usize, usize)> {

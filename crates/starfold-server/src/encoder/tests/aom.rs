@@ -446,3 +446,60 @@ fn stored_screen_hash_cost_at_1080p() {
         us.len()
     );
 }
+
+/// libaom's reference is the picture an independent decoder shows, at every thread count. The
+/// keyframe's tiles are six superblocks wide, the least that lets a tile's right half copy its
+/// left one (intra block copy), and the next picture, one pixel to the right, predicts from
+/// beyond the keyframe's left border.
+#[test]
+fn a_decoder_agrees_after_an_intra_block_copy_keyframe_at_any_thread_count() {
+    if without_ffmpeg("a_decoder_agrees_after_an_intra_block_copy_keyframe_at_any_thread_count") {
+        return;
+    }
+    const HEIGHT: usize = 16;
+    let mut drifted = Vec::new();
+    for (threads, tiles) in [(1, 2), (2, 2), (3, 2), (4, 4), (8, 8)] {
+        let width = 320 * tiles + 2;
+        let mut enc = Aom::new(&EncoderConfig {
+            threads,
+            ..config(Backend::Libaom, width as u32, HEIGHT as u32, 100)
+        })
+        .unwrap();
+        let mut pic = Picture::new(width, HEIGHT);
+        for row in pic.y.chunks_exact_mut(width) {
+            row.copy_within(..320, 320);
+        }
+        let (mut stream, mut references) = (Vec::new(), Vec::new());
+        for frame in 0..3 {
+            let aus = enc
+                .encode(
+                    &pic.view(),
+                    EncodeOptions {
+                        pts_ms: frame * 33,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            assert_eq!(aus.len(), 1);
+            assert_eq!(aus[0].keyframe, frame == 0);
+            stream.extend_from_slice(&aus[0].data);
+            references.push(enc.reconstruction().unwrap());
+            for row in pic.y.chunks_exact_mut(width) {
+                row.copy_within(..width - 1, 1);
+                row[0] = 16;
+            }
+        }
+        let mut shown = 0;
+        let size = decode_each(&stream, Codec::Av1, |luma, chroma| {
+            if references[shown] != [luma, chroma].concat() {
+                drifted.push(format!("{threads} threads, frame {shown}"));
+            }
+            shown += 1;
+        });
+        assert_eq!((size, shown), ((width, HEIGHT), references.len()));
+    }
+    assert!(
+        drifted.is_empty(),
+        "the decoder shows another picture: {drifted:?}"
+    );
+}

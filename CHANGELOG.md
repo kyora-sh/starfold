@@ -12,6 +12,10 @@
 - The browser client takes its video and audio on QUIC through WebTransport when its WebTransport can pin a certificate hash (Chrome and Edge 100+, Firefox 125+, Safari 26.4+) and the page is in a secure context; after any error, or 1.5 s without a session, the media stays on the WebSocket for that socket. The page's stats say which transport it ended on
 - A desktop enlarged to exactly twice its size in device pixels, by the pixel ratio the browser reports, is shown with sharp pixels instead of smoothed ones
 
+### Fixes
+
+- AV1 from libaom with two or more encoder threads (every libaom encoder the server opens by default) could leave wrong pixels at the picture's edges after a keyframe that used intra block copy; later frames built on them until the next keyframe. starfold now builds libaom with a one-line fix, `crates/starfold-aom-sys/patches/0001-intrabc-reference-borders.patch`
+
 ## 0.4.0
 
 The client and the server are separate packages on npm and PyPI. `starfold` is the client alone,

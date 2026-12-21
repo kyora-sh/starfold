@@ -160,7 +160,8 @@ binary stays under MIT. That build also needs git, cmake 3.16 or newer, perl and
 | macOS          | `brew install cmake nasm` (perl and libclang come with `xcode-select --install`) |
 
 Clone with the submodule (`git clone --recursive`, or `git submodule update --init` in an existing
-clone). The build checks that the submodule is at that commit with no file changed, so it needs
+clone). The build copies that source and applies the fixes in `crates/starfold-aom-sys/patches`
+(one so far) to the copy. It checks that the submodule is at that commit with no file changed, so it needs
 the submodule's git metadata: GitHub's "Download ZIP" and its automatic source archives contain
 neither the submodule nor that, and can't build libaom.
 
@@ -914,7 +915,8 @@ is GPL-2.0-or-later. See [Licensing](#licensing).
 
 ## Licensing
 
-The source code is MIT ([LICENSE](LICENSE)). The default build links libaom (BSD-2-Clause, with
+The source code is MIT ([LICENSE](LICENSE)). The default build links libaom (BSD-2-Clause, with small
+fixes that [THIRD_PARTY.md](THIRD_PARTY.md) lists, and
 the Alliance for Open Media Patent License 1.0) statically, so the binary is distributed under
 starfold's MIT licence. A build with `--features x264` links x264 (GPL-2.0-or-later), so that
 binary, and anything that bundles one, is GPL-2.0-or-later as a combined work. Each release

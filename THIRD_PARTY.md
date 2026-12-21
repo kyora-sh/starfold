@@ -16,7 +16,12 @@
   Patent License 1.0), [aomedia.googlesource.com/aom](https://aomedia.googlesource.com/aom)
   v3.15.3, commit b141d9c45db236335351c8a4b2a14b3ade27c937: the AV1 encoder, built from that
   source (the git submodule `crates/starfold-aom-sys/aom`) and linked statically by the default
-  build (the `libaom` feature), which stays under starfold's MIT licence. Licence and patent licence:
+  build (the `libaom` feature), which stays under starfold's MIT licence. It is modified: the build
+  applies the patches in `crates/starfold-aom-sys/patches` to a copy of that source, each under
+  libaom's own licence. There is one,
+  [0001-intrabc-reference-borders.patch](crates/starfold-aom-sys/patches/0001-intrabc-reference-borders.patch),
+  which adds a line to `av1/encoder/encoder.c` so that the borders of a frame that may use intra
+  block copy are extended with any number of threads. Licence and patent licence:
   [third_party/libaom/LICENSE](third_party/libaom/LICENSE) and
   [third_party/libaom/PATENTS](third_party/libaom/PATENTS); a binary distribution must carry both.
   The library starfold builds also contains three components libaom bundles in its
@@ -52,7 +57,8 @@
   GPL-2.0-or-later as below.
 - **`starfold-aom-sys` on crates.io**, `MIT AND BSD-2-Clause AND BSD-3-Clause AND ISC`: its
   bindings and build script (MIT, `LICENSE`) and libaom's source (BSD-2-Clause and the Alliance for
-  Open Media Patent License 1.0, `aom/LICENSE`, `aom/PATENTS`) with its `third_party/` code:
+  Open Media Patent License 1.0, `aom/LICENSE`, `aom/PATENTS`), unmodified in `aom/` and changed as
+  above when built (`patches/`), with its `third_party/` code:
   fastfeat, highway, libwebm and libyuv (BSD-3-Clause), vector (MIT) and x86inc (ISC), each with
   its licence beside it.
 - **`@starfold/web` on npm**, `MIT AND BSD-2-Clause`: the embeddable client (MIT) with
