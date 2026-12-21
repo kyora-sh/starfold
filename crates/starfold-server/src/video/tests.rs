@@ -5049,3 +5049,130 @@ fn an_unchanged_display_clears_the_request_for_its_size_without_a_restart() {
     assert_eq!(cap.pumps, 1);
     assert_eq!(hub.resize_req.lock().take(), None);
 }
+
+#[test]
+fn live_limits_cannot_raise_the_launch_ceiling_or_disable_rate_control() {
+    let limits = Limits {
+        fps: 15,
+        min_kbps: 800,
+        max_kbps: 2000,
+        crf: 18,
+    };
+    assert!(limits.valid(30, 30000));
+    assert!(!limits.valid(10, 30000));
+    assert!(!limits.valid(30, 1500));
+    for invalid in [
+        Limits { fps: 0, ..limits },
+        Limits {
+            min_kbps: 0,
+            ..limits
+        },
+        Limits {
+            min_kbps: 2001,
+            ..limits
+        },
+        Limits { crf: 64, ..limits },
+    ] {
+        assert!(!invalid.valid(30, 30000));
+    }
+}
+
+#[test]
+fn live_limits_update_engine_config_for_future_cohorts() {
+    let hub = Hub::new();
+    let mut eng = engine(&hub, &[FAKE_AV1_SW], Opts::default());
+    let limits = Limits {
+        fps: 15,
+        min_kbps: 800,
+        max_kbps: 4000,
+        crf: 18,
+    };
+    apply_limits(&mut eng, limits);
+    assert_eq!(eng.cfg.fps, 15);
+    assert_eq!(eng.cfg.min_kbps, 800);
+    assert_eq!(eng.cfg.max_kbps, 4000);
+    assert_eq!(eng.cfg.crf, 18.0);
+    assert_eq!(eng.capture_fps(&eng.views()), 15);
+
+    let cohort = eng.open_cohort(FAKE_AV1_SW).expect("open cohort");
+    assert_eq!(cohort.fps(), 15);
+    assert_eq!(cohort.pace.fps, 15);
+    assert_eq!(cohort.rc.min, 800.0);
+    assert_eq!(cohort.rc.max, 4000.0);
+}
+
+#[test]
+fn live_limits_update_base_fps_without_clamping_after_raise() {
+    let hub = Hub::new();
+    let mut eng = engine(&hub, &[FAKE_AV1_SW], Opts::default());
+    apply_limits(
+        &mut eng,
+        Limits {
+            fps: 15,
+            min_kbps: 800,
+            max_kbps: 4000,
+            crf: 24,
+        },
+    );
+    let cohort = eng.open_cohort(FAKE_AV1_SW).expect("open cohort");
+    assert_eq!(cohort.shared.base_fps.load(Ordering::Acquire), 15);
+    assert_eq!(cohort.shared.cap(), 15);
+    eng.cohorts.push(cohort);
+
+    apply_limits(
+        &mut eng,
+        Limits {
+            fps: 30,
+            min_kbps: 2000,
+            max_kbps: 30000,
+            crf: 24,
+        },
+    );
+    assert_eq!(eng.cohorts[0].shared.base_fps.load(Ordering::Acquire), 30);
+    assert_eq!(eng.cohorts[0].shared.fps.load(Ordering::Acquire), 30);
+    let rec_only = vec![View {
+        clients: Vec::new(),
+        recorded: true,
+        want_key: false,
+        tap_key: false,
+    }];
+    eng.update_rates(&rec_only);
+    assert_eq!(eng.cohorts[0].shared.cap(), 30);
+}
+
+#[test]
+fn read_rate_line_drains_oversized_and_unterminated_lines() {
+    use std::io::Cursor;
+    let mut raw = vec![b'x'; 600];
+    raw.push(b'\n');
+    raw.extend_from_slice(br#"{"fps":15,"min_kbps":800,"max_kbps":4000,"crf":24}"#);
+    raw.push(b'\n');
+    raw.extend_from_slice(b"partial-eof");
+
+    let mut input = Cursor::new(raw);
+    let mut line = Vec::new();
+    assert_eq!(
+        read_rate_line(&mut input, &mut line).unwrap(),
+        RateLine::Oversized { eof: false }
+    );
+    assert_eq!(
+        read_rate_line(&mut input, &mut line).unwrap(),
+        RateLine::Line
+    );
+    assert_eq!(
+        line,
+        br#"{"fps":15,"min_kbps":800,"max_kbps":4000,"crf":24}"#
+            .to_vec()
+            .into_iter()
+            .chain(std::iter::once(b'\n'))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        read_rate_line(&mut input, &mut line).unwrap(),
+        RateLine::Oversized { eof: true }
+    );
+    assert_eq!(
+        read_rate_line(&mut input, &mut line).unwrap(),
+        RateLine::Eof
+    );
+}

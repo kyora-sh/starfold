@@ -45,6 +45,8 @@ export interface Hello {
 	files?: FilesConfig;
 	/** The server only shows the desktop: the viewer cannot send input. */
 	readOnly?: boolean;
+	/** The server supports owner stream quality controls via the embedding proxy. */
+	qualityControl?: boolean;
 	/** Dynamic resolution: desktop pixels per CSS pixel of the viewer's window. */
 	resize?: { scale: number };
 	/** 2: the server negotiates codecs (absent from older servers). */

@@ -78,6 +78,7 @@ Login:
                                 (default: any)
 
 Video:
+RATE_CONTROL_ENTRY
   --framerate                   max frames per second (default 60)
   --high-fps                    hardware VideoToolbox streams take 120 frames
                                 per second (or --framerate if higher); other
@@ -308,6 +309,13 @@ fn encoder_entries(usage: &str) -> String {
         }
         false => "sliced threads (default cores/4, from 1 to 4)",
     };
+    let rate_control = match cfg!(feature = "libaom") {
+        true => {
+            "Linux libaom only: one JSON line on stdin with fps, min_kbps, max_kbps and crf. \
+             Replies OK or INVALID. Requires an owner proxy for the browser picker (default false)"
+        }
+        false => "unsupported in this build; refused at startup (default false)",
+    };
     let stored = match cfg!(feature = "libaom") {
         true => {
             "libaom keeps the picture just left and up to six settled screens and codes a return from them \
@@ -316,6 +324,10 @@ fn encoder_entries(usage: &str) -> String {
         false => "accepted and ignored: this build's encoders keep no stored screens",
     };
     usage
+        .replace(
+            "RATE_CONTROL_ENTRY\n",
+            &entry("--rate-control-stdio", rate_control),
+        )
         .replace("THREADS_ENTRY\n", &entry("--encoder-threads", threads))
         .replace("STORED_ENTRY\n", &entry("--stored-screens", stored))
         .replace("CRF_ENTRY\n", &entry("--crf", &crf))

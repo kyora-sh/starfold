@@ -128,6 +128,133 @@
 				box-shadow: var(--focus-ring);
 			}
 
+			#quality-btn[hidden],
+			#quality [hidden] {
+				display: none;
+			}
+			#tools:focus-within,
+			#quality[open] ~ #tools {
+				opacity: 1;
+				pointer-events: auto;
+			}
+			#quality {
+				position: fixed;
+				inset: 50px 8px auto auto;
+				margin: 0;
+				width: min(292px, calc(100vw - 50px));
+				max-height: calc(100dvh - 100px);
+				padding: 14px 16px 16px;
+				border: 1px solid var(--border-default);
+				border-radius: 12px;
+				background: var(--surface-raised);
+				color: var(--text-title);
+				box-shadow: var(--shadow-lg);
+				font: 13px/1.45 var(--font);
+				color-scheme: dark;
+			}
+			@media (pointer: coarse) {
+				#quality {
+					inset: auto 8px 68px auto;
+				}
+			}
+			#quality::backdrop {
+				background: transparent;
+			}
+			#quality header,
+			#quality footer,
+			#quality fieldset {
+				display: flex;
+				align-items: center;
+				justify-content: space-between;
+				gap: 8px;
+			}
+			#quality header {
+				font-size: 15px;
+				margin-bottom: 12px;
+			}
+			#quality .ib {
+				font-size: 20px;
+				color: var(--text-default);
+			}
+			#quality fieldset {
+				margin: 0;
+				border: 0;
+				padding: 0;
+				min-width: 0;
+			}
+			#quality label {
+				flex: 1;
+				color: var(--text-default);
+			}
+			#quality fieldset:first-of-type {
+				gap: 2px;
+				padding: 3px;
+				border-radius: 9px;
+				background: var(--fill-tertiary);
+			}
+			#quality fieldset:first-of-type label {
+				position: relative;
+				text-align: center;
+				padding: 7px 0;
+				border-radius: 6px;
+				cursor: pointer;
+				font-weight: 500;
+			}
+			#quality input[type='radio'] {
+				position: absolute;
+				inset: 0;
+				width: 100%;
+				height: 100%;
+				opacity: 0;
+				margin: 0;
+				cursor: pointer;
+			}
+			#quality fieldset:first-of-type label:hover {
+				background: var(--state-hover);
+			}
+			#quality fieldset:first-of-type label:has(:checked) {
+				background: var(--fill-primary);
+				color: white;
+			}
+			#quality label:has(:focus-visible) {
+				box-shadow: var(--focus-ring);
+			}
+			#quality p {
+				color: var(--text-default);
+				margin: 12px 0 16px;
+			}
+			#quality input[type='number'] {
+				display: block;
+				box-sizing: border-box;
+				width: 100%;
+				font: inherit;
+				border: 1px solid var(--border-default);
+				border-radius: 7px;
+				padding: 8px;
+				background: var(--surface-secondary);
+				margin: 4px 0 16px;
+			}
+			#quality footer {
+				color: var(--text-default);
+				font-size: 12px;
+			}
+			#quality button[type='submit'] {
+				background: var(--text-title);
+				color: var(--surface-raised);
+				padding: 8px 14px;
+				border-radius: 7px;
+				cursor: pointer;
+				border: 0;
+				font: 600 13px var(--font);
+			}
+			#quality button[type='submit']:hover {
+				background: white;
+			}
+			#quality button:disabled {
+				opacity: 0.55;
+				cursor: default;
+			}
+
 			/* Toolbar: ghost icon buttons in a frosted bar, like the app's tooltip surface. */
 			#tools {
 				position: fixed;
@@ -601,6 +728,53 @@
 			spellcheck="false"
 			tabindex="-1"
 			aria-hidden="true"></textarea>
+		<dialog id="quality" aria-labelledby="quality-title">
+			<form>
+				<header>
+					<strong id="quality-title">Stream quality</strong>
+					<button
+						id="quality-close"
+						class="ib"
+						type="button"
+						aria-label="Close settings">
+						×
+					</button>
+				</header>
+				<fieldset id="quality-presets">
+					<label><input name="preset" type="radio" value="low" />Low</label>
+					<label><input name="preset" type="radio" value="mid" />Mid</label>
+					<label><input name="preset" type="radio" value="high" />High</label>
+					<label
+						><input name="preset" type="radio" value="custom" />Custom</label
+					>
+				</fieldset>
+				<p id="quality-hint"></p>
+				<fieldset id="quality-limits">
+					<label
+						>Max FPS<input
+							id="quality-fps"
+							type="number"
+							min="10"
+							max="30"
+							value="30"
+							required
+					/></label>
+					<label
+						>Max Mbps<input
+							id="quality-mbps"
+							type="number"
+							min="1"
+							max="30"
+							value="12"
+							required
+					/></label>
+				</fieldset>
+				<footer>
+					<span id="quality-status" role="status"></span>
+					<button id="quality-submit" type="submit">Apply</button>
+				</footer>
+			</form>
+		</dialog>
 		<div id="tools">
 			<button
 				id="kb-btn"
@@ -711,6 +885,26 @@
 						stroke-width="2"
 						stroke-linecap="round"
 						stroke-linejoin="round" />
+				</svg>
+			</button>
+			<button
+				id="quality-btn"
+				class="ib"
+				type="button"
+				aria-label="Stream quality"
+				aria-haspopup="dialog"
+				title="Stream quality"
+				hidden>
+				<svg
+					class="i"
+					viewBox="0 0 24 24"
+					fill="none"
+					stroke="currentColor"
+					stroke-width="2"
+					stroke-linecap="round">
+					<path d="M4 7h3m6 0h7M4 17h7m6 0h3" />
+					<circle cx="10" cy="7" r="3" />
+					<circle cx="14" cy="17" r="3" />
 				</svg>
 			</button>
 			<button

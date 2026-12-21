@@ -601,7 +601,8 @@ async fn serve(
     };
     #[cfg(target_os = "macos")]
     mac::set_fps(vcfg.source_fps);
-    if let Err(e) = video::spawn(vcfg, hub.clone(), screen, candidates) {
+    let rate_control_stdio = truthy(a.get("rate-control-stdio"), false);
+    if let Err(e) = video::spawn(vcfg, hub.clone(), screen, candidates, rate_control_stdio) {
         log::error!("video init failed: {e}");
         std::process::exit(1);
     }
@@ -692,6 +693,9 @@ async fn serve(
         extra.insert("mic".into(), mic.is_some().into());
         if read_only {
             extra.insert("readOnly".into(), true.into());
+        }
+        if !read_only && rate_control_stdio {
+            extra.insert("qualityControl".into(), true.into());
         }
         extra.insert("files".into(), files.hello());
         if resize_on {
