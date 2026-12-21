@@ -44,9 +44,12 @@ chmod +x brew git
 export PATH="$work:$PATH"
 
 formula() {
+	local linked_keg=null
+	if [ -n "$3" ]; then linked_keg="\"$3\""; fi
 	cat >info <<JSON
 {"formulae":[{"versions":{"stable":"$version"},"urls":{"stable":{"checksum":"$1"}},
-"patches":$2,"installed":[{"version":"old"},{"version":"$3"}]}]}
+"patches":$2,"linked_keg":$linked_keg,
+"installed":[{"version":"0.0.1"},{"version":"$version"},{"version":"${version}_2"}]}]}
 JSON
 }
 formula "$sha256" '[]' "$version"
@@ -59,9 +62,11 @@ reject "SHA256 found wrong, pinned $sha256" "$check" macos
 formula "$sha256" '[{"data":true}]' "$version"
 reject "patches found [{'data': True}], pinned []" "$check" macos
 formula "$sha256" '[]' "0.0.1"
-reject "installed versions found ['old', '0.0.1'], pinned $version" "$check" macos
+reject "linked keg found 0.0.1, pinned $version" "$check" macos
 formula "$sha256" '[]' "${version}_bad"
-reject "installed versions found ['old', '${version}_bad'], pinned $version" "$check" macos
+reject "linked keg found ${version}_bad, pinned $version" "$check" macos
+formula "$sha256" '[]' ""
+reject "linked keg found nothing, pinned $version" "$check" macos
 
 echo "$vcpkg" >HEAD
 echo "    SHA512 $sha512" >ports/opus/portfile.cmake

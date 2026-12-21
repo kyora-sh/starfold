@@ -36,7 +36,7 @@ import json, re, sys
 version, checksum = sys.argv[1:]
 formula = json.load(sys.stdin)["formulae"][0]
 stable = formula["versions"]["stable"]
-installed = [v["version"] for v in formula["installed"]]
+linked = formula["linked_keg"]
 for field, found, pinned in (
     ("SHA256", formula["urls"]["stable"]["checksum"], checksum),
     ("patches", formula["patches"], []),
@@ -45,8 +45,8 @@ for field, found, pinned in (
     if found != pinned:
         print(f"Opus {field} found {found}, pinned {pinned}")
         sys.exit(1)
-if not any(re.fullmatch(re.escape(stable) + r"(_[0-9]+)?", v) for v in installed):
-    print(f"Opus installed versions found {installed}, pinned {version}")
+if not linked or not re.fullmatch(re.escape(stable) + r"(_[0-9]+)?", linked):
+    print("Opus linked keg found {}, pinned {}".format(linked or "nothing", version))
     sys.exit(1)
 ' "$version" "$sha256" <<<"$info") || fail "${problem:-invalid brew info, pinned Opus $version}"
 	;;
