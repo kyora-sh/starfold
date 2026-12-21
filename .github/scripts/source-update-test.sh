@@ -2,13 +2,14 @@
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
+workflow=$here/../workflows/source-updates.yml
 root=$(mktemp -d "${TMPDIR:-/tmp}/source-test.XXXXXXXX")
 trap 'rm -rf "$root"' EXIT
 export root TMPDIR=$root PATH="$root/bin:$PATH" GITHUB_REPOSITORY=example/project
 export GIT_CONFIG_GLOBAL=$root/config GIT_CONFIG_NOSYSTEM=1 GIT_ALLOW_PROTOCOL=file
 export GIT_AUTHOR_NAME=test GIT_AUTHOR_EMAIL=test@example.com
 export GIT_COMMITTER_NAME=test GIT_COMMITTER_EMAIL=test@example.com
-unset GITHUB_OUTPUT GITHUB_TOKEN
+unset GITHUB_TOKEN
 mkdir "$root/bin"
 cd "$root"
 fail() { echo "FAIL $*" >&2; exit 1; }
@@ -159,7 +160,9 @@ echo "$*" >>"$root/calls"
 case "$1 $2" in
 'api --paginate') cat "$root/pulls" ;;
 'pr create' | 'pr edit') cat >"$root/sent"; [ ! -f "$root/interrupt" ] ;;
-'run list') if [ -f "$root/$4" ]; then echo 1; else echo 0; fi ;;
+'run list')
+	[ "$3" = --workflow ] && [ "$5" = --commit ] || exit 2
+	if [ -f "$root/$4-$6" ]; then echo 1; else echo 0; fi ;;
 'pr ready') if [ "${4:-}" = --undo ]; then git -C "$root/origin" rev-parse update/dav1d >"$root/before-draft"; fi ;;
 'workflow run') ;;
 *) exit 2 ;;
@@ -168,11 +171,19 @@ GH
 chmod +x bin/*
 echo '[[]]' >pulls
 
+step() {
+	awk -v name="$1" '
+		$0 == "      - name: " name { found=1 }
+		found && /^        run: \|/ { script=1; next }
+		script && !/^          / { exit }
+		script { print }
+	' "$workflow" | bash -e
+}
 checkout() {
 	cd "$root"
 	export RUNNER_TEMP=$root/run-$1
-	export GITHUB_OUTPUT=$RUNNER_TEMP/output
 	mkdir "$RUNNER_TEMP"
+	step "Initialize update"
 	git clone -q "$root/origin" "$RUNNER_TEMP/work"
 	prepared "$1"
 }
@@ -185,7 +196,7 @@ prepare() {
 	checkout "$1"
 	case $1 in dav1d | vcpkg) export GITHUB_TOKEN=test-token ;; esac
 	"$here/source-update.sh" "$1"
-	grep -qx status=updated "$GITHUB_OUTPUT" || fail "updated output for $1"
+	grep -qx updated "$out/status" || fail "updated status for $1"
 	grep -qx 'false' "$out/draft" || fail "unexpected draft for $1"
 	[ "$(cat "$out/base")" = "$(git rev-parse HEAD)" ] || fail base
 	grep -Eq '^(build|bump|chore|ci|docs|feat|fix|perf|refactor|revert|style|test)(\([^[:space:]()]+\))?!?: [^[:space:]].*$' "$out/title"
@@ -196,14 +207,37 @@ open_pr() {
 	(cd "$root/run-open/work" && git read-tree HEAD && python3 -I "$here/open-update.py" "$1" "$out")
 }
 checkout open
+has "if: always() && matrix.source != 'audit'" "$workflow"
+mkdir -p .github/scripts "$RUNNER_TEMP/updates"
+echo 'import sys; print(sys.argv[-1])' >.github/scripts/open-update.py
+first=$RUNNER_TEMP/updates/update-opus-1
+second=$RUNNER_TEMP/updates/update-opus-2
+mkdir "$first"
+echo updated >"$first/status"
+open_step="Open or update the pull request"
+[ "$(SOURCE=opus step "$open_step")" = "$first" ] || fail "retry open"
+mkdir "$second"
+for status in failed up-to-date; do
+	echo "$status" >"$second/status"
+	[ "$(SOURCE=opus step "$open_step")" = "No update to open for opus" ] || fail "stale attempt"
+done
 checkout no-update
+touch "$out/.extra"
+if "$here/source-update.sh" opus >log 2>&1; then fail "unexpected artifact file"; fi
+rm "$out/.extra"
 touch "$root/current"
 "$here/source-update.sh" opus
-grep -qx status=up-to-date "$GITHUB_OUTPUT" || fail "unchanged output"
-[ ! -e "$out" ] || fail "nothing newer"
+grep -qx up-to-date "$out/status" || fail "nothing newer"
+checkout offline
 mv "$root/current" "$root/offline"
-if "$here/source-update.sh" opus >log 2>&1 || [ -e "$out" ] || [ -e "$root/calls" ]; then fail network; fi
+if "$here/source-update.sh" opus >log 2>&1 || [ -e "$root/calls" ]; then fail network; fi
+grep -qx failed "$out/status" || fail "failed status"
 mv "$root/offline" "$root/online"
+mkdir bin
+printf '#!/bin/sh\nexit 1\n' >bin/cp
+chmod +x bin/cp
+if PATH="$PWD/bin:$PATH" "$here/source-update.sh" opus >log 2>&1; then fail "copy error"; fi
+grep -qx failed "$out/status" || fail "published before copy"
 echo "ok   current and offline"
 
 jobs=()
@@ -241,7 +275,8 @@ checkout missing-notice
 git -C "$root/aom" rm -q third_party/vector/LICENSE
 git -C "$root/aom" commit -qm missing
 git -C "$root/aom" tag v98.1.2
-if "$here/source-update.sh" libaom >log 2>&1 || [ -e "$out" ]; then fail "missing notice"; fi
+if "$here/source-update.sh" libaom >log 2>&1; then fail "missing notice"; fi
+grep -qx failed "$out/status" || fail "missing notice status"
 has "missing upstream notice third_party/vector/LICENSE" log
 
 prepared x264
@@ -277,15 +312,43 @@ for pin in RUST_TOOLCHAIN=98.0.0 UV_VERSION=98.1.0 BUN_VERSION=98.2.0 NODE_VERSI
 	has "+$pin" "$diff"
 done
 open_pr tools
+closed_tools() {
+	cat >"$root/pulls" <<PULL
+[[{"head":{"repo":{"full_name":"example/project"},"sha":"$1"},"state":"closed","merged_at":null,
+"body":"<!-- source-update tools UV_VERSION=97.0.0 -->"}]]
+PULL
+	: >"$root/calls"
+	open_pr tools
+}
+closed_tools "$(git rev-parse HEAD)"
+has 'pr create' "$root/calls"
+head=$(git -C "$root/origin" rev-parse update/tools)
+closed_tools "$head"
+if grep -q '^pr create' "$root/calls"; then fail "reopened closed update with stale marker"; fi
+sed -i.bak 's/^+UV_VERSION=98.1.0$/+UV_VERSION=98.1.1/' "$diff"
+closed_tools "$head"
+has 'pr create' "$root/calls"
+echo '[[]]' >"$root/pulls"
+
 cp "$here/../release/python-platform-wheels.sh" .github/release/
 wheel=.github/release/python-platform-wheels.sh
-env -u AUDITWHEEL_VERSION bash -x "$wheel" 1 . missing . >log 2>&1 || true
-has 'AUDITWHEEL=auditwheel==98.5.0' log
-AUDITWHEEL_VERSION=98.6.0 bash -x "$wheel" 1 . missing . >log 2>&1 || true
-has 'AUDITWHEEL=auditwheel==98.6.0' log
+pure=starfold_server-1-py3-none-any.whl
+touch "$pure"
+echo 'print("starfold_server-1-py3-none-any.whl")' >.github/release/python-platform-wheel.py
+for archive in starfold-1-{x86_64-linux,aarch64-linux,aarch64-macos}.tar.gz starfold-1-x86_64-windows.zip; do
+	touch "$archive"
+	sha256sum "$archive" >"$archive.sha256"
+done
+mkdir bin
+printf '#!/bin/sh\necho Linux\n' >bin/uname
+printf '#!/bin/sh\necho "$*" >uvx.args\n' >bin/uvx
+chmod +x bin/*
+for override in '' 98.6.0; do
+	PATH="$PWD/bin:$PATH" LINUX_WHEELS=1 AUDITWHEEL_VERSION=$override bash "$wheel" 1 . "$pure" . >log
+	grep -Fxq -- "--quiet auditwheel==${override:-98.5.0} show $pure" uvx.args || fail "auditwheel pin"
+done
 
 prepared bench
-workflow=$here/../workflows/source-updates.yml
 grep -q 'options: .*bench' "$workflow" || fail "bench option"
 [ "$(grep -c 'source: .*"bench"' "$workflow")" = 2 ] || fail "bench matrices"
 libs=bench/arms/libs.sh
@@ -304,6 +367,12 @@ for edit in 's/v98.10.0/v98.10.0-rc1/' 's/v98.10.0 /v98.10.0 f/' 's/v98.10.0 ./v
 	if open_pr bench >log 2>&1; then fail "accepted $edit"; fi
 	has 'invalid benchmark pin' log
 done
+checkout ahead
+sed -i.bak '/libvpx.git/s/ v[0-9.]* / v99.0.0 /' "$libs"
+git commit -qam ahead
+before=$(grep 'libvpx.git' "$libs")
+"$here/source-update.sh" bench
+grep -Fxq "$before" "$libs" || fail "downgraded libvpx"
 
 prepared dav1d
 has '+DAV1D=98.2.0' "$diff"
@@ -316,7 +385,8 @@ open_pr dav1d
 checkout changed-download
 sed -i.bak 's/^DAV1D=.*/DAV1D=98.2.0/' "$build"
 git commit -qam "same version"
-if "$here/source-update.sh" dav1d >log 2>&1 || [ -e "$out" ]; then fail "changed download"; fi
+if "$here/source-update.sh" dav1d >log 2>&1; then fail "changed download"; fi
+grep -qx failed "$out/status" || fail "changed download status"
 has 'dav1d checksum changed without a new version' log
 checkout broken-build
 touch "$root/broken"
@@ -391,19 +461,20 @@ has 'workflow run ci.yml --ref update/opus' "$root/calls"
 has 'workflow run release.yml --ref update/opus -f dry_run=true' "$root/calls"
 has CVE-2030-1234 "$root/sent"
 pull open
-touch "$root/ci.yml"
+touch "$root/ci.yml-$head"
 : >"$root/calls"
 open_pr opus
 has 'workflow run release.yml --ref update/opus -f dry_run=true' "$root/calls"
 if grep -Eq '^pr |^workflow run ci.yml' "$root/calls"; then fail "extra dispatch"; fi
-touch "$root/release.yml"
-(
+touch "$root/release.yml-$head"
+advance_main() (
 	cd "$root/run-open/work"
 	git read-tree HEAD
 	echo unrelated >>README.md
 	git commit -qam unrelated
 	git rev-parse HEAD >"$out/base"
 )
+advance_main
 : >"$root/calls"
 open_pr opus
 [ "$(git -C "$root/origin" rev-parse update/opus)" = "$head" ] || fail "main alone caused a push"
@@ -418,6 +489,12 @@ open_pr opus
 has "pr ready 9" "$root/calls"
 [ "$(git -C "$root/origin" rev-parse update/opus^)" = "$(cat "$out/base")" ] || fail "stale parent"
 echo '[[]]' >"$root/pulls"
+advance_main
+: >"$root/calls"
+open_pr opus
+[ "$(git -C "$root/origin" rev-parse update/opus^)" = "$(cat "$out/base")" ] || fail "stale parent without PR"
+has 'pr create --base main --head update/opus' "$root/calls"
+has 'workflow run ci.yml --ref update/opus' "$root/calls"
 for author in "$GIT_AUTHOR_EMAIL" '41898282+github-actions[bot]@users.noreply.github.com'; do
 	human=$(GIT_AUTHOR_EMAIL=$author git commit-tree "HEAD^{tree}" -p HEAD -m human)
 	git push -q -f origin "$human:refs/heads/update/opus"

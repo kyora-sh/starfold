@@ -181,12 +181,13 @@ for pr in pulls:
             dispatch(remote)
             sys.exit()
         break
-    if same and not pr["merged_at"]:
-        print("Skipping a closed update")
-        sys.exit()
+    if pr["state"] == "closed" and not pr["merged_at"]:
+        if same or (unchanged and pr["head"]["sha"] == remote):
+            print("Skipping a closed update")
+            sys.exit()
 
-if opened and draft != opened["draft"]:
-    if draft:
+if not opened or draft != opened["draft"]:
+    if opened and draft:
         run("gh", "pr", "ready", str(opened["number"]), "--undo")
     if unchanged and git("rev-parse", remote + "^") != git("rev-parse", "HEAD"):
         unchanged = False

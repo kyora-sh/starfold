@@ -10,7 +10,11 @@ esac
 work=$(mktemp -d "${TMPDIR:-/tmp}/source-update.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT
 out=${RUNNER_TEMP:?}/update
-[ ! -e "$out" ] || { echo "$out already exists" >&2; exit 1; }
+if [[ -L $out || ! -f $out/status || -L $out/status || $(cat "$out/status") != failed ]] ||
+	[ -n "$(find "$out" -mindepth 1 ! -name status -print -quit)" ]; then
+	echo "expected only a failed status in $out" >&2
+	exit 1
+fi
 git diff --quiet HEAD
 git rev-parse HEAD >"$work/base"
 python3 -B "$(dirname "$0")/sources/$1.py" "$work" <<<"$token"
@@ -19,10 +23,9 @@ if [ -f "$work/title" ]; then
 	git diff --cached --binary --no-renames HEAD >"$work/update.diff"
 	test -s "$work/update.diff"
 	status=updated
-	echo "$status" >"$work/status"
-	mkdir "$out"
-	cp "$work"/{update.diff,title,body,draft,status,base} "$out/"
+	cp "$work"/{update.diff,title,body,draft,base} "$out/"
 	cat "$out/title" "$out/body"
 fi
 echo "status=$status"
-if [ -n "${GITHUB_OUTPUT:-}" ]; then echo "status=$status" >>"$GITHUB_OUTPUT"; fi
+echo "$status" >"$work/status"
+mv "$work/status" "$out/status"
