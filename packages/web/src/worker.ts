@@ -63,8 +63,6 @@ const noDraw = query.has('nodraw');
 const noHardware = query.has('nohwdecode');
 /** Frames waiting for their stripes before the decoders are taken as stuck. */
 const MAX_PENDING = 32;
-/** How long the capability hello waits for the page's display rate. */
-const HZ_WAIT_MS = 1000;
 
 let presentToMain = false;
 let surface: 'video' | 'canvas' | null = null;
@@ -145,11 +143,6 @@ interface StripeState {
 }
 /** The display's refresh rate the page measured, once it has. */
 let hz: number | undefined;
-let hzKnown: () => void = () => {};
-const hzWait = new Promise<void>((r) => {
-	hzKnown = r;
-	setTimeout(r, HZ_WAIT_MS);
-});
 /** A hello went out on this connection before the display rate was known. */
 let hzOwed = false;
 let rate = new StreamRate();
@@ -438,7 +431,6 @@ async function answer(
 		dav1dDecodes,
 		noHardware,
 	});
-	await hzWait;
 	if (c !== conn || seq !== helloSeq || proto !== 2) return;
 	for (const [k, a] of r.accepted) accepted.set(k, a);
 	send(msg.hello(offer, r.decode, hz));
@@ -841,7 +833,6 @@ self.addEventListener('message', (e: MessageEvent<ToWorker>) => {
 			break;
 		case 'hz':
 			hz = m.hz;
-			hzKnown();
 			if (hzOwed) send(msg.hz(m.hz));
 			hzOwed = false;
 			break;

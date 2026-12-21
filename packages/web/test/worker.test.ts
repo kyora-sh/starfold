@@ -10,6 +10,7 @@ import { fakeServer, sleep, until } from './server';
 
 const WORKER = new URL('../src/worker.ts', import.meta.url).href;
 const PRELOAD = new URL('./worker-preload.ts', import.meta.url).href;
+const NO_TIMERS = new URL('./worker-no-timers.ts', import.meta.url).href;
 const SLOW_DECODER = new URL('./worker-slow-decoder.ts', import.meta.url).href;
 
 let cleanup: (() => void)[] = [];
@@ -159,5 +160,44 @@ describe('the production worker', () => {
 		await sleep(1000);
 		expect(seen.closes).toEqual([[4401, 'ticket expired']]);
 		expect(s.conns[1].closed).toBe(false);
+	});
+
+	test('the hello does not wait for the display rate, which follows once', async () => {
+		const { s, page, seen, worker } = start(
+			{ preamble: () => 'ticket' },
+			undefined,
+			[NO_TIMERS]
+		);
+		page.connect();
+		await until(() => !!s.conns[0]?.ws, 5000);
+		const json = (c: number) =>
+			s.conns[c].got
+				.filter((m): m is string => typeof m === 'string' && m[0] === '{')
+				.map((m) => JSON.parse(m));
+		const offer = JSON.stringify({
+			t: 'hello',
+			protocol: 2,
+			w: 640,
+			h: 360,
+			videoOffers: [],
+		});
+		s.conns[0].ws!.send(offer);
+		await until(() => s.conns[0].got.includes('v,1'), 4000);
+		expect(json(0).length).toBe(1);
+		expect(json(0)[0].t).toBe('hello');
+		expect(json(0)[0].hz).toBeUndefined();
+		worker.postMessage({ t: 'hz', hz: 120 }, []);
+		worker.postMessage({ t: 'hz', hz: 120 }, []);
+		await until(() => json(0).length === 2, 5000);
+		await sleep(100);
+		expect(json(0).slice(1)).toEqual([{ t: 'hz', hz: 120 }]);
+		s.conns[0].ws!.close(4401, 'ticket expired');
+		await until(() => seen.closes.length === 1);
+		page.connect();
+		await until(() => !!s.conns[1]?.ws, 5000);
+		s.conns[1].ws!.send(offer);
+		await until(() => json(1).length === 1, 5000);
+		await sleep(100);
+		expect(json(1).map((m) => [m.t, m.hz])).toEqual([['hello', 120]]);
 	});
 });

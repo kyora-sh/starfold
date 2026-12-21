@@ -12,6 +12,7 @@
 - The browser client takes its video and audio on QUIC through WebTransport when its WebTransport can pin a certificate hash (Chrome and Edge 100+, Firefox 125+, Safari 26.4+) and the page is in a secure context; after any error, or 1.5 s without a session, the media stays on the WebSocket for that socket. The page's stats say which transport it ended on
 - A desktop enlarged to exactly twice its size in device pixels, by the pixel ratio the browser reports, is shown with sharp pixels instead of smoothed ones
 - The browser client's 1:1 view shows one desktop pixel on one device pixel. Use the toolbar button, `?view=1:1`, or `view` and `setView()` in an embed. The scroll bars, or the wheel with Alt (Option) held, move the view. The plain wheel, touch gestures and keys go to the desktop
+- The browser client asks for video as soon as it knows which codecs it can decode, without first measuring the display's refresh rate, which follows in a message of its own: the first picture after a page load comes about 0.3 to 0.45 s sooner
 
 ### Fixes
 
