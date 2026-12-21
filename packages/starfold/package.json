@@ -29,8 +29,8 @@
 		"test:integration": "node test/integration.mjs"
 	},
 	"devDependencies": {
-		"@types/node": "20.19.9",
-		"typescript": "5.8.2"
+		"@types/node": "20.19.43",
+		"typescript": "5.9.3"
 	},
 	"engines": {
 		"node": ">=20"
