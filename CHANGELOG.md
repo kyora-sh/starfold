@@ -9,7 +9,7 @@
 ### Features
 
 - With `?scale=device` or `resize: 'device'` in an embed, the browser asks for a desktop the size of the window or container in device pixels and shows it 1:1 in the fitted view. An embed's `onViewport` reports the container size and pixel ratio
-- The fitted view shows a desktop exactly 1:1 when it is smaller than the window only by the server's rounding (under 8 pixels wide or under 2 high), instead of stretching it by those pixels
+- The fitted view shows a desktop exactly 1:1 when the side that limits the fit is smaller than the window's only by the server's rounding (to 8 pixels in width, 2 in height), instead of stretching it by those pixels
 - With `--enable-resize`, two viewers with windows of different sizes no longer resize the desktop back and forth: the latest request stays
 - With libaom AV1, returning to a window that changed while it was covered is mostly sharp at once instead of after about 0.5 s, because the encoder also predicts from the picture just left. Recordings with a switch every 2 to 10 s took 15 % fewer bytes in total, single runs up to 12 % more; windows that did not change are mostly coded as before
 - Video and audio on QUIC are on by default: the server listens on the UDP port with its TCP listener's address and number, `--listen-quic HOST:PORT` moves it and `--listen-quic=false` turns it off; a UDP port that can't be had leaves the media on the WebSocket, and the port answers a first packet with a Retry only

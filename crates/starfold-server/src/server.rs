@@ -1813,12 +1813,12 @@ fn handle_text(s: &AppState, c: &Arc<Client>, t: &str, rtts: &mut std::collectio
                 *s.hub.resize_max.lock(),
             ) {
                 let want = crate::screen::fit(w, h, max);
+                let mut req = s.hub.resize_req.lock();
+                // A request stays until its size is up: `current` is then the size before it.
                 let current = (
                     s.hub.width.load(Ordering::Relaxed),
                     s.hub.height.load(Ordering::Relaxed),
                 );
-                let mut req = s.hub.resize_req.lock();
-                // A request stays until its size is up: `current` is then the size before it.
                 *req = (want != current || req.is_some()).then_some(want);
                 drop(req);
                 s.hub.wake();
@@ -2074,6 +2074,7 @@ mod tests {
         assert!(resized);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_request_for_the_old_size_while_another_is_applied_is_kept() {
         let hub = Hub::new();

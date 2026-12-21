@@ -165,7 +165,9 @@ describe('the container in device pixels', () => {
 		w.emit(hello);
 		measure();
 		expect(seen).toEqual([]);
-		await sleep(20);
+		await sleep(100);
+		expect(seen).toEqual([]);
+		await sleep(200);
 		expect(seen).toEqual([{ width: 800, height: 450, devicePixelRatio: 1 }]);
 		expect(env.reported).toEqual([new Error('viewport')]);
 		box.clientWidth = 500;

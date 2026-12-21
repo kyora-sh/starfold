@@ -27,7 +27,7 @@ test('deviceBox works out the size without device pixel observations', () => {
 	expect(box.size()).toEqual({ w: 2160, h: 1080 });
 });
 
-test('deviceBox drops a measurement once the size or ratio is another', () => {
+test('deviceBox drops a measurement once the size is another', () => {
 	FakeResizeObserver.supportDeviceBox();
 	env.window.devicePixelRatio = 2;
 	let changes = 0;
@@ -41,7 +41,7 @@ test('deviceBox drops a measurement once the size or ratio is another', () => {
 	expect(box.size()).toEqual({ w: 2558, h: 1440 });
 	env.window.innerWidth = 1280;
 	env.window.devicePixelRatio = 1;
-	expect(box.size()).toEqual({ w: 1280, h: 720 });
+	expect(box.size()).toEqual({ w: 1279, h: 719 });
 	env.window.devicePixelRatio = 2;
 	observer.fire({ inlineSize: 1280, blockSize: 720 });
 	expect(box.size()).toEqual({ w: 2559, h: 1439 });
@@ -121,4 +121,16 @@ test('repeated hellos ask nothing, a new connection asks again', () => {
 	r.reopened();
 	expect(r.sent).toEqual(['sz,1280,720', 'sz,1280,720']);
 	r.dispose();
+});
+
+test('without device pixels, a ratio change alone keeps the padding out', () => {
+	const el = container(820, 620);
+	el.padding = 10;
+	env.window.innerWidth = 820;
+	env.window.innerHeight = 620;
+	const box = deviceBox(el as never, viewport, () => {});
+	FakeResizeObserver.all[0].fire();
+	env.window.devicePixelRatio = 2;
+	expect(box.size()).toEqual({ w: 1600, h: 1200 });
+	box.dispose();
 });

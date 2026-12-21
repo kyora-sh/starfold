@@ -17,7 +17,7 @@ const EPS = 1e-6;
 /**
  * The content size of `el` in whole device pixels: measured where the browser can (not in
  * Safari), else worked out. `css` is its size in rounded CSS pixels: a measurement counts only
- * while that and the pixel ratio are what they were then, and never beyond it.
+ * while that is what it was then, and never beyond it.
  */
 export function deviceBox(
 	el: HTMLElement,
@@ -27,7 +27,7 @@ export function deviceBox(
 	const exact =
 		typeof ResizeObserverEntry !== 'undefined' &&
 		'devicePixelContentBoxSize' in ResizeObserverEntry.prototype;
-	let seen: { css: Size; dpr: number; box: Size } | undefined;
+	let seen: { css: Size; rect: Size; dpr: number; box: Size } | undefined;
 	const observer = new ResizeObserver((entries) => {
 		const e = entries[entries.length - 1];
 		const dpr = window.devicePixelRatio || 1;
@@ -41,7 +41,7 @@ export function deviceBox(
 		const box = real
 			? { w: d.inlineSize, h: d.blockSize }
 			: whole({ w, h }, dpr);
-		seen = { css: css(), dpr, box };
+		seen = { css: css(), rect: { w, h }, dpr, box };
 		onChange();
 	});
 	observer.observe(el, exact ? { box: 'device-pixel-content-box' } : undefined);
@@ -49,16 +49,11 @@ export function deviceBox(
 	function size(): Size {
 		const port = css();
 		const dpr = window.devicePixelRatio || 1;
-		if (
-			seen &&
-			seen.dpr === dpr &&
-			seen.css.w === port.w &&
-			seen.css.h === port.h &&
-			seen.box.w <= (port.w + 1) * dpr &&
-			seen.box.h <= (port.h + 1) * dpr
-		)
-			return seen.box;
-		return whole(port, dpr);
+		if (!seen || seen.css.w !== port.w || seen.css.h !== port.h)
+			return whole(port, dpr);
+		const box = seen.dpr === dpr ? seen.box : whole(seen.rect, dpr);
+		const inside = box.w <= (port.w + 1) * dpr && box.h <= (port.h + 1) * dpr;
+		return inside ? box : whole(port, dpr);
 	}
 
 	return { size, dispose: () => observer.disconnect() };

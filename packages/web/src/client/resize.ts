@@ -73,14 +73,11 @@ export function createResize(
 		if (key === pending) return;
 		pending = key;
 		clearTimeout(timer);
-		timer = setTimeout(
-			() => {
-				pending = '';
-				send();
-				report();
-			},
-			onViewport && !reported ? 0 : DEBOUNCE_MS
-		);
+		timer = setTimeout(() => {
+			pending = '';
+			send();
+			report();
+		}, DEBOUNCE_MS);
 	}
 
 	function changed() {
