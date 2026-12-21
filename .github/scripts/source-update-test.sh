@@ -173,7 +173,7 @@ case $1 in
 */compare/*) echo '{"total_commits":1,"commits":[{"commit":{"message":"CVE-2030-1234 CVE-2030-12345678 fixes #1 @name `cmd` $(touch injected)"}}]}' ;;
 */x264/-/archive/*) cp "$root/source.tar.gz" "$out" ;;
 */src/x264/) echo '{"versions":[{"suites":["sid"],"version":"1://evil"}]}' ;;
-*/x264.json) echo '{"versions":{"stable":"1.0+build~rc:123"}}' ;;
+*/x264.json) echo '{"versions":{"stable":"r1.0+build~rc:123"}}' ;;
 */x264/vcpkg.json) printf '{"version":"%065d"}\n' 1 ;;
 */ports/opus/vcpkg.json) echo '{"version":"98.0.0"}' ;;
 */ports/opus/portfile.cmake) printf '    SHA512 %0128d\n' 1 ;;
@@ -561,7 +561,7 @@ prepared x264
 has "x264-$new.tar.gz" "$diff"
 has '+X264_REV=r2' "$diff"
 has "Debian unstable unavailable" "$out/body"
-has "Homebrew ships 1.0+build (tilde) rc:123" "$out/body"
+has "Homebrew ships r1.0+build (tilde) rc:123" "$out/body"
 has "vcpkg unavailable" "$out/body"
 (cd third_party/x264 && sha256sum -c SHA256SUMS && sha512sum -c SHA512SUMS) >/dev/null
 open_pr x264

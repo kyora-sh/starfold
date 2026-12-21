@@ -24,7 +24,7 @@ for name, feed, version in [
 ]:
     try:
         value = version(u.api(feed))
-        if not re.fullmatch(r"[0-9][A-Za-z0-9.+~:-]{0,63}", value):
+        if not re.fullmatch(r"r?[0-9][A-Za-z0-9.+~:-]{0,63}", value):
             value = "unavailable"
     except (subprocess.CalledProcessError, ValueError, KeyError, TypeError, StopIteration):
         value = "unavailable"
