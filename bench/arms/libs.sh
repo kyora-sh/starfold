@@ -36,7 +36,7 @@ for lib in "$@"; do
 			(cd "$src/libvpx" && ./configure --prefix="$prefix" --enable-shared --disable-static --enable-pic --disable-examples --disable-tools --disable-docs --disable-unit-tests >/dev/null && make -j "$jobs" >/dev/null && make install >/dev/null)
 			;;
 		svt-av1)
-			fetch https://github.com/AOMediaCodec/SVT-AV1.git v4.3.0 e3d63405f9ba8219913a7276c2c47d10e5d022fe svt
+			fetch https://github.com/AOMediaCodec/SVT-AV1.git v4.3.1 462771f87694e959cc1d3f9addde23d7015662e3 svt
 			cmake_install "$src/svt" -DBUILD_APPS=OFF -DBUILD_TESTING=OFF
 			;;
 		kvazaar)
