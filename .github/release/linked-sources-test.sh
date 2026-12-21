@@ -73,6 +73,10 @@ echo "    SHA512 $sha512" >ports/opus/portfile.cmake
 echo "    REF $libyuv" >ports/libyuv/portfile.cmake
 "$check" windows "$work"
 echo "ok   vcpkg and both ports"
+printf '    SHA512 %s\r\n' "$sha512" >ports/opus/portfile.cmake
+printf '    REF %s\r\n' "$libyuv" >ports/libyuv/portfile.cmake
+"$check" windows "$work"
+echo "ok   ports with CRLF line endings"
 echo wrong >HEAD
 reject "HEAD found wrong, pinned $vcpkg" "$check" windows "$work"
 echo "$vcpkg" >HEAD
