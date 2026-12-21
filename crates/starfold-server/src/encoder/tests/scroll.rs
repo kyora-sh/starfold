@@ -133,12 +133,57 @@ fn fill_uses_each_panes_own_scroll() {
 }
 
 #[test]
+fn repeated_rows_with_conflicting_steps_are_not_a_scroll() {
+    let (w, h) = (256, 384);
+    let mut old = picture(w, h);
+    old.y.copy_within(..32 * w, 160 * w);
+    let mut next = old.clone();
+    next.y.fill(0);
+    for y in [64, 192, 256] {
+        next.y[y * w..(y + 32) * w].copy_from_slice(&old.y[..32 * w]);
+    }
+    assert!(hints(&old, &next).is_none());
+}
+
+#[test]
+fn panes_scrolling_in_opposite_directions() {
+    for h in [384, 400] {
+        let w = 256;
+        let old = picture(w, h);
+        let mut next = old.clone();
+        next.y.fill(0);
+        for y in 32..128 {
+            let left = (y + 32) * w;
+            let right = (y - 32) * w + 128;
+            next.y[y * w..y * w + 128].copy_from_slice(&old.y[left..left + 128]);
+            next.y[y * w + 128..(y + 1) * w].copy_from_slice(&old.y[right..right + 128]);
+        }
+        let map = hints(&old, &next).unwrap();
+        assert_eq!((map[2 * 16], map[2 * 16 + 8]), (32, -32));
+    }
+}
+
+#[test]
+fn small_scrolling_pane_beside_a_large_change() {
+    let w = 256;
+    for (h, found) in [(128, true), (256, true), (272, false)] {
+        let old = picture(w, h);
+        let mut next = shift(&old, 32, w, 32);
+        next.y[32 * w..].fill(0);
+        for row in next.y[..32 * w].chunks_mut(w) {
+            row[128..].fill(0);
+        }
+        assert_eq!(hints(&old, &next).is_some(), found, "{h}");
+    }
+}
+
+#[test]
 fn small_changes_few_votes_and_small_parts_of_the_change() {
     let old = picture(384, 192);
     for (w, h) in [(0, 0), (32, 32), (384, 32), (112, 128)] {
         assert!(hints(&old, &shift(&old, 37, w, h)).is_none());
     }
-    for (height, changed, found) in [(23, 96, false), (24, 96, true), (24, 192, false)] {
+    for (height, changed, found) in [(23, 96, false), (24, 96, true), (24, 192, true)] {
         let mut next = old.clone();
         next.video(1);
         next.y[..height * 384].copy_from_slice(&old.y[37 * 384..(37 + height) * 384]);

@@ -282,11 +282,21 @@ impl Scroll {
         dominant
     }
 
-    // Matches in less than a quarter of the change are chance, as when one text replaces another.
+    // Repeated rows can match by chance, so look for a common step in each strip.
+    // A small scrolling pane can still count if nearly all its matches agree.
     fn scrolled(&self) -> bool {
-        let read = |s: &Strip| s.picks.iter().filter(|p| p.dy != 0).count();
-        let changed: usize = self.strips.iter().map(|s| s.changed).sum();
-        4 * self.strips.iter().map(read).sum::<usize>() >= changed
+        let (mut changed, mut read, mut agree) = (0usize, 0usize, 0usize);
+        for strip in &self.strips {
+            changed += strip.changed;
+            for &Pick { dy, .. } in &strip.picks {
+                if dy != 0 {
+                    read += 1;
+                    agree += usize::from(Some(dy) == strip.dominant);
+                }
+            }
+        }
+        (4 * read >= changed && 2 * agree >= read)
+            || (16 * read >= changed && 10 * agree >= 9 * read)
     }
 
     /// For each 16x16 cell, row-major, how many rows further down its content was in the picture
