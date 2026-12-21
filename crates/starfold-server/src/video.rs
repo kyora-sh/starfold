@@ -2512,6 +2512,30 @@ pub(crate) fn resize_due(hub: &Hub) -> bool {
     req.is_some()
 }
 
+trait CaptureEvents {
+    fn needs_rebuild(&self) -> bool;
+    fn pump(&mut self) -> Result<(), String>;
+}
+
+impl CaptureEvents for Capturer {
+    fn needs_rebuild(&self) -> bool {
+        Capturer::needs_rebuild(self)
+    }
+
+    fn pump(&mut self) -> Result<(), String> {
+        Capturer::pump(self)
+    }
+}
+
+// a display change still in pump's queue must not count as the size a viewer asked for
+fn pump_and_check_restart(cap: &mut impl CaptureEvents, hub: &Hub) -> Result<bool, String> {
+    if cap.needs_rebuild() {
+        return Ok(true);
+    }
+    cap.pump()?;
+    Ok(cap.needs_rebuild() || resize_due(hub))
+}
+
 fn capture_loop(
     cap: &mut Capturer,
     cfg: VideoConfig,
@@ -2528,12 +2552,7 @@ fn capture_loop(
 
     loop {
         hub.drain_wake();
-        if cap.needs_rebuild() {
-            return Ok(());
-        }
-        cap.pump()?;
-        // a display change still in pump's queue must not count as the size a viewer asked for
-        if cap.needs_rebuild() || resize_due(&hub) {
+        if pump_and_check_restart(cap, &hub)? {
             return Ok(());
         }
         note_changes(cap, &hub);
