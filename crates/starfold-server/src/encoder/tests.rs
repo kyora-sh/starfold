@@ -541,6 +541,27 @@ mod scroll_streams {
     }
 
     #[test]
+    fn scrolls_to_the_edges_decode() {
+        let (w, h, count) = (958, 538, 8);
+        for (dy, threads) in [(22, 1), (22, 4), (-22, 4)] {
+            let mut page = Picture::new(w, h + 22 * count);
+            page.y = text(w, page.h);
+            for (i, (u, v)) in page.u.iter_mut().zip(&mut page.v).enumerate() {
+                let (x, y) = (i % (w / 2), i / (w / 2));
+                *u = (96 + 32 * (y / 7 % 3)) as u8;
+                *v = (96 + 32 * (x / 16 % 3)) as u8;
+            }
+            run(w, h, threads, Hints::On, count, dy, |p, f| {
+                let top = 22 * if dy > 0 { f } else { count - 1 - f };
+                p.y.copy_from_slice(&page.y[top * w..][..w * h]);
+                let (from, len) = (top / 2 * (w / 2), w / 2 * (h / 2));
+                p.u.copy_from_slice(&page.u[from..][..len]);
+                p.v.copy_from_slice(&page.v[from..][..len]);
+            });
+        }
+    }
+
+    #[test]
     fn no_scroll_is_byte_identical() {
         for kind in ["typing", "noise", "still"] {
             let stream = |hints| {

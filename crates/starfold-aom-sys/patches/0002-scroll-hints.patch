@@ -304,7 +304,7 @@
  }
 
  /*!\brief AV1 inter mode selection based on Non-RD optimized model.
-@@ -3690,13 +3746,50 @@
+@@ -3690,13 +3746,52 @@
        x->sb_me_block = 0;
    }
 
@@ -329,8 +329,10 @@
 +      const int_mv nearest = search_state.frame_mv[NEARESTMV][LAST_FRAME];
 +      const unsigned int sad =
 +          last_sad(cpi, x, bsize, pre, sf, scroll_mv.as_mv, pred_buf);
-+      const unsigned int LIMIT = 2;
-+      extra = sad <= LIMIT * pixels_in_block &&
++      const unsigned int visible =
++          AOMMIN(block_size_wide[bsize], cm->width - mi_col * MI_SIZE) *
++          AOMMIN(block_size_high[bsize], cm->height - mi_row * MI_SIZE);
++      extra = sad <= 2 * visible &&
 +              sad < last_sad(cpi, x, bsize, pre, sf, kZeroMv, pred_buf) &&
 +              (nearest.as_int == scroll_mv.as_int || nearest.as_int == 0 ||
 +               sad < last_sad(cpi, x, bsize, pre, sf, nearest.as_mv,
@@ -358,7 +360,7 @@
      }
 
      int is_single_pred = 1;
-@@ -3734,7 +3827,20 @@
+@@ -3734,7 +3829,20 @@
 
      // Check the inter mode can be skipped based on mode statistics and speed
      // features settings.
@@ -380,7 +382,7 @@
                                &force_mv_inter_layer, &is_single_pred,
                                &this_mode, &last_comp_ref_frame, &ref_frame,
                                &ref_frame2, idx, svc_mv, force_skip_low_temp_var,
-@@ -3771,12 +3877,17 @@
+@@ -3771,12 +3879,17 @@
  #if CONFIG_AV1_TEMPORAL_DENOISING
              &zero_last_cost_orig, denoise_svc_pickmode,
  #endif

@@ -319,7 +319,7 @@ fn encoder_entries(usage: &str) -> String {
     let scroll = match cfg!(feature = "libaom") {
         true => {
             "libaom gets the distance text has scrolled, found from the picture, so a scroll \
-             needs fewer bytes (default false)"
+             can take fewer bytes (default false)"
         }
         false => "accepted and ignored: this build's encoders take no scroll hints",
     };
