@@ -38,6 +38,7 @@ struct Strip {
     runs: Vec<Run>,
     picks: Vec<Pick>,
     dominant: Option<i16>,
+    changed: usize,
 }
 
 struct Votes {
@@ -128,6 +129,7 @@ impl Strip {
     ) {
         self.runs.clear();
         self.picks.fill(Pick::default());
+        self.changed = 0;
         let mut indexed = false;
         let mut prev = 0;
         for b in 0..self.picks.len() {
@@ -135,6 +137,7 @@ impl Strip {
             if still.is_some_and(|m| m[i] != 0 && m[i + 1] != 0) {
                 continue;
             }
+            self.changed += 1;
             if search && !indexed {
                 work.index(&self.keys);
                 indexed = true;
@@ -203,6 +206,7 @@ impl Scroll {
                 runs: Vec::with_capacity(COPIES * h),
                 picks: vec![Pick::default(); bands],
                 dominant: None,
+                changed: 0,
             })
             .collect();
         Some(Box::new(Self {
@@ -262,6 +266,13 @@ impl Scroll {
         dominant
     }
 
+    // A scroll read from less than a quarter of the change says nothing about the rest of it.
+    fn fills(&self) -> bool {
+        let read = |s: &Strip| s.picks.iter().filter(|p| p.dy != 0).count();
+        let changed: usize = self.strips.iter().map(|s| s.changed).sum();
+        4 * self.strips.iter().map(read).sum::<usize>() >= changed
+    }
+
     // Refresh the signatures even on pictures that cannot use a hint.
     pub(super) fn detect(
         &mut self,
@@ -286,6 +297,7 @@ impl Scroll {
             strip.ties(left.last(), right.first());
         }
         let dominant = self.dominants()?;
+        let fill = self.fills();
         self.hints.fill(0);
         for (b, hints) in self.hints.chunks_exact_mut(cols).enumerate() {
             let y = b * 16;
@@ -324,7 +336,7 @@ impl Scroll {
                 }
             }
             for (c, hint) in hints.iter_mut().enumerate() {
-                if *hint != 0 || !changed(c) {
+                if !fill || *hint != 0 || !changed(c) {
                     continue;
                 }
                 let i = (c / (PITCH / 16)).min(self.strips.len() - 1);

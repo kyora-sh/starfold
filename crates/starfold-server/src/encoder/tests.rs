@@ -379,7 +379,7 @@ mod scroll_streams {
         Wrong,
     }
 
-    // A terminal page of hexadecimal words in a 5 by 7 font.
+    // A page of hexadecimal words in a 5 by 7 font: lines of uneven length, some empty.
     fn text(w: usize, h: usize) -> Vec<u8> {
         const FONT: [[u8; 7]; 16] = [
             [14, 17, 19, 21, 25, 17, 14],
@@ -402,7 +402,12 @@ mod scroll_streams {
         let mut page = vec![232; w * h];
         let mut seed = 41u32;
         for line in page.chunks_mut(w * 18) {
-            for x in (8..w - 5).step_by(8) {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            let end = match seed >> 29 {
+                0 => 0,
+                n => (w - 5) * n as usize / 7,
+            };
+            for x in (8..end).step_by(8) {
                 if x % 72 == 0 {
                     continue;
                 }
@@ -418,6 +423,18 @@ mod scroll_streams {
             }
         }
         page
+    }
+
+    fn unchanged(last: &[u8], p: &Picture) -> Vec<u8> {
+        let cell = |i: usize| {
+            let (x, y) = (i % p.w.div_ceil(16) * 16, i / p.w.div_ceil(16) * 16);
+            (y..(y + 16).min(p.h)).all(|r| {
+                let row = r * p.w + x..r * p.w + (x + 16).min(p.w);
+                last[row.clone()] == p.y[row]
+            })
+        };
+        let cells = p.w.div_ceil(16) * p.h.div_ceil(16);
+        (0..cells).map(|i| u8::from(cell(i))).collect()
     }
 
     fn check(stream: &[u8], frames: &[Vec<u8>], w: usize, h: usize) {
@@ -465,8 +482,15 @@ mod scroll_streams {
         let mut stream = Vec::new();
         let mut frames = Vec::new();
         for f in 0..count {
+            let last = p.y.clone();
             draw(&mut p, f);
-            let aus = encode_one(&mut enc, &p, f as i64 * 33, false);
+            let mut map = unchanged(&last, &p);
+            let opts = EncodeOptions {
+                pts_ms: f as i64 * 33,
+                static_mbs: Some(&mut map),
+                ..Default::default()
+            };
+            let aus = enc.encode(&p.view(), opts).unwrap();
             assert_eq!(aus.len(), 1);
             assert_eq!(aus[0].keyframe, f == 0);
             let expected = match hints {
@@ -489,10 +513,15 @@ mod scroll_streams {
     }
 
     fn scroll(w: usize, h: usize, dy: usize, threads: u32, hints: Hints, count: usize) -> usize {
+        let still = text(w, h);
         let page = text(w, h + dy * (count - 1));
         run(w, h, threads, hints, count, dy as i16, |p, f| {
-            let start = f * dy * w;
-            p.y.copy_from_slice(&page[start..start + w * h]);
+            p.y.copy_from_slice(&still);
+            for y in 88..h - 40 {
+                let from = (y + f * dy) * w;
+                p.y[y * w + 232..(y + 1) * w - 200]
+                    .copy_from_slice(&page[from + 232..from + w - 200]);
+            }
         })
         .len()
     }
