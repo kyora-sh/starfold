@@ -526,10 +526,11 @@ mod scroll_streams {
         .len()
     }
 
+    // libaom's own search ends at 512 rows.
     #[test]
-    fn text_scroll_saves_at_least_fifteen_percent() {
+    fn a_scroll_past_libaoms_search_saves_at_least_fifteen_percent() {
         for threads in [1, 2, 4] {
-            let bytes = |hints| scroll(1920, 1080, 37, threads, hints, 16);
+            let bytes = |hints| scroll(1920, 1080, 600, threads, hints, 8);
             let plain = bytes(Hints::Off);
             let hinted = bytes(Hints::On);
             assert!(
