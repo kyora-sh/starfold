@@ -215,7 +215,9 @@ fn meaning(e: &Encoder, flag: &str) -> Option<&'static str> {
     match flag {
         "preset" => e.preset,
         "crf" => e.crf,
-        "scroll-hints" if e.name == "libaom" => Some("vertical scroll hints"),
+        "scroll-hints" if e.name == "libaom" || (e.name == "x264" && cfg!(x264_scroll_hints)) => {
+            Some("vertical scroll hints")
+        }
         "paintover-crf" => e
             .paintover_crf
             .then_some(match (e.hardware, e.uncapped_only) {
@@ -378,16 +380,17 @@ mod tests {
     }
 
     #[test]
-    fn only_libaom_reads_scroll_hints() {
+    fn scroll_hint_readers_follow_the_build() {
         assert!(FLAGS.contains(&"scroll-hints"));
         for e in ENCODERS {
             for uncapped in [false, true] {
-                assert_eq!(reads(e.name, "scroll-hints", uncapped), e.name == "libaom");
+                let expected = e.name == "libaom" || (e.name == "x264" && cfg!(x264_scroll_hints));
+                assert_eq!(reads(e.name, "scroll-hints", uncapped), expected);
             }
         }
         assert_eq!(
             readers("scroll-hints").len(),
-            usize::from(cfg!(feature = "libaom"))
+            usize::from(cfg!(feature = "libaom")) + usize::from(cfg!(x264_scroll_hints))
         );
     }
 

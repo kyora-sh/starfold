@@ -5,7 +5,7 @@
 mod aom;
 #[cfg(feature = "libaom")]
 pub use aom::{set_stored_screens, threads as aom_threads};
-#[cfg(feature = "libaom")]
+#[cfg(any(feature = "libaom", x264_scroll_hints))]
 pub use scroll::set_scroll_hints;
 #[cfg_attr(
     not(any(feature = "libaom", feature = "svt-av1", target_os = "linux", windows)),
@@ -38,7 +38,7 @@ mod nvenc;
 mod qsv;
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub use qsv::{helper_main, HELPER_FLAG};
-#[cfg(feature = "libaom")]
+#[cfg(any(feature = "libaom", x264_scroll_hints))]
 mod scroll;
 #[cfg(any(feature = "libaom", feature = "x264"))]
 pub(crate) mod sharpness;

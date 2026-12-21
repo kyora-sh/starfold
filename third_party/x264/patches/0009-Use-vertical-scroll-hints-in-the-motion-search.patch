@@ -1,0 +1,246 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Elia <83713217+eliahilse@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 20:25:00 +0100
+Subject: [PATCH 9/9] Use vertical scroll hints in the motion search
+
+Try the supplied displacement against the previous picture. Take a
+cheap match early and leave the rest to the normal motion search.
+With no hint, analysis is unchanged.
+---
+ common/frame.c    |  4 ++-
+ common/frame.h    |  6 ++--
+ encoder/analyse.c | 90 +++++++++++++++++++++++++++++++++++++++++-
+ x264.h            | 11 +++++++
+ 4 files changed, 105 insertions(+), 6 deletions(-)
+
+diff --git a/common/frame.c b/common/frame.c
+index 17a403a..5258f44 100644
+--- a/common/frame.c
++++ b/common/frame.c
+@@ -3,7 +3,8 @@
+  *****************************************************************************
+  * modified by the starfold project (https://github.com/kyora-sh/starfold)
+  * and contributors, 2026-11-04, 2026-11-05, 2026-11-19, 2026-12-21:
+- * unchanged macroblocks are skipped; see its third_party/x264/patches
++ * unchanged macroblocks are skipped; optional vertical scroll hints
++ * added 2026-12-21; see its third_party/x264/patches
+  *
+  * Copyright (C) 2003-2025 x264 project
+  *
+@@ -495,6 +496,7 @@ int x264_frame_copy_picture( x264_t *h, x264_frame_t *dst, x264_picture_t *src )
+     dst->i_pic_struct = src->i_pic_struct;
+     dst->extra_sei  = src->extra_sei;
+     dst->opaque     = src->opaque;
++    dst->scroll_rows = h->frames.i_delay ? NULL : src->prop.scroll_rows;
+     dst->mb_info    = h->param.analyse.b_mb_info ? src->prop.mb_info : NULL;
+     dst->mb_info_free = h->param.analyse.b_mb_info ? src->prop.mb_info_free : NULL;
+ 
+diff --git a/common/frame.h b/common/frame.h
+index c70dcd0..2d6575e 100644
+--- a/common/frame.h
++++ b/common/frame.h
+@@ -2,8 +2,9 @@
+  * frame.h: frame handling
+  *****************************************************************************
+  * modified by the starfold project (https://github.com/kyora-sh/starfold)
+- * and contributors, 2026-11-04:
+- * unchanged macroblocks are skipped; see its third_party/x264/patches
++ * and contributors, 2026-11-04, 2026-12-21:
++ * unchanged macroblocks are skipped; optional vertical scroll hints
++ * added 2026-12-21; see its third_party/x264/patches
+  *
+  * Copyright (C) 2003-2025 x264 project
+  *
+@@ -180,6 +181,7 @@ typedef struct x264_frame
+     void *opaque;
+ 
+     /* user frame properties */
++    const int16_t *scroll_rows;
+     uint8_t *mb_info;
+     void (*mb_info_free)( void* );
+ 
+diff --git a/encoder/analyse.c b/encoder/analyse.c
+index adb63e1..ba6740b 100644
+--- a/encoder/analyse.c
++++ b/encoder/analyse.c
+@@ -1,6 +1,10 @@
+ /*****************************************************************************
+  * analyse.c: macroblock analysis
+  *****************************************************************************
++ * modified by the starfold project (https://github.com/kyora-sh/starfold)
++ * and contributors, 2026-12-21:
++ * optional vertical scroll hints; see its third_party/x264/patches
++ *
+  * Copyright (C) 2003-2025 x264 project
+  *
+  * Authors: Laurent Aimar <fenrir@via.ecp.fr>
+@@ -1252,11 +1256,11 @@ static void intra_rd_refine( x264_t *h, x264_mb_analysis_t *a )
+ #define REF_COST(list, ref) \
+     (a->p_cost_ref[list][ref])
+ 
+-static void mb_analyse_inter_p16x16( x264_t *h, x264_mb_analysis_t *a )
++static void mb_analyse_inter_p16x16( x264_t *h, x264_mb_analysis_t *a, int scroll )
+ {
+     x264_me_t m;
+     int i_mvc;
+-    ALIGNED_ARRAY_8( int16_t, mvc,[8],[2] );
++    ALIGNED_ARRAY_8( int16_t, mvc,[9],[2] );
+     int i_halfpel_thresh = INT_MAX;
+     int *p_halfpel_thresh = (a->b_early_terminate && h->mb.pic.i_fref[0]>1) ? &i_halfpel_thresh : NULL;
+ 
+@@ -1284,6 +1288,11 @@ static void mb_analyse_inter_p16x16( x264_t *h, x264_mb_analysis_t *a )
+         else
+         {
+             x264_mb_predict_mv_ref16x16( h, 0, i_ref, mvc, &i_mvc );
++            if( !i_ref && scroll )
++            {
++                mvc[i_mvc][0] = 0;
++                mvc[i_mvc++][1] = scroll;
++            }
+             x264_me_search_ref( h, &m, mvc, i_mvc, p_halfpel_thresh );
+         }
+ 
+@@ -2912,6 +2921,73 @@ static inline void mb_analyse_qp_rd( x264_t *h, x264_mb_analysis_t *a )
+     }
+ }
+ 
++#define SCROLL_SAD 60
++
++/* P_SKIP caches its unclipped predictor. At height <= 4000, two vectors
++ * into the padded picture differ by less than 8192 pixels vertically,
++ * keeping every vertical MVD within bs_write_se's table for CAVLC. */
++static int scroll_vector( x264_t *h )
++{
++    if( !h->fenc->scroll_rows || PARAM_INTERLACED || h->param.i_height > 4000 ||
++        h->fenc->i_qpplus1 != X264_QP_AUTO || h->sh.b_weighted_pred ||
++        h->fdec->i_frame - h->fref[0][0]->i_frame != 1 )
++        return 0;
++    int mv = 4 * h->fenc->scroll_rows[h->mb.i_mb_xy];
++    if( mv < h->mb.mv_min_spel[1] || mv > h->mb.mv_max_spel[1] )
++        return 0;
++    return mv;
++}
++
++static int take_scroll( x264_t *h, x264_mb_analysis_t *a, int mv )
++{
++    ALIGNED_4( int16_t mvp[2] );
++    x264_mb_predict_mv_16x16( h, 0, 0, mvp );
++    const uint16_t *cost = h->cost_mv[a->i_qp];
++    int stride = h->mb.pic.i_stride[0];
++    pixel *src = h->mb.pic.p_fenc[0];
++    pixel *ref = h->mb.pic.p_fref[0][0][0] + (mv / 4) * stride;
++    int sad = h->pixf.sad[PIXEL_16x16]( src, FENC_STRIDE, ref, stride );
++    int hint_cost = sad + cost[-mvp[0]] + cost[mv - mvp[1]];
++    if( hint_cost >= SCROLL_SAD * x264_lambda_tab[a->i_qp] )
++        return 0;
++
++    /* Check P_SKIP first so duplicate vectors pay no MVD cost. */
++    ALIGNED_ARRAY_32( pixel, pix,[16*16] );
++    const int16_t zero[2] = { 0, 0 };
++    const int16_t *preds[] = { h->mb.cache.pskip_mv, mvp, zero };
++    uint32_t checked[3];
++    for( int i = 0; i < 3; i++ )
++    {
++        const int16_t *pred = preds[i];
++        int mx = x264_clip3( pred[0], h->mb.mv_min[0], h->mb.mv_max[0] );
++        int my = x264_clip3( pred[1], h->mb.mv_min[1], h->mb.mv_max[1] );
++        checked[i] = pack16to32_mask( mx, my );
++        /* A matching MVP has zero MVD and the same bounded cost as the hint. */
++        if( (i == 1 && !mvp[0] && mvp[1] == mv) || (i && checked[i] == checked[0]) ||
++            (i == 2 && checked[i] == checked[1]) )
++            continue;
++        intptr_t pred_stride = 16;
++        pixel *p = h->mc.get_ref( pix, &pred_stride, h->mb.pic.p_fref[0][0], stride,
++                                  mx, my, 16, 16, x264_weight_none );
++        int pred_sad = h->pixf.sad[PIXEL_16x16]( src, FENC_STRIDE, p, pred_stride );
++        int mv_cost = i ? cost[mx - mvp[0]] + cost[my - mvp[1]] : 0;
++        if( hint_cost >= pred_sad + mv_cost )
++            return 0;
++    }
++
++    int xy = h->mb.i_mb_xy;
++    a->l0.me16x16.i_ref = 0;
++    a->l0.me16x16.mv[0] = 0;
++    a->l0.me16x16.mv[1] = mv;
++    h->mb.i_partition = D_16x16;
++    h->mb.i_type = P_L0;
++    CP32( h->mb.mvr[0][0][xy], a->l0.me16x16.mv );
++    for( int i = 1; i < h->mb.pic.i_fref[0]; i++ )
++        M32( h->mb.mvr[0][i][xy] ) = 0;
++    analyse_update_cache( h, a );
++    return 1;
++}
++
+ /*****************************************************************************
+  * x264_macroblock_analyse:
+  *****************************************************************************/
+@@ -2953,6 +3029,7 @@ intra_analysis:
+     else if( h->sh.i_type == SLICE_TYPE_P )
+     {
+         int b_skip = 0;
++        int scroll = 0;
+ 
+         h->mc.prefetch_ref( h->mb.pic.p_fref[0][0][h->mb.i_mb_x&3], h->mb.pic.i_stride[0], 0 );
+ 
+@@ -2993,6 +3070,12 @@ intra_analysis:
+                 else if( h->param.analyse.b_mb_info_update )
+                     h->fdec->mb_info[h->mb.i_mb_xy] &= ~X264_MBINFO_CONSTANT;
+             }
++            else if( (scroll = scroll_vector( h )) && take_scroll( h, &analysis, scroll ) )
++            {
++                if( analysis.i_mbrd )
++                    mb_init_fenc_cache( h, 0 );
++                goto finish_inter;
++            }
+ 
+             int skip_invalid = h->i_thread_frames > 1 && h->mb.cache.pskip_mv[1] > h->mb.mv_max_spel[1];
+             /* If the current macroblock is off the frame, just skip it. */
+@@ -3035,7 +3118,7 @@ skip_analysis:
+ 
+             mb_analyse_load_costs( h, &analysis );
+ 
+-            mb_analyse_inter_p16x16( h, &analysis );
++            mb_analyse_inter_p16x16( h, &analysis, scroll );
+ 
+             if( h->mb.i_type == P_SKIP )
+             {
+@@ -3721,6 +3804,7 @@ skip_analysis:
+     if( analysis.i_mbrd == 3 && !IS_SKIP(h->mb.i_type) )
+         mb_analyse_qp_rd( h, &analysis );
+ 
++finish_inter:
+     h->mb.b_trellis = h->param.analyse.i_trellis;
+     h->mb.b_noise_reduction = h->mb.b_noise_reduction || (!!h->param.analyse.i_noise_reduction && !IS_INTRA( h->mb.i_type ));
+ 
+diff --git a/x264.h b/x264.h
+index cc22f05..52b155b 100644
+--- a/x264.h
++++ b/x264.h
+@@ -1,6 +1,10 @@
+ /*****************************************************************************
+  * x264.h: x264 public header
+  *****************************************************************************
++ * modified by the starfold project (https://github.com/kyora-sh/starfold)
++ * and contributors, 2026-12-21:
++ * optional vertical scroll hints; see its third_party/x264/patches
++ *
+  * Copyright (C) 2003-2025 x264 project
+  *
+  * Authors: Laurent Aimar <fenrir@via.ecp.fr>
+@@ -850,6 +854,13 @@ typedef struct x264_image_properties_t
+     #define X264_MBINFO_CONSTANT   (1U<<0)
+     /* More flags may be added in the future. */
+ 
++    /* one value per macroblock in raster order: how many rows further down
++     * the content was in the previous picture. 0 = none, NULL = no hints.
++     * read only while x264_encoder_encode copies and encodes this picture.
++     * use only with no delayed frames and keep valid until the call returns.
++     * a wrong hint can cost quality or bits, never correctness. */
++    const int16_t *scroll_rows;
++
+     /* Out: SSIM of the the frame luma (if x264_param_t.b_ssim is set) */
+     double f_ssim;
+     /* Out: Average PSNR of the frame (if x264_param_t.b_psnr is set) */
+-- 
+2.39.5
+

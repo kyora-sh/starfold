@@ -32,6 +32,7 @@ vcpkg_from_gitlab(
         0006-Align-changed-luma-runs-to-the-AVX-512-copy-s-64-bytes.patch
         0007-Respect-thread-slice-boundaries-when-skipping-constant-macroblocks.patch
         0008-Mark-the-files-modified-by-starfold.patch
+        0009-Use-vertical-scroll-hints-in-the-motion-search.patch
 )
 
 function(mark_modified path)

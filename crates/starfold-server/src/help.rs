@@ -316,17 +316,23 @@ fn encoder_entries(usage: &str) -> String {
         }
         false => "accepted and ignored: this build's encoders keep no stored screens",
     };
-    let scroll = match cfg!(feature = "libaom") {
-        true => {
-            "libaom gets the distance text has scrolled, found from the picture, so a scroll \
-             can take fewer bytes (default false)"
-        }
-        false => "accepted and ignored: this build's encoders take no scroll hints",
+    let readers: Vec<_> = build_facts::readers("scroll-hints")
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect();
+    let scroll = if readers.is_empty() {
+        "accepted and ignored: this build's encoders take no scroll hints".to_string()
+    } else {
+        format!(
+            "tell {} how far text has scrolled, measured from the picture, so a scroll \
+             can take fewer bytes (default false)",
+            readers.join(" and ")
+        )
     };
     usage
         .replace("THREADS_ENTRY\n", &entry("--encoder-threads", threads))
         .replace("STORED_ENTRY\n", &entry("--stored-screens", stored))
-        .replace("SCROLL_ENTRY\n", &entry("--scroll-hints", scroll))
+        .replace("SCROLL_ENTRY\n", &entry("--scroll-hints", &scroll))
         .replace("CRF_ENTRY\n", &entry("--crf", &crf))
         .replace("ENCODER_ENTRY\n", &entry("--encoder", &encoder))
         .replace("PRESET_ENTRY\n", &entry("--preset", &preset))
@@ -453,15 +459,27 @@ mod tests {
             !cfg!(feature = "libaom"),
             "{text}"
         );
-        assert!(words.contains("--scroll-hints"), "{text}");
+        let scroll = words
+            .split_once("--scroll-hints ")
+            .unwrap()
+            .1
+            .split("--")
+            .next()
+            .unwrap();
         assert_eq!(
-            words.contains("so a scroll can take fewer bytes (default false)"),
+            scroll.contains("libaom"),
             cfg!(feature = "libaom"),
             "{text}"
         );
+        assert_eq!(scroll.contains("x264"), cfg!(x264_scroll_hints), "{text}");
         assert_eq!(
-            words.contains("accepted and ignored: this build's encoders take no scroll hints"),
-            !cfg!(feature = "libaom"),
+            scroll.contains("so a scroll can take fewer bytes (default false)"),
+            cfg!(any(feature = "libaom", x264_scroll_hints)),
+            "{text}"
+        );
+        assert_eq!(
+            scroll.contains("accepted and ignored: this build's encoders take no scroll hints"),
+            !cfg!(any(feature = "libaom", x264_scroll_hints)),
             "{text}"
         );
         assert!(!text.contains("_ENTRY"), "{text}");
