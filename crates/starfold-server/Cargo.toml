@@ -73,7 +73,7 @@ futures-util = { version = "0.3", default-features = false, features = [
 png = "0.18"
 base64 = "0.22"
 getrandom = "0.3"
-zip = { version = "7", default-features = false, features = [
+zip = { version = "9.0.5", default-features = false, features = [
 	"deflate-flate2-zlib-rs",
 ] }
 starfold-aom-sys = { path = "../starfold-aom-sys", version = "=0.1.1", optional = true }

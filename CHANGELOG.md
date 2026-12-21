@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixes
+
+- Downloading a folder with files over 4 GiB gives a zip that unzip, 7-Zip and Python can read. Before, they refused it
+
 ## 0.5.0
 
 Video and audio travel on QUIC by default, beside the WebSocket: the server also listens on a UDP port (see below for moving it or turning it off). The browser client gains a 1:1 view and sharp pixels at exactly 2x, and the libaom encoder predicts from the picture you just left. It also fixes wrong pixels at the picture's edges from AV1 with two or more encoder threads, which 0.3.2, 0.4.0 and 0.4.1 have.
