@@ -2486,6 +2486,20 @@ fn note_changes(cap: &mut Capturer, hub: &Hub) {
     }
 }
 
+/// The screen for screenshots, None if `known` and nothing changed since, and whether it may
+/// be kept until a change is reported.
+#[cfg(target_os = "linux")]
+fn snapshot(cap: &mut Capturer, known: bool) -> Result<(Option<Vec<u8>>, bool), String> {
+    let bgrx = cap.snapshot(known)?;
+    Ok((bgrx, cap.tracks_changes()))
+}
+
+/// Only the X11 capture is relied on to report every change: nothing is kept elsewhere.
+#[cfg(not(target_os = "linux"))]
+fn snapshot(cap: &mut Capturer, _known: bool) -> Result<(Option<Vec<u8>>, bool), String> {
+    Ok((Some(cap.snapshot()?), false))
+}
+
 fn capture_loop(
     cap: &mut Capturer,
     cfg: VideoConfig,
@@ -2517,16 +2531,22 @@ fn capture_loop(
             // are copied here (the framebuffer is live); the PNG is made off this thread.
             // The capturer takes the damage for exactly these pixels with them, so the
             // screenshot's seq covers what it shows and nothing drawn after it.
-            let bgrx = cap.snapshot()?;
+            // Nothing is copied when every request already has the screen as it is.
+            let seq = hub.activity.seq();
+            let known = snaps.iter().all(|s| s.have == Some(seq));
+            let (bgrx, tracked) = snapshot(cap, known)?;
             note_changes(cap, &hub);
-            let shot = Arc::new(crate::record::Snapshot {
-                width: w,
-                height: h,
-                bgrx,
-                seq: hub.activity.seq(),
+            let shot = bgrx.map(|bgrx| {
+                Arc::new(crate::record::Snapshot {
+                    width: w,
+                    height: h,
+                    bgrx,
+                    seq: hub.activity.seq(),
+                    tracked,
+                })
             });
-            for tx in snaps {
-                let _ = tx.send(shot.clone());
+            for s in snaps {
+                let _ = s.tx.send(shot.clone());
             }
         }
         eng.replan();

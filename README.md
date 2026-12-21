@@ -426,6 +426,14 @@ id=$(curl -u ":$STARFOLD_PASSWORD" -s -X POST localhost:6901/record/start | jq -
 curl -u ":$STARFOLD_PASSWORD" -o clip.mp4 -X POST "localhost:6901/record/stop?id=$id"
 ```
 
+On Linux a screenshot shows the screen up to the last change the X server has reported (XDamage,
+as for `/wait`). While it reports none, every request gets the same PNG, with an `ETag`: send that
+back as `If-None-Match` and the answer is an empty 304. Pixels that change without a report, such as
+a process writing into the X server's framebuffer without an X request, show up only with the next
+change that is reported. No request forces a fresh picture. On macOS and Windows, with
+`STARFOLD_DIRECT_FB=1` in use, and when the X server has XDamage but refuses to watch the screen with
+it, every screenshot is made anew and has no `ETag`.
+
 **Breaking change:** recording is off unless starfold runs with `--enable-recording`; without it
 the three `/record` routes answer 403 (`"recording": false`). A recording's id is now a
 32-character string: scripts need `jq -r .id` where they had `jq .id`.

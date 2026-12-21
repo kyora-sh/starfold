@@ -10,6 +10,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{ChangeWindowAttributesAux, ConnectionExt as _};
+use x11rb::protocol::xtest::ConnectionExt as _;
 
 /// The tests pick free display numbers and must not race for them.
 static DISPLAYS: Mutex<()> = Mutex::new(());
@@ -153,25 +154,47 @@ fn free_port() -> u16 {
         .port()
 }
 
-/// The centre pixel of `/screenshot`, as 0xRRGGBB.
-fn centre_pixel(port: u16) -> u32 {
+/// The head and the body of `/screenshot`, asked with these extra header lines.
+fn screenshot(port: u16, extra: &str) -> (String, Vec<u8>) {
     let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
     s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
-    s.write_all(b"GET /screenshot HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
-        .unwrap();
+    let req =
+        format!("GET /screenshot HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n{extra}\r\n");
+    s.write_all(req.as_bytes()).unwrap();
     let mut res = Vec::new();
     s.read_to_end(&mut res).unwrap();
     let split = res.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
-    let head = String::from_utf8_lossy(&res[..split]);
+    let head = String::from_utf8_lossy(&res[..split]).into_owned();
+    (head, res[split + 4..].to_vec())
+}
+
+/// The centre pixel of `/screenshot`, as 0xRRGGBB.
+fn centre_pixel(port: u16) -> u32 {
+    let (head, png) = screenshot(port, "");
     assert!(head.starts_with("HTTP/1.1 200"), "{head}");
-    let mut reader = png::Decoder::new(std::io::Cursor::new(&res[split + 4..]))
+    centre(&png)
+}
+
+/// Whether every pixel of the picture is white.
+fn is_white(png: &[u8]) -> bool {
+    decode(png).0.iter().all(|&b| b == 255)
+}
+
+fn centre(png: &[u8]) -> u32 {
+    let (img, w, h) = decode(png);
+    let i = (h / 2 * w + w / 2) * 3;
+    u32::from_be_bytes([0, img[i], img[i + 1], img[i + 2]])
+}
+
+/// The RGB pixels of a PNG, its width and its height.
+fn decode(png: &[u8]) -> (Vec<u8>, usize, usize) {
+    let mut reader = png::Decoder::new(std::io::Cursor::new(png))
         .read_info()
         .unwrap();
     let mut img = vec![0; reader.output_buffer_size().unwrap()];
     let info = reader.next_frame(&mut img).unwrap();
-    let (w, h) = (info.width as usize, info.height as usize);
-    let i = (h / 2 * w + w / 2) * 3;
-    u32::from_be_bytes([0, img[i], img[i + 1], img[i + 2]])
+    img.truncate(info.buffer_size());
+    (img, info.width as usize, info.height as usize)
 }
 
 /// The segment the capture reads directly, if any.
@@ -345,4 +368,88 @@ fn asked_for_capture_of_screen_1_reads_screen_1() {
     drop(sf);
     let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(px, 0xff0000, "centre pixel {px:06x}, :{n}.1 is ff0000");
+}
+
+/// Each colour is asked for right after it is painted, with no time for the damage to
+/// arrive on its own: a screenshot kept from before must never answer. Read in place, the
+/// framebuffer can change without damage (the pointer), so nothing is kept.
+#[test]
+fn a_screenshot_shows_every_change_and_is_kept_until_the_next() {
+    let _one = DISPLAYS.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(l) = layout("screenshot-kept") else {
+        return;
+    };
+    for direct in [false, true] {
+        let port = free_port();
+        let log = l.dir.join(format!("starfold-kept-{direct}.log"));
+        let _sf = starfold(&format!(":{}", l.b), direct, port, &log);
+        assert_eq!(chosen(&read_log(&log)), direct.then_some(l.shm_b));
+        for i in 1..=40u32 {
+            let rgb = i * 0x050301;
+            paint(&format!(":{}", l.b), rgb);
+            let (head, png) = screenshot(port, "");
+            assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+            assert_eq!(centre(&png), rgb, "direct {direct}, change {i}");
+            assert!(
+                screenshot(port, "").1 == png,
+                "unchanged, so the same bytes"
+            );
+            if direct {
+                assert!(!head.contains("etag: "), "{head}");
+                continue;
+            }
+            let tag = head.lines().find(|l| l.starts_with("etag: ")).unwrap();
+            let (head, body) = screenshot(port, &format!("If-None-Match: {}\r\n", &tag[6..]));
+            assert!(head.starts_with("HTTP/1.1 304"), "{head}");
+            assert!(body.is_empty());
+        }
+    }
+}
+
+/// Moves the pointer to `x`, `y`.
+fn point(conn: &impl Connection, root: u32, x: i16, y: i16) {
+    conn.xtest_fake_input(6, 0, x11rb::CURRENT_TIME, root, x, y, 0)
+        .unwrap()
+        .check()
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+}
+
+/// starfold hides Xvfb's own cursor while it serves, so a pointer move changes no
+/// screenshot on either path. That a shown cursor would be drawn, and that GetImage leaves
+/// it out all the same, is `getimage_leaves_out_a_pointer_xvfb_has_drawn` in capture.rs.
+#[test]
+fn moving_the_pointer_changes_no_screenshot() {
+    let _one = DISPLAYS.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(l) = layout("pointer") else {
+        return;
+    };
+    let display = format!(":{}", l.b);
+    let (conn, screen) = x11rb::connect(Some(&display)).unwrap();
+    let root = conn.setup().roots[screen].root;
+    let [font, cursor] = [(); 2].map(|_| conn.generate_id().unwrap());
+    conn.open_font(font, b"cursor").unwrap();
+    // XC_box_spiral of the core cursor font, black.
+    conn.create_glyph_cursor(cursor, font, font, 20, 21, 0, 0, 0, 0, 0, 0)
+        .unwrap();
+    conn.change_window_attributes(root, &ChangeWindowAttributesAux::new().cursor(cursor))
+        .unwrap()
+        .check()
+        .unwrap();
+    for direct in [false, true] {
+        let port = free_port();
+        let log = l.dir.join(format!("starfold-pointer-{direct}.log"));
+        let _sf = starfold(&display, direct, port, &log);
+        assert_eq!(chosen(&read_log(&log)), direct.then_some(l.shm_b));
+        paint(&display, 0xffffff);
+        for (x, y) in [(320, 240), (100, 100), (320, 240)] {
+            point(&conn, root, x, y);
+            let (head, png) = screenshot(port, "");
+            assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+            assert!(
+                is_white(&png),
+                "direct {direct}: the pointer shows at {x},{y}"
+            );
+        }
+    }
 }

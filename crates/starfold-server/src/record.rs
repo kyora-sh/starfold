@@ -1,6 +1,8 @@
 //! Screenshots and recordings over HTTP, for agents and scripts:
 //!
-//! - `GET /screenshot`: the screen as a PNG.
+//! - `GET /screenshot`: the screen as a PNG, with an `ETag`; 304 to an `If-None-Match`
+//!   that names it while the screen has not changed. Made anew each time, with no `ETag`,
+//!   where a capture can change without the server seeing it.
 //! - `GET /record?seconds=N`: records N seconds, returns an MP4.
 //! - `POST /record/start` -> `{"id": "..."}`, then `POST /record/stop?id=...`: returns an
 //!   MP4 of everything in between. Only a holder of the id that start returned can stop a
@@ -45,7 +47,7 @@ use crate::hub::Hub;
 use crate::mp4;
 use axum::body::Body;
 use axum::extract::{Query, Request, State};
-use axum::http::{header, StatusCode};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
 use parking_lot::Mutex;
@@ -168,6 +170,9 @@ pub struct Recorder {
     active: Mutex<HashMap<String, Active>>,
     /// Numbers recordings in the log; never an id.
     next: AtomicU64,
+    shot: Mutex<Option<Shot>>,
+    /// Random per process, in every `ETag`: change numbers start over with the server.
+    run: String,
 }
 
 struct Active {
@@ -243,10 +248,10 @@ pub fn settings(a: &HashMap<String, String>) -> Result<Settings, String> {
         })
 }
 
-/// A recording's id: 128 random bits from the system, as 32 hex digits.
+/// A recording's id, or a server run's: 128 random bits from the system, as 32 hex digits.
 fn new_id() -> String {
     let mut bytes = [0u8; 16];
-    getrandom::fill(&mut bytes).expect("random recording id");
+    getrandom::fill(&mut bytes).expect("random id");
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
@@ -971,6 +976,8 @@ impl Recorder {
             budget: Arc::default(),
             active: Mutex::new(HashMap::new()),
             next: AtomicU64::new(1),
+            shot: Mutex::new(None),
+            run: new_id(),
         })
     }
 }
@@ -982,6 +989,8 @@ pub struct Snapshot {
     pub bgrx: Vec<u8>,
     /// The latest change (`/wait`) the pixels include.
     pub seq: u64,
+    /// The pixels can't change without `seq` moving on, so they may be kept.
+    pub tracked: bool,
 }
 
 impl Snapshot {
@@ -1004,15 +1013,85 @@ fn err(code: StatusCode, msg: impl Into<String>) -> Response {
         .into_response()
 }
 
-pub async fn screenshot(State(r): State<Arc<Recorder>>) -> Response {
+/// A request to the capture thread for the screen's pixels.
+pub struct SnapshotRequest {
+    /// The change the caller's last screenshot includes.
+    pub have: Option<u64>,
+    /// None: the screen is still as it was at `have`.
+    pub tx: oneshot::Sender<Option<Arc<Snapshot>>>,
+}
+
+/// The last screenshot made: its bytes serve every request until the screen changes.
+#[derive(Clone)]
+struct Shot {
+    seq: u64,
+    tracked: bool,
+    png: Bytes,
+}
+
+/// Whether an `If-None-Match` names `etag` (compared weakly, as RFC 9110 asks for it).
+fn names_etag(headers: &HeaderMap, etag: &str) -> bool {
+    headers
+        .get_all(header::IF_NONE_MATCH)
+        .iter()
+        .map(|v| v.as_bytes().trim_ascii())
+        .any(|v| {
+            v == b"*"
+                || v.split(|b| *b == b',').any(|t| {
+                    let t = t.trim_ascii();
+                    t.strip_prefix(b"W/").unwrap_or(t) == etag.as_bytes()
+                })
+        })
+}
+
+pub async fn screenshot(State(r): State<Arc<Recorder>>, headers: HeaderMap) -> Response {
+    let last = r.shot.lock().clone();
     let (tx, rx) = oneshot::channel();
-    r.hub.snapshots.lock().push(tx);
+    r.hub.snapshots.lock().push(SnapshotRequest {
+        have: last.as_ref().map(|s| s.seq),
+        tx,
+    });
     r.hub.wake();
     let Ok(Ok(frame)) = tokio::time::timeout(Duration::from_secs(5), rx).await else {
         return err(StatusCode::SERVICE_UNAVAILABLE, "no frame from capture");
     };
-    let seq = frame.seq;
-    let png = tokio::task::spawn_blocking(move || {
+    let shot = match (frame, last) {
+        (Some(frame), _) => {
+            if !frame.tracked {
+                *r.shot.lock() = None;
+            }
+            match encode(frame).await {
+                Ok(shot) => {
+                    let mut last = r.shot.lock();
+                    if shot.tracked && last.as_ref().is_none_or(|l| l.seq < shot.seq) {
+                        *last = Some(shot.clone());
+                    }
+                    shot
+                }
+                Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e),
+            }
+        }
+        (None, Some(last)) => last,
+        (None, None) => return err(StatusCode::SERVICE_UNAVAILABLE, "no frame from capture"),
+    };
+    let etag = format!("\"{}-{}\"", r.run, shot.seq);
+    let mut res = if shot.tracked && names_etag(&headers, &etag) {
+        StatusCode::NOT_MODIFIED.into_response()
+    } else {
+        ([(header::CONTENT_TYPE, "image/png")], shot.png).into_response()
+    };
+    let h = res.headers_mut();
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    if shot.tracked {
+        h.insert(header::ETAG, HeaderValue::try_from(etag).unwrap());
+    }
+    // For `/wait?change&since=`: changes after this screenshot.
+    crate::compat::insert_header(h, "x-starfold-seq", HeaderValue::from(shot.seq));
+    res
+}
+
+async fn encode(frame: Arc<Snapshot>) -> Result<Shot, String> {
+    tokio::task::spawn_blocking(move || {
         let (w, h) = (frame.width as u32, frame.height as u32);
         let mut out = Vec::new();
         let mut enc = png::Encoder::new(&mut out, w, h);
@@ -1021,31 +1100,15 @@ pub async fn screenshot(State(r): State<Arc<Recorder>>) -> Response {
         enc.set_compression(png::Compression::Fast);
         enc.write_header()
             .and_then(|mut w| w.write_image_data(&frame.to_rgb()))
-            .map(|_| out)
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        Ok(Shot {
+            seq: frame.seq,
+            tracked: frame.tracked,
+            png: out.into(),
+        })
     })
-    .await;
-    match png {
-        Ok(Ok(png)) => {
-            let mut res = (
-                [
-                    (header::CONTENT_TYPE, "image/png"),
-                    (header::CACHE_CONTROL, "no-store"),
-                ],
-                png,
-            )
-                .into_response();
-            // For `/wait?change&since=`: changes after this screenshot.
-            crate::compat::insert_header(
-                res.headers_mut(),
-                "x-starfold-seq",
-                header::HeaderValue::from(seq),
-            );
-            res
-        }
-        Ok(Err(e)) => err(StatusCode::INTERNAL_SERVER_ERROR, e),
-        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
-    }
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// The segment count and the end reason, on every answer with a clip.
