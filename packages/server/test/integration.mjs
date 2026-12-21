@@ -71,6 +71,24 @@ function ours() {
 	return found;
 }
 
+const others = () =>
+	ours().flatMap((p) => {
+		try {
+			const line = readFileSync(`/proc/${p}/cmdline`)
+				.toString()
+				.replaceAll('\0', ' ')
+				.trim();
+			const state = /^State:\s+(\S)/m.exec(
+				readFileSync(`/proc/${p}/status`, 'utf8')
+			)?.[1];
+			return /^(\S*\/)?Xvfb /.test(line) || state === 'Z'
+				? []
+				: [`${p} ${state} ${line}`];
+		} catch {
+			return [];
+		}
+	});
+
 function start(cmd, args, opts = {}) {
 	const p = spawn(cmd, args, {
 		env: baseEnv,
@@ -242,23 +260,6 @@ setInterval(() => {}, 1000);
 			10_000,
 			async () => !(await healthy(url)) && serverPid() === null
 		);
-		const others = () =>
-			ours().flatMap((p) => {
-				try {
-					const line = readFileSync(`/proc/${p}/cmdline`)
-						.toString()
-						.replaceAll('\0', ' ')
-						.trim();
-					const state = /^State:\s+(\S)/m.exec(
-						readFileSync(`/proc/${p}/status`, 'utf8')
-					)?.[1];
-					return /^(\S*\/)?Xvfb /.test(line) || state === 'Z'
-						? []
-						: [`${p} ${state} ${line}`];
-				} catch {
-					return [];
-				}
-			});
 		try {
 			await until(
 				'processes outlived the parent',

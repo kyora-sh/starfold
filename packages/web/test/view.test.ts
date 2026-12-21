@@ -38,6 +38,29 @@ describe('fitHeight', () => {
 	});
 });
 
+function openEmbed(w: number, h: number, split = 540) {
+	const box = container(w, h);
+	const handle = mount(box as unknown as HTMLElement, {
+		connect: { url: 'wss://host.example/ws' },
+	});
+	const worker = FakeWorker.all[0];
+	const stripes = [
+		[0, split],
+		[split, 1080 - split],
+	];
+	worker.emit({ t: 'hello', ...desk, stripes });
+	const paint = () =>
+		worker.emit({
+			t: 'frames',
+			parts: [0, 1].map((i) => ({ i, frame: { close() {} } })),
+		});
+	const rendering = () =>
+		box.children[0].children
+			.filter((e) => e.tagName === 'video' || e.tagName === 'canvas')
+			.map((e) => e.style.imageRendering);
+	return { box, handle, worker, paint, rendering };
+}
+
 describe('the picture of an embed', () => {
 	let env: Env;
 	beforeEach(() => {
@@ -45,31 +68,8 @@ describe('the picture of an embed', () => {
 	});
 	afterEach(() => env.restore());
 
-	function open(w: number, h: number, split = 540) {
-		const box = container(w, h);
-		const handle = mount(box as unknown as HTMLElement, {
-			connect: { url: 'wss://host.example/ws' },
-		});
-		const worker = FakeWorker.all[0];
-		const stripes = [
-			[0, split],
-			[split, 1080 - split],
-		];
-		worker.emit({ t: 'hello', ...desk, stripes });
-		const paint = () =>
-			worker.emit({
-				t: 'frames',
-				parts: [0, 1].map((i) => ({ i, frame: { close() {} } })),
-			});
-		const rendering = () =>
-			box.children[0].children
-				.filter((e) => e.tagName === 'video' || e.tagName === 'canvas')
-				.map((e) => e.style.imageRendering);
-		return { box, handle, worker, paint, rendering };
-	}
-
 	test('is pixelated at exactly 2x only, in stripes made before and after', () => {
-		const { box, handle, paint, rendering } = open(1920, 1080);
+		const { box, handle, paint, rendering } = openEmbed(1920, 1080);
 		paint();
 		expect(rendering()).toEqual(['', '', '']);
 		env.window.devicePixelRatio = 2;
@@ -96,7 +96,7 @@ describe('the picture of an embed', () => {
 		] as const) {
 			env.window.devicePixelRatio = ratio;
 			FakeWorker.all = [];
-			const { handle, paint, rendering } = open(w, h, split);
+			const { handle, paint, rendering } = openEmbed(w, h, split);
 			paint();
 			expect([w, h, ratio, rendering()]).toEqual([w, h, ratio, want]);
 			handle.unmount();
@@ -105,7 +105,7 @@ describe('the picture of an embed', () => {
 
 	test('is pixelated in a browser that only has the canvas, and after a switch to it', () => {
 		env.window.devicePixelRatio = 2;
-		const { handle, worker, paint, rendering } = open(1920, 1080);
+		const { handle, worker, paint, rendering } = openEmbed(1920, 1080);
 		paint();
 		worker.emit({ t: 'surface', s: 'canvas' });
 		expect(rendering()).toEqual(['pixelated']);
@@ -115,14 +115,18 @@ describe('the picture of an embed', () => {
 		handle.unmount();
 		delete (globalThis as Record<string, unknown>).MediaStreamTrackGenerator;
 		FakeWorker.all = [];
-		const canvas = open(1920, 1080);
+		const canvas = openEmbed(1920, 1080);
 		expect(canvas.rendering()).toEqual(['pixelated']);
 		canvas.handle.unmount();
 	});
 
 	test('is twice its size in device pixels, and fits again when the stripes change', () => {
 		env.window.devicePixelRatio = 2;
-		const { box, handle, worker, paint, rendering } = open(1984, 1116, 544);
+		const { box, handle, worker, paint, rendering } = openEmbed(
+			1984,
+			1116,
+			544
+		);
 		const size = () =>
 			['width', 'height'].map(
 				(k) => +parseFloat(box.children[0].style[k]).toFixed(6)
@@ -139,7 +143,7 @@ describe('the picture of an embed', () => {
 	});
 
 	test('follows a pixel ratio that only a window resize tells of', () => {
-		const { handle, paint, rendering } = open(1920, 1080);
+		const { handle, paint, rendering } = openEmbed(1920, 1080);
 		paint();
 		for (const [ratio, want] of [
 			[2, 'pixelated'],
@@ -157,7 +161,7 @@ describe('the picture of an embed', () => {
 	});
 
 	test('follows the pixel ratio with one listener, gone after unmount', () => {
-		const { handle } = open(800, 450);
+		const { handle } = openEmbed(800, 450);
 		for (const ratio of [1.25, 2, 1]) {
 			env.window.devicePixelRatio = ratio;
 			env.media.at(-1)!.dispatchEvent(new Event('change'));
@@ -180,6 +184,12 @@ describe('a 1:1 embed', () => {
 		handle = null;
 		env.restore();
 	});
+
+	const flushFrames = () => {
+		const now = [...env.frames.values()];
+		env.frames.clear();
+		for (const f of now) f(1000);
+	};
 
 	function open(box: FakeEl, view?: MountOptions['view'], measured = true) {
 		handle = mount(box as unknown as HTMLElement, {
@@ -219,18 +229,23 @@ describe('a 1:1 embed', () => {
 					clientY: y,
 				})
 			);
-		const run = () => {
-			const now = [...env.frames.values()];
-			env.frames.clear();
-			for (const f of now) f(1000);
-		};
 		const videos = () => surface.children.filter((e) => e.tagName === 'video');
 		const resize = (w: number, h: number) => {
 			box.clientWidth = w;
 			box.clientHeight = h;
 			measure();
 		};
-		return { port, surface, sent, at, run, videos, video, resize, hello };
+		return {
+			port,
+			surface,
+			sent,
+			at,
+			run: flushFrames,
+			videos,
+			video,
+			resize,
+			hello,
+		};
 	}
 
 	test('fit stays the default, and an unknown view throws before a worker starts', () => {

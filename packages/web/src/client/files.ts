@@ -112,6 +112,31 @@ async function walk(entry: FileSystemEntry): Promise<Picked[]> {
 	return (await Promise.all(children.map(walk))).flat();
 }
 
+function download(path: string) {
+	const a = document.createElement('a');
+	a.href = api('download', { path });
+	a.download = '';
+	document.body.append(a);
+	a.click();
+	a.remove();
+}
+
+function groupStatus(g: Group, current = 0) {
+	const pct = g.bytes ? ((g.sent + current) / g.bytes) * 100 : 100;
+	g.row.querySelector<HTMLElement>('.f-bar i')!.style.width = `${pct}%`;
+	const n = `${g.done} of ${g.files} file${g.files === 1 ? '' : 's'}`;
+	status(g.row, `${n} · ${Math.floor(pct)}% of ${size(g.bytes)}`);
+}
+
+function groupFinished(g: Group, dir: string) {
+	if (g.done + g.failed < g.files) return;
+	if (g.failed) status(g.row, `${g.failed} of ${g.files} files failed`, 'err');
+	else {
+		status(g.row, `Uploaded to ${label(dir)}`, 'done');
+		setTimeout(() => g.row.remove(), 6000);
+	}
+}
+
 export function createFiles(app: App) {
 	const panel = el('files');
 	const list = el('files-list');
@@ -266,15 +291,6 @@ export function createFiles(app: App) {
 		list.scrollTop = top;
 	}
 
-	function download(path: string) {
-		const a = document.createElement('a');
-		a.href = api('download', { path });
-		a.download = '';
-		document.body.append(a);
-		a.click();
-		a.remove();
-	}
-
 	// Uploads run one at a time, each to the folder that was open when it was added.
 	// A folder gets one row for all of its files.
 	const queue: Upload[] = [];
@@ -321,21 +337,6 @@ export function createFiles(app: App) {
 		row.querySelector('.f-name')!.textContent = name;
 		uploads.prepend(row);
 		return row;
-	}
-	function groupStatus(g: Group, current = 0) {
-		const pct = g.bytes ? ((g.sent + current) / g.bytes) * 100 : 100;
-		g.row.querySelector<HTMLElement>('.f-bar i')!.style.width = `${pct}%`;
-		const n = `${g.done} of ${g.files} file${g.files === 1 ? '' : 's'}`;
-		status(g.row, `${n} · ${Math.floor(pct)}% of ${size(g.bytes)}`);
-	}
-	function groupFinished(g: Group, dir: string) {
-		if (g.done + g.failed < g.files) return;
-		if (g.failed)
-			status(g.row, `${g.failed} of ${g.files} files failed`, 'err');
-		else {
-			status(g.row, `Uploaded to ${label(dir)}`, 'done');
-			setTimeout(() => g.row.remove(), 6000);
-		}
 	}
 	function pump() {
 		const u = busy ? undefined : queue.shift();
