@@ -92,7 +92,7 @@ jobs:
           )
           echo "flavours=[$(IFS=,; echo "${flavours[*]}")]" >> "$GITHUB_OUTPUT"
           echo "names=$(printf '%s\n' "${flavours[@]}" | sed -n 's/.*"name": "\([^"]*\)".*/\1/p' | tr '\n' ' ')" >> "$GITHUB_OUTPUT"
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ github.sha }}
       - id: commit
@@ -142,7 +142,7 @@ jobs:
       VERSION: ${{ needs.version.outputs.version }}
       RELEASE_FLAVOURS: ${{ needs.version.outputs.flavour_names }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ needs.version.outputs.commit }}
           submodules: true
@@ -160,7 +160,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
-      - uses: actions/cache@v4
+      - uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
@@ -169,7 +169,7 @@ jobs:
           key: cargo-release-${{ matrix.flavour.name }}-linux-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: cargo-release-${{ matrix.flavour.name }}-linux-${{ env.RUST_TOOLCHAIN }}-
       - id: cargo-about
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/cargo-about
           key: cargo-about-${{ env.CARGO_ABOUT }}-cli-${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_TOOLCHAIN }}
@@ -227,7 +227,7 @@ jobs:
             .github/release/smoke-linux.sh "dist/$ARCHIVE.tar.gz" "$VERSION" '${{ matrix.flavour.licence }}' \
             libyuv0 libopus0 libpulse0
       - run: tar -tzvf "dist/$ARCHIVE.tar.gz"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: ${{ env.ARCHIVE }}
           path: dist/
@@ -252,7 +252,7 @@ jobs:
       PKG_CONFIG_ALLOW_CROSS: '1'
       PKG_CONFIG_LIBDIR: /usr/lib/aarch64-linux-gnu/pkgconfig:/usr/share/pkgconfig
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ needs.version.outputs.commit }}
           submodules: true
@@ -288,7 +288,7 @@ jobs:
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
           targets: aarch64-unknown-linux-gnu
-      - uses: actions/cache@v4
+      - uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
@@ -297,7 +297,7 @@ jobs:
           key: cargo-release-${{ matrix.flavour.name }}-linux-arm64-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: cargo-release-${{ matrix.flavour.name }}-linux-arm64-${{ env.RUST_TOOLCHAIN }}-
       - id: cargo-about
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/cargo-about
           key: cargo-about-${{ env.CARGO_ABOUT }}-cli-${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_TOOLCHAIN }}
@@ -340,7 +340,7 @@ jobs:
       - name: Package
         run: .github/release/package.sh "$VERSION" "$ARCHIVE" target/aarch64-unknown-linux-gnu/release/starfold tar.gz dist "$RUNNER_TEMP"/licenses/*
       - run: tar -tzvf "dist/$ARCHIVE.tar.gz"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: ${{ env.ARCHIVE }}
           path: dist/
@@ -362,7 +362,7 @@ jobs:
       # link opus statically so the binary needs nothing from homebrew at run time.
       OPUS_STATIC: '1'
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ needs.version.outputs.commit }}
           submodules: true
@@ -402,7 +402,7 @@ jobs:
         run: |
           lib=$(third_party/x264/build.sh "$RUNNER_TEMP/x264")
           echo "STARFOLD_X264_LIB=$lib" >> "$GITHUB_ENV"
-      - uses: actions/cache@v4
+      - uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
@@ -411,7 +411,7 @@ jobs:
           key: cargo-release-${{ matrix.flavour.name }}-macos-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: cargo-release-${{ matrix.flavour.name }}-macos-${{ env.RUST_TOOLCHAIN }}-
       - id: cargo-about
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/cargo-about
           key: cargo-about-${{ env.CARGO_ABOUT }}-cli-${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_TOOLCHAIN }}
@@ -464,7 +464,7 @@ jobs:
       - name: Package
         run: .github/release/package.sh "$VERSION" "$ARCHIVE" target/release/starfold tar.gz dist "$RUNNER_TEMP"/licenses/*
       - run: tar -tzvf "dist/$ARCHIVE.tar.gz"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: ${{ env.ARCHIVE }}
           path: dist/
@@ -490,7 +490,7 @@ jobs:
       VCPKGRS_TRIPLET: x64-mingw-static
       VCPKG_BINARY_SOURCES: clear;files,${{ github.workspace }}/.vcpkg-cache,readwrite
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ needs.version.outputs.commit }}
           submodules: true
@@ -505,17 +505,17 @@ jobs:
           aptq() { local limit=$1; shift; sudo timeout -k 10 "$limit" env DEBIAN_FRONTEND=noninteractive apt-get -q -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 "$@"; }
           deps() { aptq 180 update && aptq 720 install -y mingw-w64 nasm cmake ninja-build perl pkg-config libclang-dev esbuild zip unzip; }
           deps || { echo "::warning::package install failed or stalled; repairing and retrying once"; sudo timeout -k 10 180 env DEBIAN_FRONTEND=noninteractive dpkg --configure -a || true; deps; }
-      - uses: actions/cache@v4
+      - uses: actions/cache@v6
         if: matrix.flavour.x264
         with:
           path: .vcpkg-cache
           key: vcpkg-x64-mingw-static-${{ env.VCPKG_BASELINE }}-x264-libyuv-opus-${{ hashFiles('third_party/x264/**') }}
-      - uses: actions/cache@v4
+      - uses: actions/cache@v6
         if: ${{ !matrix.flavour.x264 }}
         with:
           path: .vcpkg-cache
           key: vcpkg-x64-mingw-static-${{ env.VCPKG_BASELINE }}-libyuv-opus
-      - uses: actions/cache@v4
+      - uses: actions/cache@v6
         with:
           path: .vcpkg-downloads
           key: vcpkg-downloads-${{ env.VCPKG_BASELINE }}-v1
@@ -543,7 +543,7 @@ jobs:
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
           targets: x86_64-pc-windows-gnu
-      - uses: actions/cache@v4
+      - uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
@@ -552,7 +552,7 @@ jobs:
           key: cargo-release-${{ matrix.flavour.name }}-windows-gnu-${{ env.RUST_TOOLCHAIN }}-${{ matrix.flavour.x264 && hashFiles('third_party/x264/**') || '' }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: cargo-release-${{ matrix.flavour.name }}-windows-gnu-${{ env.RUST_TOOLCHAIN }}-${{ matrix.flavour.x264 && hashFiles('third_party/x264/**') || '' }}-
       - id: cargo-about
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/cargo-about
           key: cargo-about-${{ env.CARGO_ABOUT }}-cli-${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_TOOLCHAIN }}
@@ -621,7 +621,7 @@ jobs:
       - name: Package
         run: .github/release/package.sh "$VERSION" "$ARCHIVE" target/x86_64-pc-windows-gnu/release/starfold.exe zip dist "$RUNNER_TEMP"/licenses/*
       - run: unzip -l "dist/$ARCHIVE.zip"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: ${{ env.ARCHIVE }}
           path: dist/
@@ -641,7 +641,7 @@ jobs:
       run:
         working-directory: python/starfold
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ needs.version.outputs.commit }}
       - run: cat .github/pins.env >> "$GITHUB_ENV"
@@ -690,7 +690,7 @@ jobs:
           unzip -l "$wheel"
           unzip -l "$server"
           tar -tzf "$sdist"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: starfold-python-${{ env.VERSION }}
           path: dist/
@@ -705,7 +705,7 @@ jobs:
     env:
       VERSION: ${{ needs.version.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ needs.version.outputs.commit }}
       - run: cat .github/pins.env >> "$GITHUB_ENV"
@@ -732,7 +732,7 @@ jobs:
           python3 -I ../.github/release/versions.py check package-json "$f" "$VERSION"
           sha256sum "$f" > "$f.sha256"
           tar -tzvf "$f"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: starfold-web-embed-${{ env.VERSION }}
           path: dist/
@@ -751,14 +751,14 @@ jobs:
     env:
       VERSION: ${{ needs.version.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ needs.version.outputs.commit }}
       - run: cat .github/pins.env >> "$GITHUB_ENV"
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: ${{ env.BUN_VERSION }}
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: ${{ env.NODE_VERSION }}
       - uses: astral-sh/setup-uv@v7
@@ -766,11 +766,11 @@ jobs:
           version: ${{ env.UV_VERSION }}
       - run: bun install --frozen-lockfile
       # The default flavour's archives only (starfold-<version>-<target>, never starfold-x264-*).
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           pattern: starfold-${{ env.VERSION }}-*
           path: artifacts
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: starfold-python-${{ env.VERSION }}
           path: artifacts/starfold-python-${{ env.VERSION }}
@@ -801,13 +801,13 @@ jobs:
             cat "$RUNNER_TEMP/wheels.log"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: starfold-npm-${{ env.VERSION }}
           path: ${{ runner.temp }}/npm/
           retention-days: 30
           if-no-files-found: error
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: starfold-wheels-${{ env.VERSION }}
           path: ${{ runner.temp }}/wheels/
@@ -844,23 +844,23 @@ jobs:
       VERSION: ${{ needs.version.outputs.version }}
       PLATFORM: ${{ matrix.platform }}
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: starfold-npm-${{ env.VERSION }}
           path: npm
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: starfold-wheels-${{ env.VERSION }}
           path: wheels
       # The client's wheel, and starfold-server's pure wheel, which stands in for the Linux platform
       # wheels when LINUX_WHEELS is 0.
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: starfold-python-${{ env.VERSION }}
           path: python
       # The guard both SDKs run the server under, on this system's /bin/sh (dash on Linux, bash
       # 3.2 in sh mode on macOS) with stand-in servers; Windows runs the server without one.
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ needs.version.outputs.commit }}
           path: src
@@ -870,7 +870,7 @@ jobs:
             python/starfold-server/src/starfold_server/_native.py
           sparse-checkout-cone-mode: false
       - run: cat src/.github/pins.env >> "$GITHUB_ENV"
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: ${{ env.NODE_VERSION }}
       - uses: astral-sh/setup-uv@v7
@@ -1030,7 +1030,7 @@ jobs:
     runs-on: kyora-2x4
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ needs.version.outputs.commit }}
           submodules: true
@@ -1039,7 +1039,7 @@ jobs:
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
       - run: command -v xz || sudo apt-get install -y xz-utils
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: dist
       # The downloads are checked as a set first; then sources are staged outside dist/ and
@@ -1057,7 +1057,7 @@ jobs:
       # Whenever the release job won't run (anything but a pushed tag), sources are uploaded
       # too, so the run's download is the whole release set; on a pushed tag the release job's
       # download holds only the build artifacts.
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: github.event_name != 'push' || github.ref_type != 'tag'
         with:
           name: dry-run-x264-source-${{ needs.version.outputs.version }}
@@ -1087,7 +1087,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ needs.version.outputs.commit }}
           # History and tags, to find the previous release's tag.
@@ -1098,7 +1098,7 @@ jobs:
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
       - run: command -v xz || sudo apt-get install -y xz-utils
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: dist
       - name: The downloaded set
@@ -1178,7 +1178,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ needs.version.outputs.commit }}
           submodules: true
@@ -1198,7 +1198,7 @@ jobs:
           .github/release/crates.sh dry-run
       # The staged web client, for the publish job to package without building. Only after the
       # release job, so its download of every artifact never sees this one.
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: needs.release.result == 'success'
         with:
           name: crate-web-${{ needs.version.outputs.version }}
@@ -1217,12 +1217,12 @@ jobs:
       contents: read
       id-token: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ needs.version.outputs.commit }}
           submodules: true
       - run: cat .github/pins.env >> "$GITHUB_ENV"
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: crate-web-${{ needs.version.outputs.version }}
           path: crates/starfold-server/web
@@ -1268,7 +1268,7 @@ jobs:
       VERSION: ${{ needs.version.outputs.version }}
     steps:
       # The scripts and pins only, so no file of the repository (an .npmrc, say) is where npm reads it.
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ needs.version.outputs.commit }}
           sparse-checkout: |
@@ -1277,17 +1277,17 @@ jobs:
             .github/release/npm-has.sh
           sparse-checkout-cone-mode: false
       - run: cat .github/pins.env >> "$GITHUB_ENV"
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: starfold-web-embed-${{ needs.version.outputs.version }}
           path: dist/web
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: starfold-npm-${{ needs.version.outputs.version }}
           path: dist/npm
       # Trusted publishing needs npm 11.5.1 or newer and Node 22.14.0 or newer
       # (https://docs.npmjs.com/trusted-publishers).
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: ${{ env.NODE_VERSION }}
       - run: npm install -g "npm@$NPM_VERSION" && npm --version
@@ -1330,7 +1330,7 @@ jobs:
       VERSION: ${{ needs.version.outputs.version }}
     steps:
       # npm-has.sh and pins only, so no file of the repository (an .npmrc, say) is where npm reads it.
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ needs.version.outputs.commit }}
           sparse-checkout: |
@@ -1338,15 +1338,15 @@ jobs:
             .github/release/npm-has.sh
           sparse-checkout-cone-mode: false
       - run: cat .github/pins.env >> "$GITHUB_ENV"
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: starfold-web-embed-${{ needs.version.outputs.version }}
           path: dist/web
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: starfold-npm-${{ needs.version.outputs.version }}
           path: dist/npm
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: ${{ env.NODE_VERSION }}
       - run: npm install -g "npm@$NPM_VERSION" && npm --version
@@ -1407,17 +1407,17 @@ jobs:
     env:
       VERSION: ${{ needs.version.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ needs.version.outputs.commit }}
           sparse-checkout: .github/pins.env
           sparse-checkout-cone-mode: false
       - run: cat .github/pins.env >> "$GITHUB_ENV"
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: starfold-python-${{ needs.version.outputs.version }}
           path: dist
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: starfold-wheels-${{ needs.version.outputs.version }}
           path: dist
@@ -1454,7 +1454,7 @@ jobs:
     env:
       VERSION: ${{ needs.version.outputs.version }}
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: starfold-python-${{ needs.version.outputs.version }}
           path: dist
@@ -1487,7 +1487,7 @@ jobs:
     env:
       VERSION: ${{ needs.version.outputs.version }}
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: starfold-wheels-${{ needs.version.outputs.version }}
           path: dist
