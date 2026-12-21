@@ -7,10 +7,11 @@
 //! libaom's real-time path skips a block whose source didn't change only when LAST is a
 //! reference, so this is what makes it re-code a still picture.
 //!
-//! Slots 0 and 7 trade places on a switch, keeping the working picture and the one
-//! just left. Slots 1 to 6 keep sharpened screens. An exact return predicts from
-//! its stored screen alone. A partial return can use an earlier picture alongside
-//! LAST. A keyframe starts over in slot 0.
+//! Slots 0 and 7 hold the working picture and the one just left. A switch writes
+//! the other slot. LAST always names the working picture so unchanged blocks keep
+//! their detail. A partial return can also use GOLDEN, even when it names the slot
+//! being overwritten. Slots 1 to 6 keep sharpened screens. An exact return uses
+//! its stored screen alone as GOLDEN. A keyframe starts over in slot 0.
 
 mod kept;
 use kept::Kept;
@@ -160,6 +161,7 @@ pub struct Aom {
     duration: u64,
     announced: bool,
     fresh: bool,
+    capped: bool,
     sharpness: Sharpness,
     /// None with `--stored-screens=false`.
     kept: Option<Box<Kept>>,
@@ -197,9 +199,8 @@ pub(crate) fn as_qp(q: c_int) -> i32 {
         .unwrap_or(51) as i32
 }
 
-/// Keep unused names off the refreshed slot so rate control doesn't count every frame
-/// as golden. On a hold, disabled LAST2 names the new destination for libaom to refresh.
-/// A picture that is predicted from and overwritten goes by LAST, for the same reason.
+// keep unused names off the refreshed slot so rate control doesn't count every frame
+// as golden. on a hold, disabled LAST2 names the new destination for libaom to refresh.
 pub(crate) fn references(refine: bool, plan: Plan) -> ffi::aom_svc_ref_frame_config_t {
     let screen = plan.screen;
     let mut c: ffi::aom_svc_ref_frame_config_t = unsafe { std::mem::zeroed() };
@@ -234,9 +235,6 @@ pub(crate) fn references(refine: bool, plan: Plan) -> ffi::aom_svc_ref_frame_con
             c.ref_idx[GOLDEN] = k as c_int;
             c.reference[GOLDEN] = 1;
         }
-    }
-    if plan.golden == Some(plan.refresh) {
-        c.ref_idx.swap(LAST, GOLDEN);
     }
     c
 }
@@ -315,6 +313,7 @@ impl Aom {
                 duration: (1000 / c.fps.max(1)).max(1) as u64,
                 announced: false,
                 fresh: true,
+                capped: false,
                 sharpness: Sharpness::new(blocks, 51),
                 kept: STORED_SCREENS
                     .load(Ordering::Relaxed)
@@ -467,23 +466,20 @@ impl Aom {
         )
     }
 
-    fn set_max_quantizer(&mut self, q: u32) -> Result<(), EncodeError> {
-        let mut cfg = *self.cfg;
-        cfg.rc_max_quantizer = q;
+    // only a successful restore clears the temporary ceiling.
+    fn configure(&mut self, cfg: ffi::aom_codec_enc_cfg_t, what: &str) -> Result<(), EncodeError> {
         let r = unsafe { ffi::aom_codec_enc_config_set(&mut *self.ctx, &cfg) };
         if r != ffi::aom_codec_err_t_AOM_CODEC_OK {
-            return Err(self.error("quantizer ceiling"));
+            return Err(self.error(what));
         }
+        self.capped = cfg.rc_max_quantizer != self.cfg.rc_max_quantizer;
         Ok(())
     }
 
     /// Back to the stream's rate control after a refinement's fixed quantizer, which also
     /// turned adaptive quantisation off.
     fn restore(&mut self) -> Result<(), EncodeError> {
-        let r = unsafe { ffi::aom_codec_enc_config_set(&mut *self.ctx, &*self.cfg) };
-        if r != ffi::aom_codec_err_t_AOM_CODEC_OK {
-            return Err(self.error("rate restore after a refinement"));
-        }
+        self.configure(*self.cfg, "rate restore after a refinement")?;
         self.control(ffi::aome_enc_control_id_AV1E_SET_AQ_MODE, 3)
     }
 
@@ -604,6 +600,9 @@ impl Aom {
                 "macroblock map has fewer than {mbs} entries"
             )));
         }
+        if self.capped {
+            self.configure(*self.cfg, "quantizer restore")?;
+        }
         let key = opts.force_keyframe || self.fresh;
         let still = opts.static_mbs.as_deref().map(|m| &m[..mbs]);
         if let Some(kept) = &mut self.kept {
@@ -663,9 +662,10 @@ impl Aom {
             self.last_plan = plan;
         }
         let ceiling = RETURN_MAX_Q.max(self.cfg.rc_min_quantizer);
-        let capped = plan.cap && ceiling < self.cfg.rc_max_quantizer;
-        if capped {
-            self.set_max_quantizer(ceiling)?;
+        if plan.cap && ceiling < self.cfg.rc_max_quantizer {
+            let mut cfg = *self.cfg;
+            cfg.rc_max_quantizer = ceiling;
+            self.configure(cfg, "quantizer ceiling")?;
         } else if let Some(qp) = fixed {
             let q = quantizer(qp as u8);
             if let Err(e) = self.control(ffi::aome_enc_control_id_AV1E_SET_QUANTIZER_ONE_PASS, q) {
@@ -687,7 +687,7 @@ impl Aom {
         };
         let restored = match fixed {
             Some(_) => self.restore(),
-            None if capped => self.set_max_quantizer(self.cfg.rc_max_quantizer),
+            None if self.capped => self.configure(*self.cfg, "quantizer restore"),
             None => Ok(()),
         };
         let (out, q) = (out?, q?);
@@ -701,14 +701,10 @@ impl Aom {
             kept.coded(self.pts, plan, key || whole);
         }
         let bytes: usize = out.iter().map(|a| a.data.len()).sum();
-        if bytes > 0 {
-            match fixed {
-                Some(qp) if q == quantizer(qp as u8) => self.sharpness.refined(qp, bytes),
-                Some(_) => self.sharpness.refined(as_qp(q), bytes),
-                None => {
-                    self.sharpness.moved(MOTION_QP, still.filter(|_| !whole));
-                }
-            }
+        match fixed {
+            Some(qp) if q == quantizer(qp as u8) => self.sharpness.refined(qp, bytes),
+            Some(_) => self.sharpness.refined(as_qp(q), bytes),
+            None => self.sharpness.moved(MOTION_QP, still.filter(|_| !whole)),
         }
         Ok(out)
     }
@@ -718,10 +714,7 @@ impl VideoEncoder for Aom {
     fn set_rate(&mut self, rate: RateConfig) -> Result<(), EncodeError> {
         let mut cfg = *self.cfg;
         apply(&mut cfg, rate);
-        let r = unsafe { ffi::aom_codec_enc_config_set(&mut *self.ctx, &cfg) };
-        if r != ffi::aom_codec_err_t_AOM_CODEC_OK {
-            return Err(self.error("rate change"));
-        }
+        self.configure(cfg, "rate change")?;
         *self.cfg = cfg;
         self.duration = (1000 / rate.fps.max(1)).max(1) as u64;
         Ok(())

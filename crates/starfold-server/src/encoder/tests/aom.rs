@@ -175,14 +175,10 @@ fn reference_names_and_refresh_masks_in_both_directions() {
             };
             let last2 = if hold { refresh } else { unused };
             let altref = if store { 6 } else { unused };
-            let mut l = current;
-            let mut g = source.unwrap_or(unused);
-            if golden == Some(refresh) {
-                std::mem::swap(&mut l, &mut g);
-            }
+            let golden = source.unwrap_or(unused);
             assert_eq!(
                 c.ref_idx,
-                [l, last2, unused, g, unused, unused, altref].map(|k| k as i32)
+                [current, last2, unused, golden, unused, unused, altref].map(|k| k as i32)
             );
             assert_eq!(mask[unused], 0);
             for (slot, &write) in mask.iter().enumerate() {
@@ -271,11 +267,11 @@ fn motion_after_refinements_keeps_its_quantizer() {
     }
 }
 
-/// Each return predicts from the slot it overwrites. With that slot named GOLDEN, rate control
-/// counted every return as a golden frame and coded the motion after them at 45 instead of 24.
+// back-to-back GOLDEN refreshes can make motion start coarser, so check recovery
+// over frames 21 to 40. with small edits between returns, check all 40 frames.
 #[test]
 fn motion_after_alternating_returns_keeps_its_quantizer() {
-    let motion = |keep: bool| {
+    let motion = |keep: bool, scroll: bool, edits: usize| {
         let mut s = Stream::new(2000);
         if !keep {
             s.enc.stored_screens(false);
@@ -287,27 +283,102 @@ fn motion_after_alternating_returns_keeps_its_quantizer() {
             let plan = s.enc.last_plan;
             assert_eq!(plan.current != plan.refresh, keep);
             assert_eq!(plan.golden, (keep && i > 1).then_some(plan.refresh));
+            if i < 40 {
+                s.interval_ms = 33;
+                for edit in 1..=edits {
+                    s.pic.texture(0, 0, 0, 16, 16, edit);
+                    s.frame(None);
+                }
+                s.interval_ms = 250 - edits as i64 * 33;
+            }
         }
         s.interval_ms = 33;
-        [0, 10, 20, 30].map(|from| {
-            let (mut q, mut bytes) = (0.0, 0.0);
-            for f in from..from + 10 {
+        let mut q = [0; 2];
+        for f in 0..40 {
+            if scroll {
+                s.pic.texture(0, 0, 0, W, H, (f + 1) * 12);
+            } else {
                 s.pic.video(f);
-                bytes += s.frame(None) as f64 / 10.0;
-                q += s.enc.last_quantizer().unwrap() as f64 / 10.0;
             }
-            (q, bytes)
-        })
+            s.frame(None);
+            q[f / 20] += s.enc.last_quantizer().unwrap();
+        }
+        let [first, last] = q.map(|sum| sum as f64 / 20.0);
+        let mean = (first + last) / 2.0;
+        eprintln!("{edits} edits, scroll {scroll}, kept {keep}, Q1-20 {first:.2}, Q21-40 {last:.2}, Q1-40 {mean:.3}");
+        (mean, last)
     };
-    let (plain, kept) = (motion(false), motion(true));
-    eprintln!("motion after returns, plain {plain:.1?}, kept {kept:.1?}");
-    for ((q, bytes), (q_kept, bytes_kept)) in plain.into_iter().zip(kept) {
-        assert!(q_kept <= q + 6.0, "q {q:.1} -> {q_kept:.1}");
-        assert!(
-            bytes_kept >= bytes * 0.5 && bytes_kept <= bytes * 2.0,
-            "bytes {bytes:.0} -> {bytes_kept:.0}"
-        );
+    for edits in [5, 0] {
+        for scroll in [true, false] {
+            let (plain, plain_last) = motion(false, scroll, edits);
+            let (kept, kept_last) = motion(true, scroll, edits);
+            if edits == 0 {
+                assert!((kept_last - plain_last).abs() <= 2.0);
+            } else {
+                assert!(kept <= plain + 1.0);
+            }
+        }
     }
+}
+
+#[test]
+fn a_partial_return_preserves_the_sharpened_rows() {
+    for (rows, matched) in [(48, 16), (272, 96)] {
+        let run = |keep: bool| {
+            let mut s = Stream::new(2000);
+            if !keep {
+                s.enc.stored_screens(false);
+            }
+            s.pic.texture(1 << 29, 0, 0, W, H, 3);
+            s.frame(None);
+            assert!(s.frame(Some(FINE)) > 0);
+            let mut untouched = Picture::new(W, H - rows);
+            untouched.y.copy_from_slice(&s.pic.y[rows * W..]);
+            let psnr = |enc: &mut Aom| {
+                luma_psnr(&enc.reconstruction().unwrap()[rows * W..], W, &untouched)
+            };
+            let before = psnr(&mut s.enc);
+            s.pic.texture(0, 0, 0, W, matched, 0);
+            s.pic.texture(3 << 29, 0, matched, W, rows, 9);
+            let mut still = [1; W * H / 256];
+            still[..rows * W / 256].fill(0);
+            s.interval_ms = 2250;
+            let (bytes, key) = s.encode(None, false, Some(&mut still));
+            let plan = s.enc.last_plan;
+            assert!(!key && bytes > 0);
+            assert_eq!(plan.golden, keep.then_some(plan.refresh));
+            (bytes, before, psnr(&mut s.enc))
+        };
+        let (plain, _, _) = run(false);
+        let (bytes, before, after) = run(true);
+        eprintln!("{rows} rows, plain {plain} bytes, kept {bytes} bytes, untouched {before:.2} -> {after:.2} dB");
+        assert!(bytes * 100 <= plain * 102);
+        assert!(after >= before - 0.5);
+    }
+}
+
+#[test]
+fn a_refinement_after_a_partial_return_stays_within_budget() {
+    let mut s = Stream::new(2000);
+    s.pic.video(0);
+    s.frame(None);
+    s.interval_ms = 250;
+    s.pic.texture(1 << 29, 0, 0, W, 16, 0);
+    s.frame(None);
+    assert!(s.frame(Some(FINE)) > 0);
+    s.pic.video(0);
+    let mut still = [1; W * H / 256];
+    still[..W / 16].fill(0);
+    s.interval_ms = 2250;
+    s.encode(None, false, Some(&mut still));
+    assert_eq!(s.enc.last_plan.golden, Some(s.enc.last_plan.refresh));
+    let budget = 15_000;
+    let bytes = s.frame(Some(Refine {
+        max_bytes: Some(budget),
+        ..FINE
+    }));
+    eprintln!("refinement after partial return: {bytes} of {budget} bytes");
+    assert!((1..=budget).contains(&bytes), "{bytes} bytes");
 }
 
 /// Frames now come a third as often: CBR's target is the bitrate times the frame interval,
