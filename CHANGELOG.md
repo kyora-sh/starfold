@@ -17,6 +17,7 @@
 - The x264 builds use less CPU when little of the screen changes. On a 4 vCPU Linux VM, typing and small windows took 19 to 39 % less encode time and CPU. Scrolling, video and games were unchanged within the noise
 - Linux x264 builds move from x264 r3108 to r3222 and no longer need `libx264-164`
 - `--scroll-hints` (off by default) tells libaom how far text has scrolled, so scrolling a page in AV1 takes fewer bytes: 16 to 39 % fewer in our recordings
+- With seven upstream libaom commits backported as patches, libaom codes AV1 key pictures (the first picture for a new viewer or after a resize or reconnect) 1.3 to 2 times sooner at 1080p with two threads. How ordinary pictures are coded is unchanged; with one thread whole streams stay byte-identical, with more a key picture differs by under 1 % in size
 
 ## 0.5.0
 

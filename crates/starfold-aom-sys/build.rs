@@ -1,6 +1,6 @@
 //! Builds libaom's AV1 encoder from the `aom` submodule: real-time only, no decoder, a
 //! static library, nothing taken from the system. Checks the source and its tools before
-//! cmake starts, and builds a copy of the source with the changes in `patches/` applied.
+//! cmake starts, then builds a copy with the intra block copy and scroll hint patches in `patches/`.
 
 mod patch;
 

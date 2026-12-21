@@ -10,6 +10,13 @@ third_party/libaom/LICENSE libaom-LICENSE.txt all
 third_party/libaom/PATENTS libaom-PATENTS.txt all
 third_party/libaom/LICENSE-fastfeat libaom-LICENSE-fastfeat.txt all
 third_party/libaom/LICENSE-vector libaom-LICENSE-vector.txt all
-crates/starfold-aom-sys/patches/0001-intrabc-reference-borders.patch libaom-0001-intrabc-reference-borders.patch all
+crates/starfold-aom-sys/patches/0001-upstream-3ca3bea9a3-extend-intrabc-frame-borders-with-2-threads.patch libaom-0001-upstream-3ca3bea9a3-extend-intrabc-frame-borders-with-2-threads.patch all
 crates/starfold-aom-sys/patches/0002-scroll-hints.patch libaom-0002-scroll-hints.patch all
+crates/starfold-aom-sys/patches/0003-upstream-ffaff5c59b-store-the-intrabc-hash-table-in-flat-arrays.patch libaom-0003-upstream-ffaff5c59b-store-the-intrabc-hash-table-in-flat-arrays.patch all
+crates/starfold-aom-sys/patches/0004-upstream-6343c41604-build-one-intrabc-hash-table-per-tile-in-parallel.patch libaom-0004-upstream-6343c41604-build-one-intrabc-hash-table-per-tile-in-parallel.patch all
+crates/starfold-aom-sys/patches/0005-upstream-19ad10ac60-pad-the-rows-of-the-intrabc-frame-hash-buffers.patch libaom-0005-upstream-19ad10ac60-pad-the-rows-of-the-intrabc-frame-hash-buffers.patch all
+crates/starfold-aom-sys/patches/0006-upstream-e025e24ca1-share-intrabc-hash-tables-between-tiles.patch libaom-0006-upstream-e025e24ca1-share-intrabc-hash-tables-between-tiles.patch all
+crates/starfold-aom-sys/patches/0007-upstream-f469a9e23e-add-crc-kernels-for-the-intrabc-hash-passes.patch libaom-0007-upstream-f469a9e23e-add-crc-kernels-for-the-intrabc-hash-passes.patch all
+crates/starfold-aom-sys/patches/0008-upstream-05acd5cd25-hash-intrabc-blocks-up-to-8x8-in-one-pass.patch libaom-0008-upstream-05acd5cd25-hash-intrabc-blocks-up-to-8x8-in-one-pass.patch all
+crates/starfold-aom-sys/patches/0009-upstream-b25cd10360-make-intrabc-hashes-independent-of-byte-order.patch libaom-0009-upstream-b25cd10360-make-intrabc-hashes-independent-of-byte-order.patch all
 third_party/libaom/LICENSE-x86inc libaom-LICENSE-x86inc.txt all

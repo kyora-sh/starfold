@@ -732,8 +732,81 @@ fn a_decoder_agrees_after_an_intra_block_copy_keyframe_at_any_thread_count() {
     );
 }
 
+// a 128x128 sheet of 5x7 glyphs repeats across superblocks and tile columns.
+// every 97th cell holds the same unique noise in both pictures.
+fn glyph_screen(repeated: bool) -> Picture {
+    let mut pic = Picture::new(1920, 1080);
+    pic.y.fill(220);
+    let mut noise = 41u32;
+    for y in 0..pic.h / 8 {
+        for x in 0..pic.w / 8 {
+            let cell = y * (pic.w / 8) + x;
+            let start = 8 * y * pic.w + 8 * x;
+            if cell.is_multiple_of(97) {
+                for row in pic.y[start..].chunks_mut(pic.w).take(8) {
+                    for pixel in &mut row[..8] {
+                        noise = noise.wrapping_mul(1664525).wrapping_add(1013904223);
+                        *pixel = (noise >> 24) as u8;
+                    }
+                }
+                continue;
+            }
+            let id = if repeated {
+                (y % 16) * 16 + x % 16
+            } else {
+                cell
+            };
+            let glyph = (id as u64 + 1) * 0x9e37_79b1;
+            for bit in 0..35 {
+                if glyph & (1 << bit) != 0 {
+                    pic.y[start + bit / 5 * pic.w + bit % 5 + 1] = 30;
+                }
+            }
+        }
+    }
+    pic
+}
+
+#[test]
+fn a_repeated_screen_keyframe_uses_intra_block_copy_at_any_thread_count() {
+    if without_ffmpeg("a_repeated_screen_keyframe_uses_intra_block_copy_at_any_thread_count") {
+        return;
+    }
+    let repeated = glyph_screen(true);
+    let unique = glyph_screen(false);
+    for threads in [1, 2, 4] {
+        let open = || {
+            let mut s = Switches::sized(33, threads, repeated.w, repeated.h);
+            s.enc.cap_quantizer(24).unwrap();
+            s
+        };
+        let plain = open().show(&unique);
+        let mut s = open();
+        let bytes = s.show(&repeated);
+        assert!(
+            copies_blocks(&s.data),
+            "{threads} threads, no intra block copy"
+        );
+        assert!(
+            5 * bytes <= 4 * plain,
+            "{threads} threads, {bytes} vs {plain}"
+        );
+
+        let mut pic = repeated.clone();
+        for _ in 0..2 {
+            for row in pic.y.chunks_exact_mut(pic.w) {
+                row.copy_within(..pic.w - 1, 1);
+                row[0] = 220;
+            }
+            s.show(&pic);
+        }
+        s.check();
+    }
+}
+
 struct Switches {
     enc: Aom,
+    size: (usize, usize),
     step: i64,
     data: Vec<u8>,
     frames: Vec<Vec<u8>>,
@@ -745,12 +818,17 @@ impl Switches {
     }
 
     fn with_threads(step: i64, threads: u32) -> Self {
+        Self::sized(step, threads, W, H)
+    }
+
+    fn sized(step: i64, threads: u32, w: usize, h: usize) -> Self {
         Self {
             enc: Aom::new(&EncoderConfig {
                 threads,
-                ..config(Backend::Libaom, W as u32, H as u32, 6000)
+                ..config(Backend::Libaom, w as u32, h as u32, 6000)
             })
             .unwrap(),
+            size: (w, h),
             step,
             data: Vec::new(),
             frames: Vec::new(),
@@ -800,7 +878,7 @@ impl Switches {
             assert!(self.frames[shown] == [y, uv].concat(), "frame {shown}");
             shown += 1;
         });
-        assert_eq!((size, shown), ((W, H), self.frames.len()));
+        assert_eq!((size, shown), (self.size, self.frames.len()));
     }
 }
 

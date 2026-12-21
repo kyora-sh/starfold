@@ -159,10 +159,11 @@ binary stays under MIT. That build also needs git, cmake 3.16 or newer, perl and
 | macOS          | `brew install cmake nasm` (perl and libclang come with `xcode-select --install`) |
 
 Clone with the submodule (`git clone --recursive`, or `git submodule update --init` in an existing
-clone). The build copies that source and applies the fixes in `crates/starfold-aom-sys/patches`
-(one so far) to the copy. It checks that the submodule is at that commit with no file changed, so it needs
-the submodule's git metadata: GitHub's "Download ZIP" and its automatic source archives contain
-neither. For releases after 0.5.0, follow `SOURCE.txt` in the x264 archive to build offline.
+clone). The build copies that source and applies the patches for intra block copy and scroll hints
+in `crates/starfold-aom-sys/patches`. It checks that the submodule is at that commit with no file
+changed, so it needs the submodule's git metadata. GitHub's "Download ZIP" and its automatic source
+archives contain neither. For releases after 0.5.0, follow `SOURCE.txt` in the x264 archive to build
+offline.
 
 H.264 in software is x264, an optional feature: `--features x264` adds it (`--encoder x264`) and
 makes it the base stream's encoder where there is no hardware H.264 one. It builds on x86_64

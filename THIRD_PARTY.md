@@ -19,10 +19,15 @@
   build (the `libaom` feature), which stays under starfold's MIT licence. It is modified: the build
   applies the patches in `crates/starfold-aom-sys/patches` to a copy of that source, each under
   libaom's own licence.
-  [0001-intrabc-reference-borders.patch](crates/starfold-aom-sys/patches/0001-intrabc-reference-borders.patch)
-  extends the borders of a frame that may use intra block copy with any number of threads.
+  [Patch 0001](crates/starfold-aom-sys/patches/0001-upstream-3ca3bea9a3-extend-intrabc-frame-borders-with-2-threads.patch)
+  backports upstream commit `3ca3bea9a3` to extend the borders of frames that may use intra block
+  copy with two or more threads.
   [0002-scroll-hints.patch](crates/starfold-aom-sys/patches/0002-scroll-hints.patch)
-  lets the encoder use vertical motion hints from the server. Licence and patent licence:
+  lets the encoder use vertical motion hints from the server.
+  Patches 0003 to 0009 speed up hashing for intra block copy and are upstream libaom commits,
+  without their changes to libaom's tests (`ffaff5c59b`, `6343c41604`, `19ad10ac60`, `e025e24ca1`, `f469a9e23e`, `05acd5cd25`
+  and `b25cd10360`) under libaom's licence, to be dropped once the pin reaches a release that
+  contains them. Licence and patent licence:
   [third_party/libaom/LICENSE](third_party/libaom/LICENSE) and
   [third_party/libaom/PATENTS](third_party/libaom/PATENTS); a binary distribution must carry both.
   The library starfold builds also contains three components libaom bundles in its

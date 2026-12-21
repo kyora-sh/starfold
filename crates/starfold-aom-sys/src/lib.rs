@@ -1,5 +1,5 @@
-//! libaom's AV1 encoder (v3.15.3, BSD-2-Clause): built from the `aom` submodule in its
-//! real-time-only configuration without the decoder, and linked statically. Bindings to
+//! libaom's AV1 encoder (v3.15.3, BSD-2-Clause), built from the `aom` submodule with patches
+//! for intra block copy and scroll hints. Real-time only, no decoder, linked statically. Bindings to
 //! `aom/aom_encoder.h` and `aom/aomcx.h`.
 
 #![allow(
