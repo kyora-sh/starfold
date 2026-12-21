@@ -1,5 +1,3 @@
-import tomllib
-
 import update as u
 
 
@@ -10,11 +8,7 @@ def bump(key, name, new, repo, prefix="", notes=None):
         return
     if notes:
         u.scan(notes)
-    if name == "Rust":
-        link = f"https://github.com/{repo}/releases/tag/{new}"
-    else:
-        link = u.compare(repo, prefix + old, prefix + new)
-    u.change(name, old, new, link)
+    u.change(name, old, new, u.compare(repo, prefix + old, prefix + new))
     u.pin(key, new)
 
 
@@ -22,13 +16,6 @@ def same_major(key, values):
     major = u.versions[key].split(".")[0]
     return u.newest(v for v in values if v.startswith(major + "."))
 
-
-rust = tomllib.loads(u.get("https://static.rust-lang.org/dist/channel-rust-stable.toml"))
-stable = rust["pkg"]["rust"]["version"].split()[0]
-if u.number(stable) > u.number(u.versions["RUST_TOOLCHAIN"]):
-    notes = u.get("https://raw.githubusercontent.com/rust-lang/rust/stable/RELEASES.md")
-    bump("RUST_TOOLCHAIN", "Rust", stable, "rust-lang/rust",
-         notes=notes.partition("Version " + u.versions["RUST_TOOLCHAIN"] + " ")[0])
 
 for name, repo, prefix in [("uv", "astral-sh/uv", ""), ("bun", "oven-sh/bun", "bun-v")]:
     release = u.api(f"https://api.github.com/repos/{repo}/releases/latest")

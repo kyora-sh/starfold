@@ -79,7 +79,7 @@ def compare(repo, old, new, prefix=""):
 
 
 def validate():
-    require(source in ("libaom", "x264", "dav1d", "vcpkg", "opus", "bench", "tools")
+    require(source in ("libaom", "x264", "dav1d", "vcpkg", "opus", "bench", "tools", "rust")
             and read("status") == "updated", "invalid source or status")
     base = read("base")
     require(re.fullmatch(commit, base) and base == git("rev-parse", "HEAD"),
@@ -126,8 +126,9 @@ def validate():
         expect(path, text)
         return values
 
-    if source == "tools":
-        values = assignments(pins, dict.fromkeys(tools, semver))
+    if source in ("tools", "rust"):
+        keys = [key for key in tools if (key == "RUST_TOOLCHAIN") == (source == "rust")]
+        values = assignments(pins, dict.fromkeys(keys, semver))
         changed = []
         for key, (old, new) in values.items():
             if old == new:
@@ -138,7 +139,7 @@ def validate():
             change(name, old, new, url)
             changed.append(f"{key}={new}")
         version = ",".join(changed)
-        subject = "pinned tools"
+        subject = "Rust toolchain" if source == "rust" else "pinned tools"
     elif source == "bench":
         text = head(libs)
         versions = []
@@ -313,7 +314,7 @@ if notices:
 for pr in pulls:
     current = (pr["body"] or "").replace("\r\n", "\n")
     same = marker in current
-    if source not in ("tools", "dav1d", "bench"):
+    if source not in ("tools", "rust", "dav1d", "bench"):
         same = same or pr["title"] == title
     if same and pr["state"] == "open":
         require(remote and remote == pr["head"]["sha"], "pull request head changed")

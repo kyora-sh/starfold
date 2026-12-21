@@ -203,7 +203,7 @@ case $1 in
 */channel-rust-stable.toml) echo 'pkg.rust.version = "98.0.0 (stable)"' ;;
 */RELEASES.md) echo "CVE-2030-1234" ;;
 */uv/releases/latest) echo '{"tag_name":"98.1.0","body":"notes"}' ;;
-*/bun/releases/latest) echo '{"tag_name":"bun-v98.2.0","body":"notes"}' ;;
+*/bun/releases/latest) echo '{"tag_name":"bun-v98.2.0","body":"CVE-2030-5678"}' ;;
 */dist/index.json) echo '[{"version":"v24.99.0","lts":"a"},{"version":"v26.1.0","lts":"b"}]' ;;
 */crates/cargo-about) echo '{"crate":{"max_stable_version":"98.3.0"}}' ;;
 */npm) echo '{"versions":{"11.99.0":{},"12.0.0":{},"11.99.1-rc":{}}}' ;;
@@ -375,7 +375,7 @@ has "API phase finished" log
 echo "ok   current and offline"
 
 jobs=()
-for source in libaom x264 vcpkg tools bench dav1d opus; do
+for source in libaom x264 vcpkg tools rust bench dav1d opus; do
 	prepare "$source" &
 	jobs+=("$!")
 done
@@ -424,6 +424,7 @@ extra_lines vcpkg "$pins" "$linked"
 extra_lines opus "$linked"
 extra_lines dav1d "$build"
 extra_lines tools "$pins"
+extra_lines rust "$pins"
 extra_lines bench bench/arms/libs.sh
 echo "ok   extra lines"
 
@@ -764,8 +765,36 @@ has "+VCPKG_COMMIT=$(git -C "$root/ports" rev-parse HEAD)" "$diff"
 has '+opus-98.0.0-vcpkg.tar.gz' "$diff"
 has "+libyuv-$(printf '%040d' 2)" "$diff"
 open_pr vcpkg
+prepared rust
+grep -qx 'chore: Rust toolchain' "$out/title" || fail "rust title"
+[ "$(grep -c '^+[A-Z]' "$diff")" = 1 ] || fail "rust changes more than its pin"
+has '+RUST_TOOLCHAIN=98.0.0' "$diff"
+has 'https://github.com/rust-lang/rust/releases/tag/98.0.0' "$out/body"
+sed -i.bak 's/^NODE_VERSION=.*/NODE_VERSION=24.99.0/' "$pins"
+bad_diff rust "unexpected content in $pins"
+git restore "$pins"
+: >"$root/calls"
+open_pr rust
+has 'pr create' "$root/calls"
+has '<!-- source-update rust RUST_TOOLCHAIN=98.0.0 -->' "$root/sent"
+git -C "$root/origin" rev-parse -q --verify update/rust >/dev/null || fail "no update/rust branch"
+cat >"$root/pulls" <<PULL
+[[{"head":{"repo":{"full_name":"example/project"},"sha":"$(printf '%040d' 9)"},"state":"closed","merged_at":null,
+"title":"chore: Rust toolchain","body":"<!-- source-update rust RUST_TOOLCHAIN=97.0.0 -->"}]]
+PULL
+: >"$root/calls"
+open_pr rust
+has 'pr create' "$root/calls"
+echo '[[]]' >"$root/pulls"
+grep -q 'options: .*rust' "$workflow" || fail "rust option"
+[ "$(grep -c 'source: .*"rust"' "$workflow")" = 2 ] || fail "rust matrices"
 prepared tools
-for pin in RUST_TOOLCHAIN=98.0.0 UV_VERSION=98.1.0 BUN_VERSION=98.2.0 NODE_VERSION=24.99.0 \
+has CVE-2030-5678 "$out/body"
+if grep -Eq '^[-+]RUST_TOOLCHAIN=' "$diff"; then fail "tools changed the Rust pin"; fi
+sed -i.bak 's/^RUST_TOOLCHAIN=.*/RUST_TOOLCHAIN=98.0.0/' "$pins"
+bad_diff tools "unexpected content in $pins"
+git restore "$pins"
+for pin in UV_VERSION=98.1.0 BUN_VERSION=98.2.0 NODE_VERSION=24.99.0 \
 	CARGO_ABOUT=98.3.0 NPM_VERSION=11.99.0 TWINE_VERSION=98.4.0 AUDITWHEEL_VERSION=98.5.0; do
 	has "+$pin" "$diff"
 done

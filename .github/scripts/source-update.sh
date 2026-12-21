@@ -6,8 +6,8 @@ declare +x token=
 if [[ ! -t 0 ]]; then IFS= read -r token || :; fi
 exec </dev/null
 case ${1:-} in
-libaom | x264 | vcpkg | opus | dav1d | bench | tools) ;;
-*) echo "usage: source-update.sh libaom|x264|vcpkg|opus|dav1d|bench|tools" >&2; exit 2 ;;
+libaom | x264 | vcpkg | opus | dav1d | bench | tools | rust) ;;
+*) echo "usage: source-update.sh libaom|x264|vcpkg|opus|dav1d|bench|tools|rust" >&2; exit 2 ;;
 esac
 work=$(mktemp -d "${TMPDIR:-/tmp}/source-update.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT
