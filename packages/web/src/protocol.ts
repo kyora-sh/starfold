@@ -216,7 +216,7 @@ export interface Stats {
 	media: 'ws' | 'quic';
 }
 
-/** Worker -> page. Server messages other than ping and close are forwarded as is. */
+/** Worker -> page. The worker numbers connections in the hellos it forwards. */
 export type FromWorker =
 	| { t: 'frames'; parts: StripeFrame[] }
 	/** Where the worker presents from now on; dav1d-wasm pictures go to the canvas. */
@@ -229,7 +229,8 @@ export type FromWorker =
 	| { t: 'clipImage'; buf: ArrayBuffer }
 	| { t: 'log'; s: string }
 	| Stats
-	| Exclude<ServerMessage, { t: 'ping' } | { t: 'close' }>;
+	| (Hello & { conn: number })
+	| Exclude<ServerMessage, Hello | { t: 'ping' } | { t: 'close' }>;
 
 /** Page -> worker. */
 export type ToWorker =
@@ -247,6 +248,7 @@ export type ToWorker =
 			embed?: { protocols?: string[]; life: MessagePort };
 	  }
 	| { t: 'send'; d: string }
+	| { t: 'resize'; conn: number; w: number; h: number }
 	| { t: 'sendBin'; d: ArrayBuffer }
 	| { t: 'video'; on: boolean }
 	| { t: 'hz'; hz: number }

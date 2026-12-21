@@ -1,8 +1,9 @@
 // The worker itself (src/worker.ts) on the served page, loaded in this thread with a WebSocket
 // that behaves like a browser's where it matters here: what goes out on each send path, framed
 // and unframed, and which close codes it takes.
-import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
+import { afterAll, beforeAll, describe, expect, spyOn, test } from 'bun:test';
 import { frameBinary, frameText, Kind } from '../src/frame';
+import { FakeEl, FakeWorker, install } from './fakedom';
 
 type Sent = string | number[];
 
@@ -53,7 +54,8 @@ const bytes = (s: string) => [...enc.encode(s)];
 const framedText = (s: string) => [Kind.Text, ...bytes(s)];
 const buf = (u: Uint8Array) =>
 	u.buffer.slice(u.byteOffset, u.byteOffset + u.byteLength);
-const hello = JSON.stringify({ t: 'hello', w: 64, h: 32, audio: false });
+const greeting = { t: 'hello', w: 64, h: 32, audio: false };
+const hello = JSON.stringify(greeting);
 const canvas = { width: 0, height: 0, getContext: () => ({}) };
 
 function connect(framed: boolean): FakeSocket {
@@ -135,4 +137,74 @@ describe('the worker, unframed', () => {
 		toWorker({ data: { t: 'sendBin', d: new Uint8Array([0x11, 9]).buffer } });
 		expect(s.sent).toEqual(['au,0', 'v,1', 'po,5', [0x11, 9]]);
 	});
+});
+
+test('the page asks once per size and socket, and a delayed resize stays on its socket', async () => {
+	const env = install();
+	const saved = globalThis.location;
+	Object.assign(globalThis, { location: new URL('https://x/') });
+	env.document.getElementById = (id: string) =>
+		Object.assign(new FakeEl(id), {
+			classList: { toggle() {}, remove() {}, contains: () => false },
+			querySelectorAll: () => [],
+			querySelector: () => null,
+			transferControlToOffscreen: () => canvas,
+		});
+	try {
+		await import('../src/client/main');
+		const [page] = FakeWorker.all;
+		const flush = () => {
+			for (const data of page.posted.splice(0)) toWorker({ data });
+		};
+		const greet = (s: FakeSocket, scale: number, w: number) => {
+			s.receive(
+				JSON.stringify({ ...greeting, conn: -1, w, resize: { scale } })
+			);
+			expect(posted.at(-1)?.conn).toBe(FakeSocket.all.length);
+			page.emit(posted.at(-1));
+		};
+		const reconnect = (s: FakeSocket) => {
+			const retry = spyOn(globalThis, 'setTimeout').mockImplementationOnce(
+				(f) => f()
+			);
+			s.close();
+			retry.mockRestore();
+			const next = FakeSocket.all.at(-1)!;
+			next.open();
+			return next;
+		};
+		flush();
+		const first = FakeSocket.all.at(-1)!;
+		first.open();
+		greet(first, 1.5, 1280);
+		greet(first, 1.5, 1600);
+		expect(page.posted).toEqual([
+			{ t: 'resize', conn: FakeSocket.all.length, w: 1920, h: 1080 },
+		]);
+		const [delayed] = page.posted.splice(0);
+
+		const second = reconnect(first);
+		toWorker({ data: delayed });
+		toWorker({ data: { ...delayed, conn: FakeSocket.all.length } });
+		greet(second, 1, 1280);
+		toWorker({ data: delayed });
+		flush();
+		expect(second.sent).toEqual(['au,0', 'v,1', 'sz,1280,720']);
+		greet(second, 1, 1600);
+		env.window.innerWidth = 900;
+		env.window.dispatchEvent(new Event('resize'));
+		greet(second, 1, 1280);
+		expect(page.posted).toHaveLength(0);
+		await Bun.sleep(300);
+		flush();
+		expect(second.sent.slice(3)).toEqual(['sz,900,720']);
+
+		const third = reconnect(second);
+		greet(third, 1, 1600);
+		flush();
+		expect(third.sent).toEqual(['au,0', 'v,1', 'sz,900,720']);
+	} finally {
+		Object.assign(globalThis, { location: saved });
+		env.restore();
+	}
 });
