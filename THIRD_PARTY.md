@@ -27,7 +27,10 @@
   Patches 0003 to 0009 speed up hashing for intra block copy and are upstream libaom commits,
   without their changes to libaom's tests (`ffaff5c59b`, `6343c41604`, `19ad10ac60`, `e025e24ca1`, `f469a9e23e`, `05acd5cd25`
   and `b25cd10360`) under libaom's licence, to be dropped once the pin reaches a release that
-  contains them. Licence and patent licence:
+  contains them.
+  [Patch 0010](crates/starfold-aom-sys/patches/0010-upstream-b854870a0a-reset-the-tx-type-map-when-intrabc-wins.patch)
+  backports upstream commit `b854870a0a` to reset the transform type map when the encoder chooses
+  intra block copy over a palette. Licence and patent licence:
   [third_party/libaom/LICENSE](third_party/libaom/LICENSE) and
   [third_party/libaom/PATENTS](third_party/libaom/PATENTS); a binary distribution must carry both.
   The library starfold builds also contains three components libaom bundles in its

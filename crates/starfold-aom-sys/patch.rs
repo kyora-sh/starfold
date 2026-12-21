@@ -40,6 +40,10 @@ pub const PATCHES: &[(&str, &str)] = &[
         "0009-upstream-b25cd10360-make-intrabc-hashes-independent-of-byte-order.patch",
         include_str!("patches/0009-upstream-b25cd10360-make-intrabc-hashes-independent-of-byte-order.patch"),
     ),
+    (
+        "0010-upstream-b854870a0a-reset-the-tx-type-map-when-intrabc-wins.patch",
+        include_str!("patches/0010-upstream-b854870a0a-reset-the-tx-type-map-when-intrabc-wins.patch"),
+    ),
 ];
 
 /// Applies `diff` to the files under `root`. Every context and removed line must be in the file

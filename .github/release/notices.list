@@ -19,4 +19,5 @@ crates/starfold-aom-sys/patches/0006-upstream-e025e24ca1-share-intrabc-hash-tabl
 crates/starfold-aom-sys/patches/0007-upstream-f469a9e23e-add-crc-kernels-for-the-intrabc-hash-passes.patch libaom-0007-upstream-f469a9e23e-add-crc-kernels-for-the-intrabc-hash-passes.patch all
 crates/starfold-aom-sys/patches/0008-upstream-05acd5cd25-hash-intrabc-blocks-up-to-8x8-in-one-pass.patch libaom-0008-upstream-05acd5cd25-hash-intrabc-blocks-up-to-8x8-in-one-pass.patch all
 crates/starfold-aom-sys/patches/0009-upstream-b25cd10360-make-intrabc-hashes-independent-of-byte-order.patch libaom-0009-upstream-b25cd10360-make-intrabc-hashes-independent-of-byte-order.patch all
+crates/starfold-aom-sys/patches/0010-upstream-b854870a0a-reset-the-tx-type-map-when-intrabc-wins.patch libaom-0010-upstream-b854870a0a-reset-the-tx-type-map-when-intrabc-wins.patch all
 third_party/libaom/LICENSE-x86inc libaom-LICENSE-x86inc.txt all
