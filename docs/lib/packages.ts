@@ -45,7 +45,9 @@ export const platforms = [
 ] as const;
 
 type Path = {
-	[K in keyof typeof packages]: `${K & string}.${keyof (typeof packages)[K] & string}`;
+	[
+		K in keyof typeof packages
+	]: `${K & string}.${keyof (typeof packages)[K] & string}`;
 }[keyof typeof packages];
 
 export function name(path: Path): string {
