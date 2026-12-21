@@ -114,7 +114,7 @@ the binary, `LICENSE` (starfold's MIT licence), this file and `README.md`, and i
 - **x264** (`starfold-x264-<version>-<platform>`), distributed under GPL-3.0-or-later as a combined
   work: all of the above plus x264 (GPL-2.0-or-later, `licenses/x264-COPYING.txt`).
   `COPYING` is GPL-3.0. `SOURCE.txt` explains how to rebuild. The release statically links
-  x264 r3222 modified to avoid work on unchanged macroblocks.
+  x264 r3222 modified to skip work on unchanged macroblocks and accept vertical scroll hints.
 
 Both flavours statically link Opus on macOS and Windows and libyuv on Windows.
 The release attaches Homebrew's Opus source and vcpkg's Opus and libyuv sources,

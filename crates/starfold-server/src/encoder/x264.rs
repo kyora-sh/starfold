@@ -11,6 +11,8 @@ mod ffi {
 }
 
 use super::h264::ParamSets;
+#[cfg(x264_scroll_hints)]
+use super::scroll::Scroll;
 use super::sharpness::Sharpness;
 use super::{
     AccessUnit, ColorInfo, EncodeError, EncodeOptions, EncoderConfig, FrameView, RateConfig,
@@ -51,6 +53,10 @@ pub struct X264 {
     width: u32,
     height: u32,
     sharpness: Sharpness,
+    #[cfg(x264_scroll_hints)]
+    scroll: Option<Box<Scroll>>,
+    #[cfg(all(test, x264_scroll_hints))]
+    pub(super) last_scroll: Option<i16>,
     /// Nothing encoded yet: the next frame is an IDR whether asked for or not.
     fresh: bool,
     /// The chroma QP offset x264 applies, when it writes CAVLC: a pass then counts only at a QP
@@ -153,10 +159,31 @@ impl X264 {
                     cfg.width.div_ceil(16) as usize * cfg.height.div_ceil(16) as usize,
                     (cfg.best_quality.round() as i32).clamp(12, 51),
                 ),
+                #[cfg(x264_scroll_hints)]
+                scroll: Scroll::enabled(cfg.width as usize, cfg.height as usize)
+                    .filter(|_| ffi::x264_encoder_maximum_delayed_frames(h) == 0),
+                #[cfg(all(test, x264_scroll_hints))]
+                last_scroll: None,
                 fresh: true,
                 cavlc_chroma_offset,
                 clear_crf_max: false,
             })
+        }
+    }
+
+    #[cfg(all(test, x264_scroll_hints))]
+    pub(super) fn scroll_hints(&mut self, on: bool, wrong: bool) {
+        assert_eq!(
+            unsafe { ffi::x264_encoder_maximum_delayed_frames(self.h) },
+            0
+        );
+        self.scroll = if on {
+            Scroll::new(self.width as usize, self.height as usize)
+        } else {
+            None
+        };
+        if let Some(scroll) = &mut self.scroll {
+            scroll.wrong = wrong;
         }
     }
 
@@ -292,9 +319,23 @@ impl VideoEncoder for X264 {
             let mut nals: *mut ffi::x264_nal_t = ptr::null_mut();
             let mut n: i32 = 0;
             let mut pic_out: ffi::x264_picture_t = std::mem::zeroed();
+            #[cfg(x264_scroll_hints)]
+            if let Some(scroll) = &mut self.scroll {
+                let still = static_mbs.as_deref().filter(|_| !idr);
+                let rows = scroll.detect(p, still, !idr && refine.is_none());
+                self.pic.prop.scroll_rows = rows.map_or(ptr::null(), |r| r.as_ptr());
+                #[cfg(test)]
+                {
+                    self.last_scroll = rows.and_then(|m| m.iter().copied().find(|&dy| dy != 0));
+                }
+            }
             let size =
                 ffi::x264_encoder_encode(self.h, &mut nals, &mut n, &mut self.pic, &mut pic_out);
             self.pic.prop.mb_info = ptr::null_mut();
+            #[cfg(x264_scroll_hints)]
+            {
+                self.pic.prop.scroll_rows = ptr::null();
+            }
             if size >= 0 && fixed.is_none() && self.param.rc.f_rf_constant > 0.0 {
                 self.clear_crf_max = false;
             }

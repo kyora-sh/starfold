@@ -6,7 +6,7 @@ mod aom;
 #[cfg(feature = "sw-arm")]
 mod arms;
 mod av1;
-#[cfg(feature = "libaom")]
+#[cfg(any(feature = "libaom", x264_scroll_hints))]
 mod scroll;
 #[cfg(feature = "x264")]
 mod x264_streams;
@@ -369,17 +369,18 @@ fn decode_with(
     (w, h)
 }
 
+#[cfg(any(feature = "libaom", x264_scroll_hints))]
+#[derive(Clone, Copy, PartialEq)]
+enum Hints {
+    Off,
+    On,
+    Wrong,
+}
+
 #[cfg(feature = "libaom")]
 mod scroll_streams {
     use super::super::aom::{Aom, Screen};
     use super::*;
-
-    #[derive(Clone, Copy, PartialEq)]
-    enum Hints {
-        Off,
-        On,
-        Wrong,
-    }
 
     // A page of hexadecimal words in a 5 by 7 font: lines of uneven length, some empty.
     fn text(w: usize, h: usize) -> Vec<u8> {

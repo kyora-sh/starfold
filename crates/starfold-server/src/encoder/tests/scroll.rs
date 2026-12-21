@@ -404,3 +404,99 @@ fn detector_output_is_pinned() {
         "const DIGEST: u64 = {digest:#018x}; const FOUND: usize = {found};"
     );
 }
+
+#[cfg(x264_scroll_hints)]
+mod x264 {
+    use super::super::*;
+    use crate::encoder::x264::X264;
+
+    const DY: usize = 320;
+
+    fn textured(w: usize, h: usize) -> Picture {
+        let mut p = Picture::new(w, h);
+        let mut seed = 41u32;
+        for row in p.y.chunks_exact_mut(p.w) {
+            for run in row.chunks_mut(4) {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                run.fill(32 + (seed >> 25) as u8);
+            }
+        }
+        p
+    }
+
+    fn stream(old: &Picture, next: &Picture, hints: Hints, dy: i16) -> Vec<u8> {
+        let cfg = EncoderConfig {
+            threads: 2,
+            rate: RateConfig::new(16.0, 0, 30),
+            ..config(Backend::X264, old.w as u32, old.h as u32, 0)
+        };
+        let mut enc = X264::new(&cfg).unwrap();
+        enc.scroll_hints(hints != Hints::Off, hints == Hints::Wrong);
+        let key = encode_one(&mut enc, old, 0, true);
+        assert_eq!(enc.last_scroll, None);
+        let frame = encode_one(&mut enc, next, 33, false);
+        assert!(!frame[0].keyframe);
+        let expected = match hints {
+            Hints::Off => None,
+            _ if dy == 0 => None,
+            Hints::On => Some(dy),
+            Hints::Wrong => Some(-dy),
+        };
+        assert_eq!(enc.last_scroll, expected);
+        assert!(enc.drain().unwrap().is_empty());
+        [key[0].data.as_slice(), frame[0].data.as_slice()].concat()
+    }
+
+    #[test]
+    fn a_scroll_past_the_search_range_saves_at_least_twenty_percent() {
+        let old = textured(478, 798);
+        let next = super::shift(&old, DY, old.w, old.h - DY);
+        let bytes = |hints| stream(&old, &next, hints, DY as i16).len();
+        let plain = bytes(Hints::Off);
+        let hinted = bytes(Hints::On);
+        assert!(5 * hinted <= 4 * plain, "{hinted} vs {plain}");
+    }
+
+    #[test]
+    fn scroll_hints_stop_above_4000_rows() {
+        for (h, active) in [(4000, true), (4002, false)] {
+            let old = textured(128, h);
+            let next = super::shift(&old, DY, old.w, h - DY);
+            let plain = stream(&old, &next, Hints::Off, DY as i16);
+            let hinted = stream(&old, &next, Hints::On, DY as i16);
+            assert_eq!(hinted != plain, active, "height {h}");
+        }
+    }
+
+    #[test]
+    fn no_scroll_is_byte_identical() {
+        let old = textured(478, 798);
+        let mut next = old.clone();
+        next.video(1);
+        for p in [&old, &next] {
+            assert!(stream(&old, p, Hints::Off, 0) == stream(&old, p, Hints::On, 0));
+        }
+    }
+
+    #[test]
+    fn wrong_hints_decode_close_and_stay_within_25_percent_of_off() {
+        if without_ffmpeg("x264 scroll hints") {
+            return;
+        }
+        let old = textured(478, 798);
+        let next = super::shift(&old, DY, old.w, old.h - DY);
+        let data = stream(&old, &next, Hints::Wrong, DY as i16);
+        let off = stream(&old, &next, Hints::Off, DY as i16).len();
+        let wrong = data.len();
+        let on = stream(&old, &next, Hints::On, DY as i16).len();
+        eprintln!("off {off} bytes, wrong {wrong} bytes, on {on} bytes");
+        assert!(
+            wrong * 100 <= off * 125,
+            "wrong hints {wrong} bytes, off {off}: more than 25 % above off"
+        );
+        let (size, frames, y) = decode_as(&data, Codec::H264);
+        assert_eq!((size, frames), ((next.w, next.h), 2));
+        let psnr = luma_psnr(&y, size.0, &next);
+        assert!(psnr > 35.0, "{psnr} dB");
+    }
+}

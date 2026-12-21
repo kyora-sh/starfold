@@ -23,6 +23,7 @@ Its SHA-512 matches the pin in `vcpkg-port/portfile.cmake`. Patch headers give a
 | 0006 | Align luma runs to 64 bytes for AVX-512 copies. |
 | 0007 | Avoid reading another thread's slice table entries on the first row of a slice. |
 | 0008 | Mark each modified source file with the changes and their dates. |
+| 0009 | Use optional vertical scroll hints in the motion search. |
 
 ## Build
 

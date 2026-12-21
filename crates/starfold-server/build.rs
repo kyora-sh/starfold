@@ -1,4 +1,5 @@
 fn main() {
+    println!("cargo:rustc-check-cfg=cfg(x264_scroll_hints)");
     let target = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     let out = std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap());
     println!("cargo:rerun-if-changed=build.rs");
@@ -32,8 +33,16 @@ fn x264_bindings(include_paths: &[std::path::PathBuf], out: &std::path::Path) {
         .layout_tests(false);
     for p in include_paths {
         b = b.clang_arg(format!("-I{}", p.display()));
+        for header in [p.join("x264.h"), p.join("x264_config.h")] {
+            if header.exists() {
+                println!("cargo:rerun-if-changed={}", header.display());
+            }
+        }
     }
     let mut code = b.generate().expect("bindgen x264").to_string();
+    if code.contains("scroll_rows") {
+        println!("cargo:rustc-cfg=x264_scroll_hints");
+    }
     // x264.h renames x264_encoder_open after the library's build number (a macro
     // bindgen can't follow); alias whichever version this x264 has.
     let open = code
