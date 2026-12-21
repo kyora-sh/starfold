@@ -593,6 +593,45 @@ jobs:
         if: inputs.encoder_bench
         run: bash bench/vs/mac-encoders.sh 5
 
+  dav1d:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Changed paths
+        id: paths
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          if [ "$EVENT" = workflow_dispatch ] || ! git cat-file -e "$BASE^{commit}" 2>/dev/null ||
+            git diff --name-only "$BASE" HEAD | grep -qE '^(packages/web/dav1d/|\.github/workflows/ci\.yml$)'; then
+            echo run=true >>"$GITHUB_OUTPUT"
+          else
+            echo run=false >>"$GITHUB_OUTPUT"
+          fi
+      - if: steps.paths.outputs.run == 'true'
+        run: sudo apt-get update && sudo apt-get install -y meson ninja-build
+      - if: steps.paths.outputs.run == 'true'
+        run: packages/web/dav1d/build.sh "$(mktemp -d "$RUNNER_TEMP/dav1d.XXXXXXXX")"
+      - if: steps.paths.outputs.run == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: dav1d-build
+          path: |
+            packages/web/dav1d/dav1d.wasm
+            packages/web/dav1d/COPYING-dav1d
+          if-no-files-found: error
+      - if: steps.paths.outputs.run == 'true'
+        run: |
+          git diff --exit-code -- packages/web/dav1d || {
+            echo "::error::Commit dav1d.wasm and COPYING-dav1d from the dav1d-build artifact."
+            exit 1
+          }
+
   # The documentation site (docs/, its own package and lockfile): only when docs/, the server's
   # --help source or this file changed. The flags page is checked against the --help of the
   # Linux release binary that docs/lib/packages.ts names (checkedRelease) and against help.rs.

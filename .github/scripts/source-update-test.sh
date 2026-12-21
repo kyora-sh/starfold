@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# shellcheck disable=SC2016
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -41,7 +42,6 @@ for notice in aom/{LICENSE,PATENTS} aom/third_party/{fastfeat,vector,x86inc}/LIC
 done
 echo old >aom/aom/new.h
 git -C aom add .
-# shellcheck disable=SC2016
 git -C aom commit -qm 'CVE-2030-1234 fixes @name #123 `bad` $(touch injected)'
 git -C aom tag -a v98.1.0 -m release
 git -C aom tag v99.0.0-rc1
@@ -77,23 +77,30 @@ sed -i.bak "s/$old/$x264/g; s/$short/$(echo "$x264" | cut -c1-7)/g" \
 mv "third_party/x264/x264-$old.tar.gz" "third_party/x264/x264-$x264.tar.gz"
 tar -xzf "third_party/x264/x264-$x264.tar.gz" -C "$root"
 cp -R "$root/x264-$old/." "$root/x264/"
-git -C "$root/x264" add .
-git -C "$root/x264" commit -qm CVE-2030-1234
+(
+	cd "$root/x264"
+	sed -i.bak '1a\
+touch "$root/executed"; exit 1
+' version.sh
+	awk '{ print } !done && /^fi$/ {print "touch \"$root/executed\"; exit 1"; done=1}' configure >configure.tmp
+	cat configure.tmp >configure
+	rm version.sh.bak configure.tmp
+	echo '$(shell touch "$$root/executed")' >Makefile
+	echo ignored >ignored
+	echo '$Format:%H$' >substitute
+	printf 'ignored export-ignore\nsubstitute export-subst\n' >.gitattributes
+	git add -f .
+	git commit -qm CVE-2030-1234
+)
 new=$(git -C "$root/x264" rev-parse HEAD)
-mv "$root/x264-$old" "$root/x264-$new"
-tar -czf "$root/source.tar.gz" -C "$root" "x264-$new"
-find . -name '*.bak' -delete
+git -C "$root/x264" archive --format=tar.gz --prefix="x264-$new/" HEAD >"$root/source.tar.gz"
 build=packages/web/dav1d/build.sh
 sed -i.bak '/^fetch()/,$d' "$build"
-cat >>"$build" <<'BUILD'
-if env | grep -q test-token; then echo "token in rebuild"; exit 1; fi
-test -s "$1/dav1d.tar.gz" && test -s "$1/wasi-sdk.tar.gz"
-if [ -f "$root/broken" ]; then
-	echo 'failed @user #42 fixes `cmd` $(touch injected)'
-	exit 1
-fi
-printf '\0wasm-test' >"$here/dav1d.wasm"
-BUILD
+echo 'touch "$root/executed"' >>"$build"
+sed -i.bak '2i\
+if env | grep -q test-token || grep -q test-token; then touch "$root/leaked"; exit 1; fi
+' third_party/x264/build.sh
+find . -name '*.bak' -delete
 git init -q -b main
 git add .
 git update-index --add --cacheinfo "160000,$aom,$sys/aom"
@@ -101,8 +108,49 @@ git commit -qm seed
 git clone -q --bare . "$root/origin"
 cd "$root"
 
+export real_git real_tar
+real_git=$(command -v git)
+real_tar=$(command -v tar)
+mkdir guard forbidden
+cat >guard/sitecustomize.py <<'GUARD'
+import sys
+
+def check(event, args):
+    if event == "subprocess.Popen":
+        command, argv = args[:2]
+        if (command == "git" and ("clone" in argv or "checkout" in argv)) or (command == "curl" and "-o" in argv):
+            assert sys.modules["update"].token is None, "token retained"
+
+sys.addaudithook(check)
+GUARD
+cat >guard/git <<'GUARD'
+#!/bin/bash
+set -eu
+case "$*" in *check-attr*) exec "$real_git" "$@" ;; esac
+if env | grep -q test-token || grep -q test-token; then touch "$root/leaked"; exit 1; fi
+case "$0" in */tar)
+	if [[ "$RUNNER_TEMP" == */run-dav1d ]]; then touch "$root/executed"; exit 1; fi
+	exec "$real_tar" "$@" ;;
+esac
+case "$*" in
+*checkout*FETCH_HEAD*)
+	[[ "$*" == *core.symlinks=false* ]] || exit 1
+	"$real_git" "$@"
+	echo worktree >LICENSE
+	exit ;;
+*clone*stable*) [[ "$*" == *core.symlinks=false* ]] || exit 1 ;;
+*diff*'aom/*.h'*) if [ -e "$root/header" ]; then printf 'aom/https://bad.h\0'; exit; fi ;;
+*"apply -v"*) if [ -e "$root/spoof" ]; then echo "applying patches/https://bad"; exit 1; fi ;;
+esac
+exec "$real_git" "$@"
+GUARD
+cp guard/git guard/tar
+for cmd in bash meson ninja; do
+	printf '#!/bin/sh\ntouch "$root/executed"\nexit 1\n' >"forbidden/$cmd"
+done
+chmod +x guard/* forbidden/*
 cat >bin/curl <<'CURL'
-#!/usr/bin/env bash
+#!/bin/bash
 set -eu
 [ ! -f "$root/offline" ] || exit 22
 case "$*" in *test-token*) echo "token on command line" >&2; exit 1 ;; esac
@@ -122,10 +170,11 @@ case "$RUNNER_TEMP:$1" in
 esac
 case $1 in
 */libyuv/+log/*) echo ")]}'"; echo '{"log":[{"message":"CVE-2030-4567"}]}' ;;
-*/compare/*) echo '{"total_commits":1,"commits":[{"commit":{"message":"CVE-2030-1234 fixes #1 @name `cmd` $(touch injected)"}}]}' ;;
+*/compare/*) echo '{"total_commits":1,"commits":[{"commit":{"message":"CVE-2030-1234 CVE-2030-12345678 fixes #1 @name `cmd` $(touch injected)"}}]}' ;;
 */x264/-/archive/*) cp "$root/source.tar.gz" "$out" ;;
-*/x264.json) echo '{"versions":{"stable":"123"}}' ;;
-*/x264/vcpkg.json) echo '{"version":"456"}' ;;
+*/src/x264/) echo '{"versions":[{"suites":["sid"],"version":"1://evil"}]}' ;;
+*/x264.json) echo '{"versions":{"stable":"1.0+build~rc:123"}}' ;;
+*/x264/vcpkg.json) printf '{"version":"%065d"}\n' 1 ;;
 */ports/opus/vcpkg.json) echo '{"version":"98.0.0"}' ;;
 */ports/opus/portfile.cmake) printf '    SHA512 %0128d\n' 1 ;;
 */ports/libyuv/portfile.cmake) printf '    REF %040d\n' 2 ;;
@@ -160,11 +209,7 @@ echo "$*" >>"$root/calls"
 case "$1 $2" in
 'api --paginate') cat "$root/pulls" ;;
 'pr create' | 'pr edit') cat >"$root/sent"; [ ! -f "$root/interrupt" ] ;;
-'run list')
-	[ "$3" = --workflow ] && [ "$5" = --commit ] || exit 2
-	if [ -f "$root/$4-$6" ]; then echo 1; else echo 0; fi ;;
 'pr ready') if [ "${4:-}" = --undo ]; then git -C "$root/origin" rev-parse update/dav1d >"$root/before-draft"; fi ;;
-'workflow run') ;;
 *) exit 2 ;;
 esac
 GH
@@ -194,33 +239,39 @@ prepared() {
 }
 prepare() {
 	checkout "$1"
-	case $1 in dav1d | vcpkg) export GITHUB_TOKEN=test-token ;; esac
-	"$here/source-update.sh" "$1"
+	local token= draft=false
+	case $1 in dav1d | vcpkg | x264 | libaom) token=test-token ;; esac
+	if [ "$1" = dav1d ]; then
+		draft=true
+		export PATH="$root/forbidden:$PATH"
+	fi
+	PYTHONPATH="$root/guard" PATH="$root/guard:$PATH" /bin/bash "$here/source-update.sh" "$1" <<<"$token"
 	grep -qx updated "$out/status" || fail "updated status for $1"
-	grep -qx 'false' "$out/draft" || fail "unexpected draft for $1"
+	grep -qx "$draft" "$out/draft" || fail "unexpected draft for $1"
 	[ "$(cat "$out/base")" = "$(git rev-parse HEAD)" ] || fail base
 	grep -Eq '^(build|bump|chore|ci|docs|feat|fix|perf|refactor|revert|style|test)(\([^[:space:]()]+\))?!?: [^[:space:]].*$' "$out/title"
 	has CVE-2030-1234 "$out/body"
-	if [ -e injected ] || grep -Eq '[@#`$]|fixes' "$out/body"; then fail "unsafe text"; fi
+	if [ -e injected ] || grep -Eq '[@#`$]|fixes|CVE-2030-12345678' "$out/body"; then fail "unsafe text"; fi
 }
 open_pr() {
-	(cd "$root/run-open/work" && git read-tree HEAD && python3 -I "$here/open-update.py" "$1" "$out")
+	(cd "$root/run-open/work" && git read-tree HEAD && python3 -IB "$here/open-update.py" "$1" "$out")
 }
 checkout open
 has "if: always() && matrix.source != 'audit'" "$workflow"
-mkdir -p .github/scripts "$RUNNER_TEMP/updates"
+[ "$(grep -Fc 'name: update-${{ matrix.source }}-${{ github.run_attempt }}' "$workflow")" = 2 ] || fail "artifact names"
+if grep -Eq 'pattern:|actions: write|sudo|GITHUB_TOKEN:' "$workflow"; then fail workflow; fi
+[ "$(grep -c 'persist-credentials: false' "$workflow")" = 2 ] || fail "checkout credentials"
+mkdir -p .github/scripts "$RUNNER_TEMP/updates/update-opus-1"
+echo updated >"$RUNNER_TEMP/updates/update-opus-1/status"
 echo 'import sys; print(sys.argv[-1])' >.github/scripts/open-update.py
 open_step="Open or update the pull request"
-if (SOURCE=opus step "$open_step") >log 2>&1; then fail "missing artifact"; fi
-has "No artifact for opus" log
-first=$RUNNER_TEMP/updates/update-opus-1
-second=$RUNNER_TEMP/updates/update-opus-2
-mkdir "$first"
-echo updated >"$first/status"
-[ "$(SOURCE=opus step "$open_step")" = "$first" ] || fail "retry open"
-mkdir "$second"
+mv "$out/status" "$out/missing"
+if (SOURCE=opus step "$open_step") >log 2>&1; then fail "another attempt"; fi
+has "Rerun all jobs" log
+echo updated >"$out/status"
+[ "$(SOURCE=opus step "$open_step")" = "$out" ] || fail "current attempt"
 for status in failed up-to-date; do
-	echo "$status" >"$second/status"
+	echo "$status" >"$out/status"
 	[ "$(SOURCE=opus step "$open_step")" = "No update to open for opus" ] || fail "stale attempt"
 done
 checkout no-update
@@ -240,6 +291,15 @@ printf '#!/bin/sh\nexit 1\n' >bin/cp
 chmod +x bin/cp
 if PATH="$PWD/bin:$PATH" "$here/source-update.sh" opus >log 2>&1; then fail "copy error"; fi
 grep -qx failed "$out/status" || fail "published before copy"
+if python3 -B -c '
+import sys
+sys.path.insert(0, sys.argv.pop())
+import update
+update.drop_token()
+assert update.token is None
+update.api("https://api.github.com/compare/test")
+' "$root" "$here/sources" <<<test-token >log 2>&1; then fail "late API call"; fi
+has "API phase finished" log
 echo "ok   current and offline"
 
 jobs=()
@@ -250,12 +310,154 @@ done
 failed=0
 for job in "${jobs[@]}"; do wait "$job" || failed=1; done
 [ "$failed" = 0 ] || fail prepare
+[ ! -e "$root/leaked" ] || fail "token leaked"
+[ ! -e "$root/executed" ] || fail "upstream code ran"
+
+reject() {
+	if open_pr "$1" >log 2>&1; then fail "accepted $1 $2"; fi
+	has "$2" log
+}
+bad_diff() {
+	case $2 in
+	*"in $x/build.sh" | *"in $x/README.md" | *"in $x/vcpkg-port/"*)
+		(
+			cd "$x"
+			for bits in 256 512; do
+				"sha${bits}sum" README.md build.sh patches/* vcpkg-port/* x264-*.tar.gz >"SHA${bits}SUMS"
+			done
+		) ;;
+	esac
+	git diff --binary --no-renames HEAD >"$diff"
+	reject "$1" "$2"
+	if [ "$1" = x264 ]; then git restore "$x"/SHA*SUMS; fi
+	git diff --cached --binary --no-renames HEAD >"$diff"
+}
+extra_lines() {
+	local source=$1 path
+	prepared "$source"
+	shift
+	for path in "$@"; do
+		echo injected >>"$path"
+		bad_diff "$source" "unexpected content in $path"
+		git restore "$path"
+	done
+}
+pins=.github/pins.env
+linked=.github/release/linked-sources.list
+x=third_party/x264
+extra_lines libaom "$sys"/{Cargo.toml,build.rs,src/lib.rs} Cargo.lock crates/starfold-server/Cargo.toml README.md THIRD_PARTY.md
+extra_lines x264 "$pins" CHANGELOG.md README.md THIRD_PARTY.md docs/content/docs/install/server.mdx \
+	"$x"/{build.sh,README.md,vcpkg-port/portfile.cmake,vcpkg-port/vcpkg.json,SHA256SUMS,SHA512SUMS}
+extra_lines vcpkg "$pins" "$linked"
+extra_lines opus "$linked"
+extra_lines dav1d "$build"
+extra_lines tools "$pins"
+extra_lines bench bench/arms/libs.sh
+echo "ok   extra lines"
+
+prepared dav1d
+for file in packages/web/dav1d/{dav1d.wasm,COPYING-dav1d}; do
+	echo added >>"$file"
+	bad_diff dav1d "unexpected path"
+	git restore "$file"
+done
+sed -i.bak '/^A maintainer/d' "$out/body"
+reject dav1d "missing dav1d instructions"
+mv "$out/body.bak" "$out/body"
+sed -i.bak 's/^WASI_SDK=99$/WASI_SDK=1/' "$build"
+sed -i.bak 's/99/1/g' "$out/body"
+bad_diff dav1d "version did not increase"
+mv "$out/body.bak" "$out/body"
+git restore "$build"
+sdk=$(sed -n 's/^WASI_SDK=//p' "$root/seed/$build")
+sed -i.bak "s/^WASI_SDK=99$/WASI_SDK=$sdk/" "$build"
+sed -i.bak '/^wasi-sdk /d; /WebAssembly/d' "$out/body"
+bad_diff dav1d "checksum changed without a new version"
+mv "$out/body.bak" "$out/body"
+git restore "$build"
+chmod -x "$build"
+bad_diff dav1d "unexpected mode"
+git restore "$build"
+
+prepared opus
+for edit in '$a\
+https://example.com
+' 's|github.com|other.com|' 's|...v98|...v97|' 's|https://|prefix https://|' '/https:/d' 's/to 98/to 97/'; do
+	sed -i.bak "$edit" "$out/body"
+	reject opus "compare link"
+	mv "$out/body.bak" "$out/body"
+done
+sed -i.bak 's/98\.0\.0/98.0.0-rc/' "$linked"
+bad_diff opus "expected one match"
+git restore "$linked"
+sed -i.bak '/^opus-.*-vcpkg/s/.$/x/' "$linked"
+bad_diff opus "unexpected content"
+git restore "$linked"
+
+prepared vcpkg
+sed -i.bak '/^vcpkg-ports-/s/[a-f0-9]\{40\}/0000000000000000000000000000000000000000/' "$linked"
+bad_diff vcpkg "vcpkg commits disagree"
+git restore "$linked"
+sed -i.bak 's/^opus-98.0.0-vcpkg/opus-0.1.0-vcpkg/' "$linked"
+sed -i.bak 's/98\.0\.0/0.1.0/g' "$out/body"
+bad_diff vcpkg "version did not increase"
+mv "$out/body.bak" "$out/body"
+git restore "$linked"
+
+prepared libaom
+: >"$root/calls"
+open_pr libaom
+has --draft "$root/calls"
+notice=third_party/libaom/LICENSE
+for bad in control utf8 size executable symlink; do
+	case $bad in
+	control) printf '\001' >>"$notice" ;;
+	utf8) printf '\377' >>"$notice" ;;
+	size) printf '%65537s' '' >"$notice" ;;
+	executable) chmod +x "$notice" ;;
+	symlink) rm "$notice"; ln -s PATENTS "$notice" ;;
+	esac
+	bad_diff libaom 'invalid notice'
+	git restore "$notice"
+done
+sed -i.bak '/^version = /s/^version = "[0-9.]*+/version = "1.2.3+/' "$sys/Cargo.toml"
+bad_diff libaom "unexpected content"
+git restore "$sys/Cargo.toml"
+
+prepared x264
+old_archive="$x/x264-$x264.tar.gz"
+git restore --source=HEAD --staged --worktree "$old_archive"
+bad_diff x264 "invalid archive change"
+git rm -q "$old_archive"
+chmod +x "$x/x264-$new.tar.gz"
+bad_diff x264 "invalid archive change"
+git restore "$x/x264-$new.tar.gz"
+for file in "$x"/{SHA256SUMS,SHA512SUMS,vcpkg-port/portfile.cmake}; do
+	python3 - "$file" <<'PYTHON'
+from pathlib import Path
+import re
+import sys
+
+path = Path(sys.argv[1])
+path.write_text(re.sub("[0-9a-f]{64,128}", lambda m: "0" * len(m[0]), path.read_text(), count=1))
+PYTHON
+	bad_diff x264 "unexpected content in $file"
+	git restore "$file"
+done
+other="$x/x264-$(printf '%040d' 42).tar.gz"
+cp "$x/x264-$new.tar.gz" "$other"
+git add -f "$other"
+bad_diff x264 "unexpected path"
+git restore --staged "$other"
+git diff --cached --binary --no-renames HEAD >"$diff"
+echo "ok   reconstructed files and body"
 
 prepared libaom
 has "Subproject commit $(git -C "$root/aom" rev-parse HEAD)" "$diff"
 has '+version = "' "$diff"
 has '+libaom.98.1.0' "$diff"
 has 'aom/new.h' "$out/body"
+has '+new aom/LICENSE' "$diff"
 for notice in third_party/libaom/*; do
 	has "Updated $notice" "$out/body"
 	has "+$(cat "$notice")" "$diff"
@@ -281,10 +483,86 @@ if "$here/source-update.sh" libaom >log 2>&1; then fail "missing notice"; fi
 grep -qx failed "$out/status" || fail "missing notice status"
 has "missing upstream notice third_party/vector/LICENSE" log
 
+checkout header-url
+touch "$root/header"
+if PATH="$root/guard:$PATH" "$here/source-update.sh" libaom >log 2>&1; then fail "header URL"; fi
+has "expected aom/" log
+rm "$root/header"
+
+for bad in symlink executable parent header; do
+	checkout "notice-$bad"
+	(
+		cd "$root/aom"
+		git checkout -q v98.1.0
+		case $bad in
+		symlink) rm LICENSE; ln -s PATENTS LICENSE ;;
+		executable) chmod +x LICENSE ;;
+		parent) git rm -qr third_party/vector; ln -s fastfeat third_party/vector ;;
+		header) mkdir aom/https:; touch aom/https://bad.h ;;
+		esac
+		git add -A
+		git commit -qm "$bad"
+		git tag -f v98.1.3
+	)
+	if "$here/source-update.sh" libaom >log 2>&1; then fail "libaom $bad"; fi
+	case $bad in
+	parent) has "missing upstream notice" log ;;
+	header) has "expected aom/" log ;;
+	*) has "expected 100644 blob" log ;;
+	esac
+done
+
+checkout unsafe-archive
+mv "$root/source.tar.gz" "$root/good.tar.gz"
+for bad in link hardlink device parent absolute second duplicate content missing extra; do
+	python3 - "$root" "$new" "$bad" <<'PY'
+import io
+import sys
+import tarfile
+
+root, sha, bad = sys.argv[1:]
+prefix = f"x264-{sha}/"
+with tarfile.open(root + "/good.tar.gz") as src, tarfile.open(root + "/source.tar.gz", "w:gz") as dst:
+    for member in src:
+        data = src.extractfile(member) if member.isfile() else None
+        if member.name == prefix + "configure":
+            if bad == "missing":
+                continue
+            if bad == "content":
+                data = io.BytesIO(b"x" * member.size)
+        dst.addfile(member, data)
+    if bad not in ("missing", "content"):
+        name = {"parent": prefix + "../bad", "absolute": "/bad", "second": "other/bad",
+                "duplicate": prefix + "x264.h"}.get(bad, prefix + "bad")
+        member = tarfile.TarInfo(name)
+        member.type = {"link": tarfile.SYMTYPE, "hardlink": tarfile.LNKTYPE,
+                       "device": tarfile.CHRTYPE}.get(bad, tarfile.REGTYPE)
+        if bad in ("link", "hardlink"):
+            member.linkname = prefix + "configure"
+        dst.addfile(member)
+PY
+	if "$here/source-update.sh" x264 >log 2>&1; then fail "x264 $bad"; fi
+	case $bad in
+	content) has "archive differs from git" log ;;
+	missing | extra) has "$bad x264 file" log ;;
+	*) has "unsafe x264 archive member" log ;;
+	esac
+done
+mv "$root/good.tar.gz" "$root/source.tar.gz"
+touch "$root/spoof"
+PATH="$root/guard:$PATH" "$here/source-update.sh" x264
+has "Failed at patches/0001-" "$out/body"
+if grep -q '://bad' "$out/body"; then fail "spoofed patch"; fi
+rm "$root/spoof"
+echo "ok   notices, headers, archive and patch names"
+
+
 prepared x264
 has "x264-$new.tar.gz" "$diff"
 has '+X264_REV=r2' "$diff"
 has "Debian unstable unavailable" "$out/body"
+has "Homebrew ships 1.0+build (tilde) rc:123" "$out/body"
+has "vcpkg unavailable" "$out/body"
 (cd third_party/x264 && sha256sum -c SHA256SUMS && sha512sum -c SHA512SUMS) >/dev/null
 open_pr x264
 git -C "$root/origin" cat-file -e "update/x264:third_party/x264/x264-$new.tar.gz"
@@ -328,6 +606,7 @@ head=$(git -C "$root/origin" rev-parse update/tools)
 closed_tools "$head"
 if grep -q '^pr create' "$root/calls"; then fail "reopened closed update with stale marker"; fi
 sed -i.bak 's/^+UV_VERSION=98.1.0$/+UV_VERSION=98.1.1/' "$diff"
+sed -i.bak 's/98\.1\.0/98.1.1/g' "$out/body"
 closed_tools "$head"
 has 'pr create' "$root/calls"
 echo '[[]]' >"$root/pulls"
@@ -367,7 +646,7 @@ for edit in 's/v98.10.0/v98.10.0-rc1/' 's/v98.10.0 /v98.10.0 f/' 's/v98.10.0 ./v
 	git diff HEAD -- "$libs" >"$diff"
 	mv "$libs.bak" "$libs"
 	if open_pr bench >log 2>&1; then fail "accepted $edit"; fi
-	has 'invalid benchmark pin' log
+	grep -Eq "expected one match|unexpected content" log
 done
 checkout ahead
 sed -i.bak '/libvpx.git/s/ v[0-9.]* / v99.0.0 /' "$libs"
@@ -382,22 +661,20 @@ has '+WASI_SDK=99' "$diff"
 sha() { echo "https://github.com/$1" | sha256sum | cut -d' ' -f1; }
 has "+DAV1D_SHA256=$(sha videolan/dav1d/archive/refs/tags/98.2.0.tar.gz)" "$diff"
 has "+WASI_SDK_SHA256=$(sha WebAssembly/wasi-sdk/releases/download/wasi-sdk-99/wasi-sdk-99.0-x86_64-linux.tar.gz)" "$diff"
-has 'GIT binary patch' "$diff"
+[ "$(git diff --cached --name-only)" = "$build" ] || fail "dav1d files"
+has "dav1d.wasm and COPYING-dav1d" "$out/body"
+has "dav1d-build" "$out/body"
+echo false >"$out/draft"
+: >"$root/calls"
 open_pr dav1d
+has --draft "$root/calls"
 checkout changed-download
 sed -i.bak 's/^DAV1D=.*/DAV1D=98.2.0/' "$build"
 git commit -qam "same version"
 if "$here/source-update.sh" dav1d >log 2>&1; then fail "changed download"; fi
 grep -qx failed "$out/status" || fail "changed download status"
 has 'dav1d checksum changed without a new version' log
-checkout broken-build
-touch "$root/broken"
-"$here/source-update.sh" dav1d
-grep -qx true "$out/draft"
-has 'dav1d build.sh' "$out/body"
-has 'failed' "$out/body"
-if grep -Eq '[@#`$]|fixes' "$out/body"; then fail "unsafe draft"; fi
-
+prepared dav1d
 dav1d_pr() {
 	head=$(git -C "$root/origin" rev-parse update/dav1d)
 	cat >"$root/pulls" <<PULL
@@ -411,18 +688,19 @@ PULL
 dav1d_pr false
 has "pr ready 8 --undo" "$root/calls"
 [ "$(cat "$root/before-draft")" = "$head" ] || fail "pushed before draft"
-has "failed" "$root/sent"
-[ "$(git -C "$root/origin" rev-parse update/dav1d)" != "$head" ] || fail "broken build not pushed"
 dav1d_pr true
 if grep -q '^pr ready' "$root/calls"; then fail "draft unchanged"; fi
-prepared dav1d
-dav1d_pr true
-grep -qx "pr ready 8" "$root/calls" || fail "still draft"
-if grep -q 'failed' "$root/sent"; then fail "stale body"; fi
-git -C "$root/origin" show update/dav1d:packages/web/dav1d/dav1d.wasm | cmp - packages/web/dav1d/dav1d.wasm
-dav1d_pr true
-grep -qx "pr ready 8" "$root/calls" || fail "still draft"
-: >"$root/calls"
+git clone -q -b update/dav1d "$root/origin" "$root/maintainer"
+(
+	cd "$root/maintainer"
+	printf '\0wasm-new' >packages/web/dav1d/dav1d.wasm
+	git commit -qam "update wasm"
+	git push -q origin HEAD
+)
+open_pr dav1d >log
+has "human commits" log
+[ "$(git -C "$root/origin" rev-parse update/dav1d)" = "$(git -C "$root/maintainer" rev-parse HEAD)" ] || fail wasm
+echo '[[]]' >"$root/pulls"
 prepared opus
 has '+opus-98.0.0.tar.gz' "$diff"
 echo bad >>.github/workflows/ci.yml
@@ -459,16 +737,13 @@ mv "$root/interrupt" "$root/resume"
 open_pr opus
 [ "$(git -C "$root/origin" rev-parse update/opus)" = "$head" ] || fail "duplicate push"
 has 'pr create --base main --head update/opus' "$root/calls"
-has 'workflow run ci.yml --ref update/opus' "$root/calls"
-has 'workflow run release.yml --ref update/opus -f dry_run=true' "$root/calls"
+tail -n 2 "$root/sent" >commands
+printf '%s\n' 'gh workflow run ci.yml --ref update/opus' 'gh workflow run release.yml --ref update/opus -f dry_run=true' | cmp - commands
 has CVE-2030-1234 "$root/sent"
 pull open
-touch "$root/ci.yml-$head"
 : >"$root/calls"
 open_pr opus
-has 'workflow run release.yml --ref update/opus -f dry_run=true' "$root/calls"
-if grep -Eq '^pr |^workflow run ci.yml' "$root/calls"; then fail "extra dispatch"; fi
-touch "$root/release.yml-$head"
+if grep -q '^pr ' "$root/calls"; then fail "duplicate PR"; fi
 advance_main() (
 	cd "$root/run-open/work"
 	git read-tree HEAD
@@ -480,7 +755,7 @@ advance_main
 : >"$root/calls"
 open_pr opus
 [ "$(git -C "$root/origin" rev-parse update/opus)" = "$head" ] || fail "main alone caused a push"
-if grep -Eq '^pr |^workflow ' "$root/calls"; then fail duplicate; fi
+if grep -q '^pr ' "$root/calls"; then fail duplicate; fi
 echo "More notes" >>"$out/body"
 open_pr opus
 has "pr edit 9" "$root/calls"
@@ -496,7 +771,6 @@ advance_main
 open_pr opus
 [ "$(git -C "$root/origin" rev-parse update/opus^)" = "$(cat "$out/base")" ] || fail "stale parent without PR"
 has 'pr create --base main --head update/opus' "$root/calls"
-has 'workflow run ci.yml --ref update/opus' "$root/calls"
 for author in "$GIT_AUTHOR_EMAIL" '41898282+github-actions[bot]@users.noreply.github.com'; do
 	human=$(GIT_AUTHOR_EMAIL=$author git commit-tree "HEAD^{tree}" -p HEAD -m human)
 	git push -q -f origin "$human:refs/heads/update/opus"

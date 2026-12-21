@@ -46,10 +46,11 @@ and the tools in `.github/pins.env`.
 Run it by hand for one source or all. Allow GitHub Actions to create pull
 requests in the repository settings.
 
-Read the upstream notes and wait for CI and the release dry run before merging.
-For a draft, rebase the named patch or fix the failed build and rerun the checks.
-After pushing a fix, you may need to start CI and Release (dry run) by hand on
-the update branch because `release.yml` filters pushes by path.
+Read the diff and upstream notes, then start CI and the release dry run with
+the commands in the pull request. For a draft, review changed notices,
+rebase the named patch or commit the files from the `dav1d-build` artifact
+as appropriate, then mark the pull request ready.
+Rerun both checks after pushing fixes and wait for them before merging.
 The bot leaves your commits alone. Closing a pull request skips that version.
 
 Bun gets no Dependabot security updates. The weekly audit fails on high or

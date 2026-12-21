@@ -53,15 +53,12 @@ jobs:
           bun audit --audit-level=high || status=1
           (cd docs && bun audit --audit-level=high) || status=1
           exit "$status"
-      - name: Install build tools
-        if: matrix.source == 'dav1d'
-        run: sudo apt-get update && sudo apt-get install -y meson ninja-build
       - name: Prepare update
         if: matrix.source != 'audit'
         env:
           SOURCE: ${{ matrix.source }}
-          GITHUB_TOKEN: ${{ github.token }}
-        run: .github/scripts/source-update.sh "$SOURCE"
+        run: |
+          .github/scripts/source-update.sh "$SOURCE" <<< '${{ github.token }}'
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always() && matrix.source != 'audit'
         with:
@@ -78,7 +75,6 @@ jobs:
     permissions:
       contents: write
       pull-requests: write
-      actions: write
     strategy:
       fail-fast: false
       matrix:
@@ -88,17 +84,21 @@ jobs:
         with:
           ref: main
           fetch-depth: 0
+          persist-credentials: false
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        id: download
         with:
-          pattern: update-${{ matrix.source }}-*
-          path: ${{ runner.temp }}/updates
+          name: update-${{ matrix.source }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/update
+      - if: failure() && steps.download.outcome == 'failure'
+        run: echo "::error::Could not download this attempt's artifact. Rerun all jobs."
       - name: Open or update the pull request
         env:
           SOURCE: ${{ matrix.source }}
           GH_TOKEN: ${{ github.token }}
         run: |
-          artifact=$(find "$RUNNER_TEMP" -path "*/updates/update-$SOURCE-*" -prune | sort -V | tail -1)
-          if [ -z "$artifact" ]; then
+          artifact="$RUNNER_TEMP/update"
+          if [ ! -f "$artifact/status" ]; then
             echo "::error::No artifact for $SOURCE. Rerun all jobs."
             exit 1
           elif [ "$(cat "$artifact/status")" = updated ]; then

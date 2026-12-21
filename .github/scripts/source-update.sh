@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-declare +x token=${GITHUB_TOKEN:-}
 unset GITHUB_TOKEN
+declare +x token=
+if [[ ! -t 0 ]]; then IFS= read -r token || :; fi
+exec </dev/null
 case ${1:-} in
 libaom | x264 | vcpkg | opus | dav1d | bench | tools) ;;
 *) echo "usage: source-update.sh libaom|x264|vcpkg|opus|dav1d|bench|tools" >&2; exit 2 ;;
@@ -18,6 +20,7 @@ fi
 git diff --quiet HEAD
 git rev-parse HEAD >"$work/base"
 python3 -B "$(dirname "$0")/sources/$1.py" "$work" <<<"$token"
+unset token
 status=up-to-date
 if [ -f "$work/title" ]; then
 	git diff --cached --binary --no-renames HEAD >"$work/update.diff"

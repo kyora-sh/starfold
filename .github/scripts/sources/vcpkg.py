@@ -19,6 +19,8 @@ ref = u.match(rf"^\s*REF ({u.commit})\s*$", u.get(f"{ports}/libyuv/portfile.cmak
 win, previous = u.match(rf"^opus-({u.semver})-vcpkg\.tar\.gz ([0-9a-f]{{128}})$", u.linked.read_text())
 yuv = u.match(rf"^libyuv-({u.commit})\.tar\.gz$", u.linked.read_text())
 u.change("vcpkg", old, new, u.compare("microsoft/vcpkg", before, sha))
+if u.number(opus) < u.number(win):
+    sys.exit("Windows Opus version decreased")
 if win != opus:
     u.change("Windows Opus", win, opus, u.compare("xiph/opus", "v" + win, "v" + opus))
 else:
@@ -38,7 +40,7 @@ else:
 
 u.pin("VCPKG_BASELINE", new)
 u.pin("VCPKG_COMMIT", sha)
-u.replace(u.linked, before, sha)
+u.replace(u.linked, f"vcpkg-ports-{before}.tar.gz", f"vcpkg-ports-{sha}.tar.gz")
 u.replace(u.linked, f"opus-{win}-vcpkg.tar.gz {previous}", f"opus-{opus}-vcpkg.tar.gz {checksum}")
-u.replace(u.linked, yuv, ref)
+u.replace(u.linked, f"libyuv-{yuv}.tar.gz", f"libyuv-{ref}.tar.gz")
 u.finish(f"vcpkg {new}")

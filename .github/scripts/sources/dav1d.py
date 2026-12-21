@@ -2,13 +2,14 @@ from pathlib import Path
 import sys
 
 import update as u
+from edits import dav1d_note
 
 build = Path("packages/web/dav1d/build.sh")
 old = u.match(rf"^DAV1D=({u.semver})$", build.read_text())
 sdk = u.match(r"^WASI_SDK=([0-9]+)$", build.read_text())
 tag, _ = u.latest("https://github.com/videolan/dav1d.git")
 release = u.api("https://api.github.com/repos/WebAssembly/wasi-sdk/releases/latest")
-latest = u.match(r"^wasi-sdk-([0-9]+)$", release["tag_name"])
+latest = u.check(r"wasi-sdk-[0-9]+", release["tag_name"]).removeprefix("wasi-sdk-")
 new = max(old, tag, key=u.number)
 wasi = max(sdk, latest, key=int)
 if new == old and wasi == sdk:
@@ -21,6 +22,7 @@ if wasi != sdk:
     u.change("wasi-sdk", sdk, wasi, link)
     u.scan(release["body"] or "")
 
+u.drop_token()
 for key, name, before, after, url in [
     ("DAV1D", "dav1d", old, new, f"https://github.com/videolan/dav1d/archive/refs/tags/{new}.tar.gz"),
     ("WASI_SDK", "wasi-sdk", sdk, wasi,
@@ -33,5 +35,5 @@ for key, name, before, after, url in [
     u.replace(build, f"{key}={before}\n", f"{key}={after}\n")
     u.replace(build, f"{key}_SHA256={previous}", f"{key}_SHA256={sha}")
 
-failure = u.rebuild("dav1d build.sh", "bash", build, u.work)
-u.finish(f"dav1d {new}", failure)
+u.body.append(dav1d_note)
+u.finish(f"dav1d {new}", draft=True)

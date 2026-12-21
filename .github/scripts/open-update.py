@@ -1,9 +1,16 @@
+import hashlib
+import io
 import json
 import os
+from functools import cache
 from pathlib import Path
 import re
 import subprocess
 import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parent / "sources"))
+from archive import x264_abi
+from edits import crate, dav1d_note, libaom_files, match, x264, x264_files
 
 source, directory = sys.argv[1:]
 artifact = Path(directory)
@@ -13,23 +20,20 @@ bot = "github-actions[bot]"
 email = f"41898282+{bot}@users.noreply.github.com"
 pins = ".github/pins.env"
 linked = ".github/release/linked-sources.list"
-crate = "crates/starfold-aom-sys"
-x264 = "third_party/x264"
-dav1d = "packages/web/dav1d"
 libs = "bench/arms/libs.sh"
-allowed = {
-    "libaom": {"README.md", "THIRD_PARTY.md", "Cargo.lock", "crates/starfold-server/Cargo.toml",
-               f"{crate}/aom", f"{crate}/build.rs", f"{crate}/src/lib.rs", f"{crate}/Cargo.toml",
-               "third_party/libaom/LICENSE", "third_party/libaom/PATENTS", "third_party/libaom/LICENSE-fastfeat",
-               "third_party/libaom/LICENSE-vector", "third_party/libaom/LICENSE-x86inc"},
-    "x264": {pins, "CHANGELOG.md", "README.md", "THIRD_PARTY.md", "docs/content/docs/install/server.mdx",
-             f"{x264}/build.sh", f"{x264}/README.md", f"{x264}/SHA256SUMS", f"{x264}/SHA512SUMS",
-             f"{x264}/vcpkg-port/portfile.cmake", f"{x264}/vcpkg-port/vcpkg.json"},
-    "opus": {linked},
-    "vcpkg": {pins, linked},
-    "dav1d": {f"{dav1d}/build.sh", f"{dav1d}/dav1d.wasm", f"{dav1d}/COPYING-dav1d"},
-    "bench": {libs},
-    "tools": {pins},
+semver = r"[0-9]+\.[0-9]+\.[0-9]+"
+commit = r"[0-9a-f]{40}"
+sha256 = r"[0-9a-f]{64}"
+sha512 = r"[0-9a-f]{128}"
+tools = {
+    "RUST_TOOLCHAIN": ("Rust", "rust-lang/rust", ""),
+    "UV_VERSION": ("uv", "astral-sh/uv", ""),
+    "BUN_VERSION": ("bun", "oven-sh/bun", "bun-v"),
+    "NODE_VERSION": ("Node", "nodejs/node", "v"),
+    "CARGO_ABOUT": ("cargo-about", "EmbarkStudios/cargo-about", ""),
+    "NPM_VERSION": ("npm", "npm/cli", "v"),
+    "TWINE_VERSION": ("twine", "pypa/twine", ""),
+    "AUDITWHEEL_VERSION": ("auditwheel", "pypa/auditwheel", ""),
 }
 
 
@@ -53,10 +57,31 @@ def read(name, limit=256):
     return path.read_text().removesuffix("\n")
 
 
+@cache
+def staged(path):
+    return subprocess.check_output(["git", "cat-file", "blob", ":" + path])
+
+
+@cache
+def head(path):
+    return subprocess.check_output(["git", "cat-file", "blob", "HEAD:" + path]).decode()
+
+
+def increase(old, new):
+    def number(v):
+        return tuple(map(int, v.removeprefix("r").split(".")))
+    require(number(new) > number(old), "version did not increase")
+
+
+def compare(repo, old, new, prefix=""):
+    return f"https://github.com/{repo}/compare/{prefix}{old}...{prefix}{new}"
+
+
 def validate():
-    require(source in allowed and read("status") == "updated", "invalid source or status")
+    require(source in ("libaom", "x264", "dav1d", "vcpkg", "opus", "bench", "tools")
+            and read("status") == "updated", "invalid source or status")
     base = read("base")
-    require(re.fullmatch(r"[0-9a-f]{40}", base) and base == git("rev-parse", "HEAD"),
+    require(re.fullmatch(commit, base) and base == git("rev-parse", "HEAD"),
             "main moved since preparation. Repeat the run.")
     title, draft = read("title"), read("draft")
     require(draft in ("true", "false"), "invalid draft flag")
@@ -66,74 +91,164 @@ def validate():
     require(diff.is_file() and not diff.is_symlink() and 0 < diff.stat().st_size <= 16000000,
             "invalid update diff")
     git("apply", "--cached", "--binary", "--whitespace=nowarn", diff)
-    paths = git("diff", "--cached", "--no-renames", "--name-only", "-z").split("\0")[:-1]
+    entries = iter(git("diff", "--cached", "--raw", "--no-abbrev", "--no-renames", "-z", "HEAD").split("\0")[:-1])
+    paths = {}
+    for info, path in zip(entries, entries):
+        require(not path.startswith(".github/workflows/"), "refusing changes to .github/workflows")
+        paths[path] = info[1:].split()
     require(paths, "empty update")
-    for path in paths:
-        require(not path.startswith(".github/workflows/"),
-                "refusing changes to .github/workflows with GITHUB_TOKEN. Move pins to .github/pins.env")
-        if source == "x264" and re.fullmatch(r"third_party/x264/x264-[0-9a-f]{40}\.tar\.gz", path):
-            require(git("ls-files", "-s", "--", path)[:6] in ("", "100644"), "invalid archive mode")
-            continue
-        require(path in allowed[source], "unexpected path in source update")
-        require(git("ls-tree", "HEAD", "--", path)[:6] == git("ls-files", "-s", "--", path)[:6],
-                "unexpected file mode change")
-    semver = r"[0-9]+\.[0-9]+\.[0-9]+"
-    changed = {}
-    if pins in paths:
-        old = Path(pins).read_text().splitlines()
-        new = git("show", ":" + pins).splitlines()
-        require(len(old) == len(new), "unexpected pin count")
-        for a, b in zip(old, new):
-            if a == b:
-                continue
-            key = a.split("=")[0]
-            owner = "x264" if key.startswith("X264_") else "vcpkg" if key.startswith("VCPKG_") else "tools"
-            value = r"[0-9a-f]{40}" if key.endswith("_COMMIT") else "r[0-9]+" if key == "X264_REV" else semver
-            require(owner == source and re.fullmatch(key + "=" + value, b), "invalid pin")
-            changed[key] = b.split("=")[1]
+    links = {}
 
-    def field(path, pattern):
-        require(path in paths, f"missing update to {path}")
-        values = re.findall(pattern, git("show", ":" + path), re.M)
-        require(len(values) == 1, f"invalid pin in {path}")
-        return values[0]
+    def change(name, old, new, url):
+        links[url] = f"{name} {old} to {new}"
+
+    def expect(path, text):
+        if path in paths:
+            mode, after = paths.pop(path)[:2]
+            require(mode == after and mode in ("100644", "100755"), f"unexpected mode for {path}")
+        require(staged(path) == text.encode(), f"unexpected content in {path}")
+
+    def fields(path, pattern):
+        return match(pattern, head(path)), match(pattern, staged(path).decode())
+
+    def assignments(path, rules):
+        text = head(path)
+        values = {}
+        for key, pattern in rules.items():
+            old, new = fields(path, rf"^{key}=({pattern})$")
+            values[key] = old, new
+            if old != new:
+                if pattern not in (commit, sha256):
+                    increase(old, new)
+                text = text.replace(f"{key}={old}\n", f"{key}={new}\n")
+        expect(path, text)
+        return values
 
     if source == "tools":
-        require(changed, "missing tool pins")
-        version = ",".join(f"{key}={value}" for key, value in changed.items())
+        values = assignments(pins, dict.fromkeys(tools, semver))
+        changed = []
+        for key, (old, new) in values.items():
+            if old == new:
+                continue
+            name, repo, prefix = tools[key]
+            url = (f"https://github.com/{repo}/releases/tag/{new}" if name == "Rust"
+                   else compare(repo, old, new, prefix))
+            change(name, old, new, url)
+            changed.append(f"{key}={new}")
+        version = ",".join(changed)
         subject = "pinned tools"
     elif source == "bench":
-        pattern = re.compile(rf"^(\t+fetch https://github\.com/\S+\.git )v({semver}) "
-                             r"[0-9a-f]{40} (libvpx|svt|kvazaar)$", re.M)
-        old = Path(libs).read_text()
-        new = subprocess.check_output(["git", "show", ":" + libs]).decode()
-        require(pattern.subn(r"\1\3", old) == pattern.subn(r"\1\3", new), "invalid benchmark pin")
-        version = ",".join(f"{name}={tag}" for _, tag, name in pattern.findall(new))
+        text = head(libs)
+        versions = []
+        for name, repo, lib in [("libvpx", "webmproject/libvpx", "libvpx"),
+                                ("SVT-AV1", "AOMediaCodec/SVT-AV1", "svt"),
+                                ("Kvazaar", "ultravideo/kvazaar", "kvazaar")]:
+            url = f"https://github.com/{repo}.git"
+            pattern = rf"^\t+fetch {re.escape(url)} v({semver}) ({commit}) {lib}$"
+            (old, before), (new, sha) = fields(libs, pattern)
+            versions.append(f"{lib}={new}")
+            if old != new:
+                increase(old, new)
+                change(name, old, new, compare(repo, old, new, "v"))
+                text = text.replace(f"{url} v{old} {before}", f"{url} v{new} {sha}")
+        expect(libs, text)
+        version = ",".join(versions)
         subject = "benchmark libraries"
     elif source == "dav1d":
-        build = f"{dav1d}/build.sh"
-        tag = field(build, rf"^DAV1D=({semver})$")
-        sdk = field(build, r"^WASI_SDK=([0-9]+)$")
+        values = assignments("packages/web/dav1d/build.sh", {
+            "DAV1D": semver, "WASI_SDK": r"[0-9]+", "DAV1D_SHA256": sha256, "WASI_SDK_SHA256": sha256})
+        for key, name, repo, prefix in [("DAV1D", "dav1d", "videolan/dav1d", ""),
+                                        ("WASI_SDK", "wasi-sdk", "WebAssembly/wasi-sdk", "wasi-sdk-")]:
+            old, new = values[key]
+            if old != new:
+                change(name, old, new, compare(repo, old, new, prefix))
+            else:
+                before, sha = values[key + "_SHA256"]
+                require(before == sha, "checksum changed without a new version")
+        tag, sdk = values["DAV1D"][1], values["WASI_SDK"][1]
         version = f"{tag}-{sdk}"
         subject = f"dav1d {tag}"
+        require(dav1d_note in body, "missing dav1d instructions")
+        draft = "true"
     elif source == "libaom":
-        version = field(f"{crate}/Cargo.toml", rf'^version = "{semver}\+libaom\.({semver})"$')
-        require(f"{crate}/aom" in paths, "missing libaom gitlink")
+        link = f"{crate}/aom"
+        require(link in paths, "missing libaom gitlink")
+        mode, after, before, sha, _ = paths.pop(link)
+        require(mode == after == "160000" and all(re.fullmatch(commit, v) for v in (before, sha)),
+                "invalid libaom gitlink")
+        (base, old), (_, version) = fields(f"{crate}/Cargo.toml", rf'^version = "({semver})\+libaom\.({semver})"$')
+        increase(old, version)
+        for path, text in libaom_files(head, base, old, version, before, sha):
+            expect(path, text)
+        for name in ("LICENSE", "PATENTS", "LICENSE-fastfeat", "LICENSE-vector", "LICENSE-x86inc"):
+            path = f"third_party/libaom/{name}"
+            if path in paths:
+                require(paths.pop(path)[:2] == ["100644", "100644"], "invalid notice mode")
+                data = staged(path)
+                require(len(data) <= 65536, "invalid notice size")
+                try:
+                    text = data.decode()
+                except UnicodeDecodeError:
+                    sys.exit("invalid notice encoding")
+                require(not re.search(r"[\x00-\x08\x0b\x0d-\x1f\x7f-\x9f]", text), "invalid notice text")
+                draft = "true"
+        change("libaom", old, version, f"https://aomedia.googlesource.com/aom/+log/{before}..{sha}")
         subject = f"libaom {version}"
     elif source == "opus":
-        version = field(linked, rf"^opus-({semver})\.tar\.gz [a-f0-9]{{64}}$")
+        (old, previous), (version, sha) = fields(linked, rf"^opus-({semver})\.tar\.gz ({sha256})$")
+        increase(old, version)
+        expect(linked, head(linked).replace(f"opus-{old}.tar.gz {previous}", f"opus-{version}.tar.gz {sha}"))
+        change("Homebrew Opus", old, version, compare("xiph/opus", old, version, "v"))
         subject = f"Opus {version}"
-    elif source == "x264":
-        require("X264_REV" in changed and "X264_COMMIT" in changed, "missing x264 pins")
-        require(f"{x264}/x264-{changed['X264_COMMIT']}.tar.gz" in paths, "missing x264 archive")
-        version = changed["X264_REV"]
-        subject = f"x264 {version}"
-    else:
-        require("VCPKG_BASELINE" in changed and "VCPKG_COMMIT" in changed, "missing vcpkg pins")
-        version = changed["VCPKG_BASELINE"]
-        require(re.fullmatch(r"[0-9]{4}\.[0-9]{2}\.[0-9]{2}", version), "invalid vcpkg tag")
+    elif source == "vcpkg":
+        values = assignments(pins, {"VCPKG_BASELINE": r"[0-9]{4}\.[0-9]{2}\.[0-9]{2}", "VCPKG_COMMIT": commit})
+        old, version = values["VCPKG_BASELINE"]
+        before, sha = values["VCPKG_COMMIT"]
+        require(old != version and before != sha, "missing vcpkg pins")
+        change("vcpkg", old, version, compare("microsoft/vcpkg", before, sha))
+        (win, previous), (opus, checksum) = fields(linked, rf"^opus-({semver})-vcpkg\.tar\.gz ({sha512})$")
+        yuv, ref = fields(linked, rf"^libyuv-({commit})\.tar\.gz$")
+        if win != opus:
+            increase(win, opus)
+            change("Windows Opus", win, opus, compare("xiph/opus", win, opus, "v"))
+        if yuv != ref:
+            change("libyuv", yuv, ref, f"https://chromium.googlesource.com/libyuv/libyuv/+log/{yuv}..{ref}")
+        ports = fields(linked, rf"^vcpkg-ports-({commit})\.tar\.gz$")
+        require(ports == (before, sha), "vcpkg commits disagree")
+        text = head(linked).replace(f"vcpkg-ports-{before}.tar.gz", f"vcpkg-ports-{sha}.tar.gz")
+        text = text.replace(f"opus-{win}-vcpkg.tar.gz {previous}", f"opus-{opus}-vcpkg.tar.gz {checksum}")
+        expect(linked, text.replace(f"libyuv-{yuv}.tar.gz", f"libyuv-{ref}.tar.gz"))
         subject = f"vcpkg {version}"
+    else:
+        values = assignments(pins, {"X264_REV": r"r[0-9]+", "X264_COMMIT": commit})
+        rev, version = values["X264_REV"]
+        old, sha = values["X264_COMMIT"]
+        require(rev != version and old != sha, "missing x264 pins")
+        archive = f"{x264}/x264-{sha}.tar.gz"
+        previous = f"{x264}/x264-{old}.tar.gz"
+        require(paths.pop(previous, [])[:2] == ["100644", "000000"] and
+                paths.pop(archive, [])[:2] == ["000000", "100644"], "invalid archive change")
+        data = staged(archive)
+        abi = x264_abi(io.BytesIO(data), sha)
+        for path, text in x264_files(head, old, sha, rev, version, abi, hashlib.sha512(data).hexdigest()):
+            expect(path, text)
+        files = git("ls-tree", "-r", "--name-only", "HEAD", "--", f"{x264}/patches", f"{x264}/vcpkg-port").splitlines()
+        files.extend([archive, f"{x264}/build.sh", f"{x264}/README.md"])
+        blobs = {p.removeprefix(x264 + "/"): staged(p) for p in sorted(files)}
+        for bits in (256, 512):
+            sums = "".join(f"{hashlib.new(f'sha{bits}', b).hexdigest()}  {p}\n" for p, b in blobs.items())
+            expect(f"{x264}/SHA{bits}SUMS", sums)
+        change("x264", rev, version, f"https://code.videolan.org/videolan/x264/-/compare/{old}...{sha}")
+        subject = f"x264 {version}"
+    require(not paths, "unexpected path in source update")
     require(title == f"chore: {subject}", "title does not match the update")
+    require(links, "missing version change")
+    previous = ""
+    for line in body.splitlines():
+        if "://" in line:
+            require(links.pop(line, None) == previous, "invalid compare link")
+        previous = line
+    require(not links, "missing compare link")
     return title, version, draft == "true", body
 
 
@@ -141,20 +256,13 @@ def changes(*revs):
     return git("diff-tree", "-r", "-z", "--no-renames", "--no-commit-id", *revs)
 
 
-def dispatch(head):
-    for workflow in ("ci.yml", "release.yml"):
-        runs = run("gh", "run", "list", "--workflow", workflow, "--commit", head,
-                   "--json", "databaseId", "--jq", "length")
-        if int(runs) == 0:
-            inputs = ["-f", "dry_run=true"] if workflow == "release.yml" else []
-            run("gh", "workflow", "run", workflow, "--ref", branch, *inputs)
-
-
 title, version, draft, body = validate()
 repo = os.environ["GITHUB_REPOSITORY"]
 owner = repo.split("/")[0]
 marker = f"<!-- source-update {source} {version} -->"
-text = body + "\n\n" + marker + "\n"
+text = (f"{body}\n\n{marker}\n\nAfter reviewing the diff, run\n\n"
+        f"gh workflow run ci.yml --ref {branch}\n"
+        f"gh workflow run release.yml --ref {branch} -f dry_run=true\n")
 query = f"repos/{repo}/pulls?state=all&base=main&head={owner}:{branch}&per_page=100"
 pages = json.loads(run("gh", "api", "--paginate", "--slurp", query))
 pulls = [pr for page in pages for pr in page if pr["head"]["repo"]["full_name"] == repo]
@@ -178,7 +286,6 @@ for pr in pulls:
     if same and pr["state"] == "open":
         require(remote and remote == pr["head"]["sha"], "pull request head changed")
         if unchanged and draft == pr["draft"] and text.rstrip("\n") == current.rstrip("\n"):
-            dispatch(remote)
             sys.exit()
         break
     if pr["state"] == "closed" and not pr["merged_at"]:
@@ -192,15 +299,14 @@ if not opened or draft != opened["draft"]:
     if unchanged and git("rev-parse", remote + "^") != git("rev-parse", "HEAD"):
         unchanged = False
 
-if unchanged:
-    head = remote
-else:
+if not unchanged:
     env = os.environ.copy()
     for role in ("AUTHOR", "COMMITTER"):
         env[f"GIT_{role}_NAME"] = bot
         env[f"GIT_{role}_EMAIL"] = email
-    head = run("git", "commit-tree", tree, "-p", "HEAD", "-m", title, env=env)
-    git("push", "--quiet", f"--force-with-lease={ref}:{remote}", "origin", f"{head}:{ref}")
+    new_head = run("git", "commit-tree", tree, "-p", "HEAD", "-m", title, env=env)
+    git("-c", "credential.https://github.com.helper=!gh auth git-credential",
+        "push", "--quiet", f"--force-with-lease={ref}:{remote}", "origin", f"{new_head}:{ref}")
 
 args = ["--title", title, "--body-file", "-"]
 if opened:
@@ -211,4 +317,3 @@ if opened:
 else:
     run("gh", "pr", "create", "--base", "main", "--head", branch, *args,
         *(["--draft"] if draft else []), input=text)
-dispatch(head)
