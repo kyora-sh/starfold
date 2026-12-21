@@ -1,6 +1,9 @@
 //! Find vertical motion from 32 luma samples per row in each strip.
 
 use super::FrameView;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+static HINTS: AtomicBool = AtomicBool::new(false);
 
 const PITCH: usize = 128;
 const X: usize = 64;
@@ -193,7 +196,20 @@ pub(super) struct Scroll {
     pub(super) wrong: bool,
 }
 
+/// `--scroll-hints`: whether new encoders that take hints look for vertical scrolls.
+pub fn set_scroll_hints(on: bool) {
+    HINTS.store(on, Ordering::Relaxed);
+}
+
 impl Scroll {
+    /// None with the flag off.
+    pub(super) fn enabled(w: usize, h: usize) -> Option<Box<Self>> {
+        HINTS
+            .load(Ordering::Relaxed)
+            .then(|| Self::new(w, h))
+            .flatten()
+    }
+
     pub(super) fn new(w: usize, h: usize) -> Option<Box<Self>> {
         if h > i16::MAX as usize || w < PITCH {
             return None;
@@ -273,7 +289,9 @@ impl Scroll {
         4 * self.strips.iter().map(read).sum::<usize>() >= changed
     }
 
-    // Refresh the signatures even on pictures that cannot use a hint.
+    /// For each 16x16 cell, row-major, how many rows further down its content was in the picture
+    /// before; 0 where unknown. Every picture has to come by, also one that can use no hint
+    /// (`search` false), to keep the signatures current.
     pub(super) fn detect(
         &mut self,
         now: &FrameView<'_>,

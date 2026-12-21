@@ -56,16 +56,10 @@ const ALTREF: usize = 6;
 pub(crate) const SCREENS: usize = 6;
 
 static STORED_SCREENS: AtomicBool = AtomicBool::new(true);
-static SCROLL_HINTS: AtomicBool = AtomicBool::new(false);
 
 /// `--stored-screens`: whether new libaom encoders keep earlier pictures.
 pub fn set_stored_screens(on: bool) {
     STORED_SCREENS.store(on, Ordering::Relaxed);
-}
-
-/// Whether new libaom encoders look for vertical scrolls.
-pub fn set_scroll_hints(on: bool) {
-    SCROLL_HINTS.store(on, Ordering::Relaxed);
 }
 
 const FNV_PRIME: u64 = 0x100_0000_01b3;
@@ -328,11 +322,7 @@ impl Aom {
                 kept: STORED_SCREENS
                     .load(Ordering::Relaxed)
                     .then(|| Box::new(Kept::new(blocks))),
-                scroll: if SCROLL_HINTS.load(Ordering::Relaxed) {
-                    Scroll::new(c.width as usize, c.height as usize)
-                } else {
-                    None
-                },
+                scroll: Scroll::enabled(c.width as usize, c.height as usize),
                 #[cfg(test)]
                 hashed: 0,
                 #[cfg(test)]

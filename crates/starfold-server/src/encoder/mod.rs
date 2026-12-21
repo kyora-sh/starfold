@@ -4,7 +4,9 @@
 #[cfg(feature = "libaom")]
 mod aom;
 #[cfg(feature = "libaom")]
-pub use aom::{set_scroll_hints, set_stored_screens, threads as aom_threads};
+pub use aom::{set_stored_screens, threads as aom_threads};
+#[cfg(feature = "libaom")]
+pub use scroll::set_scroll_hints;
 #[cfg_attr(
     not(any(feature = "libaom", feature = "svt-av1", target_os = "linux", windows)),
     allow(dead_code)
