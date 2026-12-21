@@ -21,7 +21,7 @@ Every stream checked before comes out bit for bit the same. At 2560x1600, a fram
  3 files changed, 40 insertions(+), 3 deletions(-)
 
 diff --git a/common/frame.c b/common/frame.c
-index 23b6e2f..6014e2d 100644
+index cd4c705..5b5e04b 100644
 --- a/common/frame.c
 +++ b/common/frame.c
 @@ -79,7 +79,7 @@ static x264_frame_t *frame_new( x264_t *h, int b_fdec )

@@ -17,10 +17,10 @@ right edge it ends where the whole-frame copy ends a row, writing the same paddi
  1 file changed, 7 insertions(+), 5 deletions(-)
 
 diff --git a/common/frame.c b/common/frame.c
-index ea893c8..231010a 100644
+index 6ca52f6..438886b 100644
 --- a/common/frame.c
 +++ b/common/frame.c
-@@ -417,13 +417,15 @@ static int frame_copy_changed( x264_t *h, x264_frame_t *dst, x264_picture_t *src
+@@ -419,13 +419,15 @@ static int frame_copy_changed( x264_t *h, x264_frame_t *dst, x264_picture_t *src
                  x++;
                  continue;
              }

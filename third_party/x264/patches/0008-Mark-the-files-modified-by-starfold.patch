@@ -28,7 +28,7 @@ index 429c33b..c5ba7ff 100644
   *
   * Authors: Laurent Aimar <fenrir@via.ecp.fr>
 diff --git a/common/frame.c b/common/frame.c
-index 231010a..8787912 100644
+index 438886b..41012eb 100644
 --- a/common/frame.c
 +++ b/common/frame.c
 @@ -1,6 +1,10 @@

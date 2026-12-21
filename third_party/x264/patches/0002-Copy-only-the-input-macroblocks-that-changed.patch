@@ -17,10 +17,10 @@ At 2560x1600, a frame where a 256x256 area changed took 3.28 ms where it took 3.
 and 3.72 against 4.11 under VBV; a frame that changed whole is unchanged.
 ---
  common/common.h   |  4 +++
- common/frame.c    | 76 +++++++++++++++++++++++++++++++++++++++++++++++
+ common/frame.c    | 81 +++++++++++++++++++++++++++++++++++++++++++++++
  common/frame.h    |  1 +
  encoder/encoder.c |  1 +
- 4 files changed, 82 insertions(+)
+ 4 files changed, 87 insertions(+)
 
 diff --git a/common/common.h b/common/common.h
 index a22e224..429c33b 100644
@@ -38,7 +38,7 @@ index a22e224..429c33b 100644
          int i_max_dpb;  /* Number of frames allocated in the decoded picture buffer */
          int i_max_ref0;
 diff --git a/common/frame.c b/common/frame.c
-index 7f19e1b..23b6e2f 100644
+index 7f19e1b..cd4c705 100644
 --- a/common/frame.c
 +++ b/common/frame.c
 @@ -79,6 +79,7 @@ static x264_frame_t *frame_new( x264_t *h, int b_fdec )
@@ -49,7 +49,16 @@ index 7f19e1b..23b6e2f 100644
      PREALLOC_INIT
  
      /* allocate frame data (+64 for extra data for me) */
-@@ -360,6 +361,79 @@ static int get_plane_ptr( x264_t *h, x264_picture_t *src, uint8_t **pix, int *st
+@@ -344,6 +345,8 @@ static int get_plane_ptr( x264_t *h, x264_picture_t *src, uint8_t **pix, int *st
+     int width = h->param.i_width >> xshift;
+     int height = h->param.i_height >> yshift;
+     *pix = src->img.plane[plane];
++    if( !*pix )
++        return -1;
+     *stride = src->img.i_stride[plane];
+     if( src->img.i_csp & X264_CSP_VFLIP )
+     {
+@@ -360,6 +363,79 @@ static int get_plane_ptr( x264_t *h, x264_picture_t *src, uint8_t **pix, int *st
  
  #define get_plane_ptr(...) do { if( get_plane_ptr(__VA_ARGS__) < 0 ) return -1; } while( 0 )
  
@@ -57,8 +66,8 @@ index 7f19e1b..23b6e2f 100644
 + * hold, for planar 4:2:0 and 4:4:4: the input frames are recycled, so on a screen where little
 + * changes most of a recycled frame already holds the picture. Which input frame last changed
 + * each macroblock comes from the caller's mb_info (X264_MBINFO_CONSTANT), a frame without it
-+ * changing all of them. Returns 0, having copied nothing, where the whole picture is to be
-+ * copied: another format, or a frame holding nothing of the stream. */
++ * changing all of them. Returns -1 for an invalid input plane, 0 if the caller must copy
++ * the whole picture, or 1 if dst is up to date. */
 +static int frame_copy_changed( x264_t *h, x264_frame_t *dst, x264_picture_t *src, int i_csp )
 +{
 +    const int n = h->frames.i_input;
@@ -129,11 +138,14 @@ index 7f19e1b..23b6e2f 100644
  int x264_frame_copy_picture( x264_t *h, x264_frame_t *dst, x264_picture_t *src )
  {
      int i_csp = src->img.i_csp & X264_CSP_MASK;
-@@ -409,6 +483,8 @@ int x264_frame_copy_picture( x264_t *h, x264_frame_t *dst, x264_picture_t *src )
+@@ -409,6 +485,11 @@ int x264_frame_copy_picture( x264_t *h, x264_frame_t *dst, x264_picture_t *src )
  
      uint8_t *pix[3];
      int stride[3];
-+    if( frame_copy_changed( h, dst, src, i_csp ) )
++    int copied = frame_copy_changed( h, dst, src, i_csp );
++    if( copied < 0 )
++        return -1;
++    if( copied > 0 )
 +        return 0;
      if( i_csp == X264_CSP_YUYV || i_csp == X264_CSP_UYVY )
      {
@@ -151,7 +163,7 @@ index c66bcc5..18cdcad 100644
      int64_t i_field_cnt; /* Presentation field count */
      int     i_frame_num; /* 7.4.3 frame_num */
 diff --git a/encoder/encoder.c b/encoder/encoder.c
-index 56f9821..b88ffca 100644
+index 62e18b0..253838f 100644
 --- a/encoder/encoder.c
 +++ b/encoder/encoder.c
 @@ -4331,6 +4331,7 @@ void    x264_encoder_close  ( x264_t *h )
