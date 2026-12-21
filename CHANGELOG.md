@@ -7,6 +7,7 @@
 - Downloading a folder with files over 4 GiB gives a zip that unzip, 7-Zip and Python can read. Before, they refused it
 - With `--enable-resize`, two browser windows of different sizes no longer resize the desktop back and forth. A resize sent just before a disconnect can no longer reach the next connection
 - With `--enable-resize`, the server no longer drops a request for the size the desktop had when a restart of the capture began
+- The Python client's source archive on PyPI uses POSIX (pax) tar headers. PyPI is going to require them and warned about 0.5.0's GNU-style ones
 
 ### Features
 
