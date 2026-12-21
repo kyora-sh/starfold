@@ -85,6 +85,7 @@ def validate():
             "main moved since preparation. Repeat the run.")
     title, draft = read("title"), read("draft")
     require(draft in ("true", "false"), "invalid draft flag")
+    notices = False
     body = read("body", 30000)
     require(re.fullmatch(r"[a-zA-Z0-9 \n.,:/+=_()-]+", body), "invalid update body")
     diff = artifact / "update.diff"
@@ -191,7 +192,7 @@ def validate():
                 except UnicodeDecodeError:
                     sys.exit("invalid notice encoding")
                 require(not re.search(r"[\x00-\x08\x0b\x0d-\x1f\x7f-\x9f]", text), "invalid notice text")
-                draft = "true"
+                notices = True
         change("libaom", old, version, f"https://aomedia.googlesource.com/aom/+log/{before}..{sha}")
         subject = f"libaom {version}"
     elif source == "opus":
@@ -249,14 +250,14 @@ def validate():
             require(links.pop(line, None) == previous, "invalid compare link")
         previous = line
     require(not links, "missing compare link")
-    return title, version, draft == "true", body
+    return title, version, draft == "true", notices, body
 
 
 def changes(*revs):
     return git("diff-tree", "-r", "-z", "--no-renames", "--no-commit-id", *revs)
 
 
-title, version, draft, body = validate()
+title, version, draft, notices, body = validate()
 repo = os.environ["GITHUB_REPOSITORY"]
 owner = repo.split("/")[0]
 marker = f"<!-- source-update {source} {version} -->"
@@ -272,12 +273,16 @@ if remote:
     git("fetch", "--quiet", "--no-tags", "origin", ref)
     require(git("rev-parse", "FETCH_HEAD") == remote, "update branch moved during fetch")
     authors = git("log", "--format=%ae %ce", f"HEAD..{remote}").splitlines()
-    if any(line != f"{email} {email}" for line in authors):
+    merged = any(p.get("merged_at") and p["head"]["sha"] == remote for p in pulls)
+    if not merged and any(line != f"{email} {email}" for line in authors):
         print(f"::warning::{branch} has human commits. Leaving it alone.")
         sys.exit()
 
 tree = git("write-tree")
 unchanged = remote and changes(remote) == changes("HEAD", tree)
+if notices:
+    reviewed = unchanged and opened and opened["head"]["sha"] == remote and not opened["draft"]
+    draft = draft or not reviewed
 for pr in pulls:
     current = (pr["body"] or "").replace("\r\n", "\n")
     same = marker in current

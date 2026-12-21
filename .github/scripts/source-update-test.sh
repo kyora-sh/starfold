@@ -209,7 +209,7 @@ echo "$*" >>"$root/calls"
 case "$1 $2" in
 'api --paginate') cat "$root/pulls" ;;
 'pr create' | 'pr edit') cat >"$root/sent"; [ ! -f "$root/interrupt" ] ;;
-'pr ready') if [ "${4:-}" = --undo ]; then git -C "$root/origin" rev-parse update/dav1d >"$root/before-draft"; fi ;;
+'pr ready') if [ "$3" = 8 ] && [ "${4:-}" = --undo ]; then git -C "$root/origin" rev-parse update/dav1d >"$root/before-draft"; fi ;;
 *) exit 2 ;;
 esac
 GH
@@ -239,7 +239,7 @@ prepared() {
 }
 prepare() {
 	checkout "$1"
-	local token= draft=false
+	local token='' draft=false
 	case $1 in dav1d | vcpkg | x264 | libaom) token=test-token ;; esac
 	if [ "$1" = dav1d ]; then
 		draft=true
@@ -254,7 +254,7 @@ prepare() {
 	if [ -e injected ] || grep -Eq '[@#`$]|fixes|CVE-2030-12345678' "$out/body"; then fail "unsafe text"; fi
 }
 open_pr() {
-	(cd "$root/run-open/work" && git read-tree HEAD && python3 -IB "$here/open-update.py" "$1" "$out")
+	(cd "${2:-$root/run-open/work}" && git read-tree HEAD && python3 -IB "$here/open-update.py" "$1" "$out")
 }
 checkout open
 has "if: always() && matrix.source != 'audit'" "$workflow"
@@ -408,6 +408,19 @@ prepared libaom
 : >"$root/calls"
 open_pr libaom
 has --draft "$root/calls"
+head=$(git -C "$root/origin" rev-parse update/libaom)
+cat >"$root/pulls" <<PULL
+[[{"head":{"repo":{"full_name":"example/project"},"sha":"$head"},"number":7,"title":"chore: libaom 98.1.0",
+"state":"open","draft":false,"body":$(jq -Rs . "$root/sent")}]]
+PULL
+: >"$root/calls"
+open_pr libaom
+if grep -q '^pr ready' "$root/calls"; then fail "reviewed notices"; fi
+echo true >"$out/draft"
+open_pr libaom
+has "pr ready 7 --undo" "$root/calls"
+echo false >"$out/draft"
+echo '[[]]' >"$root/pulls"
 notice=third_party/libaom/LICENSE
 for bad in control utf8 size executable symlink; do
 	case $bad in
@@ -463,6 +476,10 @@ for notice in third_party/libaom/*; do
 	has "+$(cat "$notice")" "$diff"
 done
 checkout shifted
+cp third_party/libaom/{LICENSE,PATENTS} "$root/aom/"
+for lib in fastfeat vector x86inc; do
+	cp "third_party/libaom/LICENSE-$lib" "$root/aom/third_party/$lib/LICENSE"
+done
 echo extra >"$root/aom/aom/new.h"
 echo old >>"$root/aom/aom/new.h"
 git -C "$root/aom" commit -qam shifted
@@ -470,6 +487,8 @@ git -C "$root/aom" tag v98.1.1
 "$here/source-update.sh" libaom
 grep -qx true "$out/draft"
 has test.patch "$out/body"
+if grep -q 'third_party/libaom/' "$diff"; then fail "shifted patch changed notices"; fi
+: >"$root/calls"
 open_pr libaom
 has --draft "$root/calls"
 has test.patch "$root/sent"
@@ -685,21 +704,48 @@ PULL
 	open_pr dav1d
 	has "pr edit 8" "$root/calls"
 }
+dav1d_pr true
+if grep -q '^pr ready' "$root/calls"; then fail "draft unchanged"; fi
+checkout dav1d-next
+git -C "$root/dav1d" tag 98.2.1
+"$here/source-update.sh" dav1d
+echo false >"$out/draft"
 dav1d_pr false
 has "pr ready 8 --undo" "$root/calls"
 [ "$(cat "$root/before-draft")" = "$head" ] || fail "pushed before draft"
-dav1d_pr true
-if grep -q '^pr ready' "$root/calls"; then fail "draft unchanged"; fi
+[ "$(git -C "$root/origin" rev-parse update/dav1d)" != "$head" ] || fail "no push after draft"
 git clone -q -b update/dav1d "$root/origin" "$root/maintainer"
 (
 	cd "$root/maintainer"
 	printf '\0wasm-new' >packages/web/dav1d/dav1d.wasm
-	git commit -qam "update wasm"
+	echo new >packages/web/dav1d/COPYING-dav1d
+	git commit -qam "update outputs"
 	git push -q origin HEAD
 )
 open_pr dav1d >log
 has "human commits" log
 [ "$(git -C "$root/origin" rev-parse update/dav1d)" = "$(git -C "$root/maintainer" rev-parse HEAD)" ] || fail wasm
+checkout dav1d-merged
+git merge -q --squash origin/update/dav1d
+git commit -qm "squash dav1d"
+head=$(git rev-parse origin/update/dav1d)
+cat >"$root/pulls" <<PULL
+[[{"head":{"repo":{"full_name":"example/project"},"sha":"$head"},"state":"closed",
+"merged_at":"2030-01-01T00:00:00Z","body":$(jq -Rs . "$root/sent")}]]
+PULL
+git -C "$root/dav1d" tag 98.2.2
+"$here/source-update.sh" dav1d
+git -C "$root/maintainer" commit -q --allow-empty -m "after merge"
+git -C "$root/maintainer" push -q origin HEAD
+: >"$root/calls"
+open_pr dav1d "$PWD" >log
+has "human commits" log
+[ "$(git -C "$root/origin" rev-parse update/dav1d)" = "$(git -C "$root/maintainer" rev-parse HEAD)" ] || fail "after merge"
+git -C "$root/origin" update-ref refs/heads/update/dav1d "$head"
+open_pr dav1d "$PWD"
+has 'pr create --base main --head update/dav1d' "$root/calls"
+[ "$(git -C "$root/origin" rev-parse update/dav1d^)" = "$(git rev-parse HEAD)" ] || fail "squashed parent"
+git -C "$root/origin" show "update/dav1d:$build" | grep -x 'DAV1D=98.2.2'
 echo '[[]]' >"$root/pulls"
 prepared opus
 has '+opus-98.0.0.tar.gz' "$diff"
@@ -763,7 +809,7 @@ has "More notes" "$root/sent"
 [ "$(git -C "$root/origin" rev-parse update/opus)" = "$head" ] || fail "body alone caused a push"
 pull open true
 open_pr opus
-has "pr ready 9" "$root/calls"
+grep -Fxq 'pr ready 9' "$root/calls" || fail "opus not marked ready"
 [ "$(git -C "$root/origin" rev-parse update/opus^)" = "$(cat "$out/base")" ] || fail "stale parent"
 echo '[[]]' >"$root/pulls"
 advance_main
