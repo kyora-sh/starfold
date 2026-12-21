@@ -11,7 +11,7 @@ accepted = set(tomllib.loads(Path(__file__).with_name("about.toml").read_text())
 accepted.update(["CC0-1.0", "MIT-0"])
 for target in ("x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "aarch64-apple-darwin", "x86_64-pc-windows-gnu"):
     tree = subprocess.check_output([
-        "cargo", "tree", "--locked", "--features", "x264", "--target", target,
+        "cargo", "tree", "--color", "never", "--locked", "--features", "x264", "--target", target,
         "--edges", "normal", "--prefix", "none", "--format", "{p}\t{l}",
     ], text=True)
     for line in tree.splitlines():
