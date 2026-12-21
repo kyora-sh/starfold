@@ -69,6 +69,10 @@ pub fn build_info() -> (String, String) {
 }
 
 #[cfg(test)]
+#[path = "../patch.rs"]
+mod patch;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

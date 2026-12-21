@@ -13,6 +13,10 @@
 - A desktop enlarged to exactly twice its size in device pixels, by the pixel ratio the browser reports, is shown with sharp pixels instead of smoothed ones
 - The browser client's 1:1 view shows one desktop pixel on one device pixel. Use the toolbar button, `?view=1:1`, or `view` and `setView()` in an embed. The scroll bars, or the wheel with Alt (Option) held, move the view. The plain wheel, touch gestures and keys go to the desktop
 
+### Fixes
+
+- AV1 from libaom with two or more encoder threads (what the server streams with by default) could leave wrong pixels at the picture's edges after a keyframe that used intra block copy; later frames built on them until the next keyframe, after which it could happen again. starfold now builds libaom with a one-line fix, `crates/starfold-aom-sys/patches/0001-intrabc-reference-borders.patch`
+
 ## 0.4.0
 
 The client and the server are separate packages on npm and PyPI. `starfold` is the client alone,

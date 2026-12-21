@@ -1,0 +1,16 @@
+Extend the borders of an intra block copy frame serially.
+
+With two or more CDEF workers the encoder leaves extending the reference's borders to them. A
+frame that may use intra block copy skips the loop filters, CDEF's workers with them, so nothing
+extended its borders and later frames predicted from stale pixels where decoders repeat the edge.
+
+--- a/av1/encoder/encoder.c
++++ b/av1/encoder/encoder.c
+@@ -2771,6 +2771,7 @@
+ static inline int extend_borders_mt(const AV1_COMP *cpi,
+                                     MULTI_THREADED_MODULES stage, int plane) {
+   const AV1_COMMON *const cm = &cpi->common;
++  if (cm->features.allow_intrabc) return 0;
+   if (cpi->mt_info.num_mod_workers[stage] < 2) return 0;
+   switch (stage) {
+     // TODO(deepa.kg@ittiam.com): When cdef and loop-restoration are disabled,

@@ -1,6 +1,8 @@
 //! Builds libaom's AV1 encoder from the `aom` submodule: real-time only, no decoder, a
 //! static library, nothing taken from the system. Checks the source and its tools before
-//! cmake starts.
+//! cmake starts, and builds a copy of the source with the changes in `patches/` applied.
+
+mod patch;
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -17,6 +19,8 @@ fn main() {
     let out = PathBuf::from(env("OUT_DIR"));
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=layout.c");
+    println!("cargo:rerun-if-changed=patch.rs");
+    println!("cargo:rerun-if-changed=patches");
     println!("cargo:rerun-if-changed=aom");
     for var in ["CMAKE", "CMAKE_GENERATOR", "NASM_PATH", "YASM_PATH"] {
         println!("cargo:rerun-if-env-changed={var}");
@@ -33,6 +37,7 @@ fn main() {
         check_source(&src);
     }
     check_tools();
+    let src = patched(&src, &out);
     bindings(&src, &out);
     layout_probe(&src);
     let built = build(&src);
@@ -147,6 +152,52 @@ fn check_source(src: &Path) {
     ) {
         println!("cargo:rerun-if-changed={head_file}");
     }
+}
+
+/// A copy of libaom's source in OUT_DIR, with [`patch::PATCHES`] applied: `aom` itself stays as
+/// the pinned commit has it, which is what [`check_source`] and packaging check.
+fn patched(src: &Path, out: &Path) -> PathBuf {
+    let copy = out.join("aom");
+    if copy.exists() {
+        std::fs::remove_dir_all(&copy).expect("remove the old copy of libaom's source");
+    }
+    copy_dir(src, &copy).unwrap_or_else(|e| {
+        fail(&format!(
+            "copying libaom's source to {}: {e}",
+            copy.display()
+        ))
+    });
+    for (name, diff) in patch::PATCHES {
+        if let Err(e) = patch::apply(&copy, diff) {
+            fail(&format!(
+                "patches/{name} does not apply to libaom {COMMIT}: {e}"
+            ));
+        }
+    }
+    copy
+}
+
+/// Copies `from` without its git metadata, what Cargo.toml's `exclude` leaves out whole and links
+/// to directories: libaom has none, and one of the user's own may lead back to the copy.
+fn copy_dir(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(to)?;
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if [".git", "doc", "examples", "googletest"]
+            .iter()
+            .any(|n| name == *n)
+        {
+            continue;
+        }
+        let (path, to) = (entry.path(), to.join(&name));
+        if entry.file_type()?.is_dir() {
+            copy_dir(&path, &to)?;
+        } else if path.is_file() {
+            std::fs::copy(&path, &to)?;
+        }
+    }
+    Ok(())
 }
 
 fn runs(program: &Path, arg: &str) -> Option<String> {
