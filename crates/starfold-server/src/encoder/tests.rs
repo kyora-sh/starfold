@@ -308,7 +308,7 @@ fn decode_each(
     };
     let mut child = Command::new("ffmpeg")
         .args(["-v", "error", "-xerror", "-f", format, "-i", "-"])
-        .args(["-autoscale", "0", "-fps_mode", "passthrough"])
+        .args(["-noautoscale", "-fps_mode", "passthrough"])
         .args(["-pix_fmt", "yuv420p", "-f", "yuv4mpegpipe", "-"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

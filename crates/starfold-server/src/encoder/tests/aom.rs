@@ -1,7 +1,9 @@
 //! libaom's paint-over: refinement frames that re-code a still picture, and the references
 //! that keep its rate control on the stream's own frames.
 
-use super::super::aom::{as_qp, quantizer, references, screen_hash, Aom, Screen, Screens, SCREENS};
+use super::super::aom::{
+    as_qp, quantizer, references, screen_hash, Aom, Plan, Screen, Screens, SCREENS,
+};
 use super::*;
 
 const W: usize = 640;
@@ -134,18 +136,58 @@ fn the_rate_buffer_is_150_ms() {
 }
 
 #[test]
-fn only_slot_0_is_refreshed_and_unused_names_are_on_the_spare_slot() {
-    const LAST: usize = 0;
-    const GOLDEN: usize = 3;
-    for (refine, used) in [(false, LAST), (true, GOLDEN)] {
-        let c = references(refine, Screen::None);
-        assert_eq!(c.refresh, [1, 0, 0, 0, 0, 0, 0, 0], "refine {refine}");
-        let mut reference = [0; 7];
-        reference[used] = 1;
-        assert_eq!(c.reference, reference, "refine {refine}");
-        for (name, &slot) in c.ref_idx.iter().enumerate() {
-            let want = if name == LAST || name == used { 0 } else { 7 };
-            assert_eq!(slot, want, "refine {refine}, name {name}");
+fn reference_names_and_refresh_masks_in_both_directions() {
+    use Screen::{Back, Store};
+    let last = [1, 0, 0, 0, 0, 0, 0];
+    let both = [1, 0, 0, 1, 0, 0, 0];
+    let golden_only = [0, 0, 0, 1, 0, 0, 0];
+    for current in [0, 7] {
+        let other = 7 - current;
+        for (hold, golden, screen, enabled, source) in [
+            (false, None, Screen::None, last, None),
+            (false, Some(6), Screen::None, both, Some(6)),
+            (true, None, Screen::None, last, None),
+            (true, Some(6), Screen::None, both, Some(6)),
+            (true, Some(other), Screen::None, both, Some(other)),
+            (false, None, Back(4), golden_only, Some(4)),
+            (true, None, Back(4), golden_only, Some(4)),
+            (false, None, Store(6), golden_only, Some(current)),
+        ] {
+            let refresh = if hold { other } else { current };
+            let plan = Plan {
+                current,
+                refresh,
+                golden,
+                screen,
+                ..Plan::default()
+            };
+            let store = screen == Store(6);
+            let c = references(store, plan);
+            let mut mask = [0; 8];
+            mask[refresh] = 1;
+            mask[6] = i32::from(store);
+            assert_eq!(c.refresh, mask);
+            assert_eq!(c.reference, enabled);
+            let unused = match (refresh, store) {
+                (7, true) => 5,
+                (7, false) => 6,
+                _ => 7,
+            };
+            let last2 = if hold { refresh } else { unused };
+            let altref = if store { 6 } else { unused };
+            let mut l = current;
+            let mut g = source.unwrap_or(unused);
+            if golden == Some(refresh) {
+                std::mem::swap(&mut l, &mut g);
+            }
+            assert_eq!(
+                c.ref_idx,
+                [l, last2, unused, g, unused, unused, altref].map(|k| k as i32)
+            );
+            assert_eq!(mask[unused], 0);
+            for (slot, &write) in mask.iter().enumerate() {
+                assert!(write == 0 || c.ref_idx.contains(&(slot as i32)));
+            }
         }
     }
 }
@@ -229,6 +271,45 @@ fn motion_after_refinements_keeps_its_quantizer() {
     }
 }
 
+/// Each return predicts from the slot it overwrites. With that slot named GOLDEN, rate control
+/// counted every return as a golden frame and coded the motion after them at 45 instead of 24.
+#[test]
+fn motion_after_alternating_returns_keeps_its_quantizer() {
+    let motion = |keep: bool| {
+        let mut s = Stream::new(2000);
+        if !keep {
+            s.enc.stored_screens(false);
+        }
+        s.interval_ms = 250;
+        for i in 1..=40 {
+            s.pic.texture((i % 2) << 29, 0, 0, W, H, 0);
+            s.frame(None);
+            let plan = s.enc.last_plan;
+            assert_eq!(plan.current != plan.refresh, keep);
+            assert_eq!(plan.golden, (keep && i > 1).then_some(plan.refresh));
+        }
+        s.interval_ms = 33;
+        [0, 10, 20, 30].map(|from| {
+            let (mut q, mut bytes) = (0.0, 0.0);
+            for f in from..from + 10 {
+                s.pic.video(f);
+                bytes += s.frame(None) as f64 / 10.0;
+                q += s.enc.last_quantizer().unwrap() as f64 / 10.0;
+            }
+            (q, bytes)
+        })
+    };
+    let (plain, kept) = (motion(false), motion(true));
+    eprintln!("motion after returns, plain {plain:.1?}, kept {kept:.1?}");
+    for ((q, bytes), (q_kept, bytes_kept)) in plain.into_iter().zip(kept) {
+        assert!(q_kept <= q + 6.0, "q {q:.1} -> {q_kept:.1}");
+        assert!(
+            bytes_kept >= bytes * 0.5 && bytes_kept <= bytes * 2.0,
+            "bytes {bytes:.0} -> {bytes_kept:.0}"
+        );
+    }
+}
+
 /// Frames now come a third as often: CBR's target is the bitrate times the frame interval,
 /// so each gets about three times the bytes (at least twice, with room for the 150 ms
 /// buffer's correction), and the stream carries on without a keyframe. The bitrate is low
@@ -264,21 +345,11 @@ fn a_lower_frame_rate_budgets_more_per_frame_without_a_keyframe() {
 }
 
 #[test]
-fn a_stored_screen_is_refreshed_by_its_refinement_and_referenced_alone() {
-    const ALTREF: usize = 6;
-    let c = references(true, Screen::Store(2));
-    assert_eq!(c.refresh, [1, 0, 1, 0, 0, 0, 0, 0]);
-    assert_eq!(c.reference, [0, 0, 0, 1, 0, 0, 0]);
-    assert_eq!(c.ref_idx, [0, 7, 7, 0, 7, 7, 2]);
-    assert_eq!(c.ref_idx[ALTREF], 2);
-    let c = references(false, Screen::Back(4));
+fn refinement_without_stored_screens_uses_slot_zero_alone() {
+    let c = references(true, Plan::default());
     assert_eq!(c.refresh, [1, 0, 0, 0, 0, 0, 0, 0]);
     assert_eq!(c.reference, [0, 0, 0, 1, 0, 0, 0]);
-    assert_eq!(c.ref_idx, [0, 7, 7, 4, 7, 7, 7]);
-    assert_eq!(
-        references(false, Screen::Store(2)).refresh,
-        references(false, Screen::None).refresh
-    );
+    assert_eq!(c.ref_idx, [0, 7, 7, 0, 7, 7, 7]);
 }
 
 #[test]
@@ -532,4 +603,272 @@ fn a_decoder_agrees_after_an_intra_block_copy_keyframe_at_any_thread_count() {
         drifted.is_empty(),
         "the decoder shows another picture: {drifted:?}"
     );
+}
+
+struct Switches {
+    enc: Aom,
+    step: i64,
+    data: Vec<u8>,
+    frames: Vec<Vec<u8>>,
+}
+
+impl Switches {
+    fn new(step: i64) -> Self {
+        Self::with_threads(step, 1)
+    }
+
+    fn with_threads(step: i64, threads: u32) -> Self {
+        Self {
+            enc: Aom::new(&EncoderConfig {
+                threads,
+                ..config(Backend::Libaom, W as u32, H as u32, 6000)
+            })
+            .unwrap(),
+            step,
+            data: Vec::new(),
+            frames: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, p: &Picture, mut opts: EncodeOptions<'_>) -> usize {
+        opts.pts_ms = self.frames.len() as i64 * self.step;
+        let key = self.frames.is_empty() || opts.force_keyframe;
+        let out = self.enc.encode(&p.view(), opts).unwrap();
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].keyframe, key);
+        self.data.extend_from_slice(&out[0].data);
+        self.frames.push(self.enc.reconstruction().unwrap());
+        out[0].data.len()
+    }
+
+    fn show(&mut self, p: &Picture) -> usize {
+        self.push(p, EncodeOptions::default())
+    }
+
+    fn settle(&mut self, p: &Picture) -> usize {
+        self.push(
+            p,
+            EncodeOptions {
+                refine: Some(FINE),
+                ..Default::default()
+            },
+        );
+        let Screen::Store(k) = self.enc.last_screen() else {
+            panic!("no refinement")
+        };
+        k
+    }
+
+    fn held(&self) -> bool {
+        let plan = self.enc.last_plan;
+        plan.current != plan.refresh
+    }
+
+    fn check(&self) {
+        if without_ffmpeg("window switches") {
+            return;
+        }
+        let mut shown = 0;
+        let size = decode_each(&self.data, Codec::Av1, |y, uv| {
+            assert!(self.frames[shown] == [y, uv].concat(), "frame {shown}");
+            shown += 1;
+        });
+        assert_eq!((size, shown), ((W, H), self.frames.len()));
+    }
+}
+
+fn page(seed: usize, clock: usize) -> Picture {
+    let mut p = Picture::new(W, H);
+    p.texture((seed as u32) << 29, 0, 0, W, H, seed * 3);
+    for row in p.y.chunks_exact_mut(W).take(16) {
+        row[..16].fill(40 + clock as u8);
+    }
+    p.u.fill(90 + seed as u8 * 8);
+    p.v.fill(170 - seed as u8 * 6);
+    p
+}
+
+#[test]
+fn switches_and_a_key_in_slot_seven_decode_at_every_thread_count() {
+    for threads in [1, 2, 4, 8] {
+        let mut s = Switches::with_threads(250, threads);
+        let a = page(1, 0);
+        let b = page(2, 0);
+        s.show(&a);
+        s.show(&b);
+        assert_eq!(s.enc.last_plan.refresh, 7);
+        assert_eq!(s.enc.last_plan.golden, None);
+        for p in [&a, &b, &a, &b] {
+            s.show(p);
+            assert!(s.held());
+            assert_eq!(s.enc.last_plan.golden, Some(s.enc.last_plan.refresh));
+        }
+        for i in 1..=SCREENS {
+            let p = page(i, 0);
+            s.show(&p);
+            assert_eq!(s.settle(&p), i);
+        }
+        s.show(&a);
+        assert_eq!(s.enc.last_screen(), Screen::Back(1));
+        assert_eq!(s.settle(&a), 1);
+        s.show(&b);
+        assert_eq!(s.enc.last_screen(), Screen::Back(2));
+        assert_eq!(s.enc.last_plan.refresh, 7);
+        s.push(
+            &page(3, 0),
+            EncodeOptions {
+                force_keyframe: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(s.enc.screens().unwrap(), [0; SCREENS]);
+        s.show(&a);
+        let plan = s.enc.last_plan;
+        assert_eq!((plan.current, plan.refresh, plan.golden), (0, 7, None));
+        assert_eq!(plan.screen, Screen::None);
+        s.show(&page(3, 0));
+        assert_eq!(s.enc.last_plan.golden, Some(0));
+        s.show(&a);
+        assert_eq!(s.enc.last_plan.golden, Some(7));
+        s.check();
+    }
+}
+
+#[test]
+fn switching_back_to_edited_windows_costs_less_than_a_third() {
+    let mut s = Switches::new(250);
+    let mut first = [0; 2];
+    for round in 0..5 {
+        for (i, initial) in first.iter_mut().enumerate() {
+            let mut p = page(i + 1, round);
+            p.texture(0, 0, 32, W, 64, round * 12);
+            let bytes = s.show(&p);
+            if round == 0 {
+                *initial = bytes;
+            } else {
+                assert_eq!(s.enc.last_plan.golden, Some(s.enc.last_plan.refresh));
+                assert!(
+                    3 * bytes < *initial,
+                    "window {i}, round {round}: {bytes} vs {initial}"
+                );
+            }
+        }
+    }
+    s.check();
+}
+
+#[test]
+fn continuous_scrolling_holds_at_most_once() {
+    let mut s = Switches::new(33);
+    let mut p = Picture::new(W, H);
+    for f in 0..60 {
+        p.texture(0, 0, 0, W, H, f * 12);
+        s.show(&p);
+        assert_eq!(s.held(), f == 1, "frame {f}");
+    }
+    s.check();
+}
+
+#[test]
+fn the_offer_and_quantizer_ceiling_last_one_frame() {
+    let mut s = Switches::new(33);
+    s.show(&page(1, 0));
+    let b = page(2, 1);
+    for _ in 0..10 {
+        s.show(&b);
+    }
+    s.show(&page(1, 2));
+    assert_eq!(s.enc.last_plan.golden, Some(0));
+    assert!(s.enc.last_quantizer().unwrap() <= 50);
+    let mut p = page(1, 3);
+    for y in &mut p.y {
+        *y = 255 - *y;
+    }
+    s.show(&p);
+    assert_eq!(s.enc.last_plan.golden, None);
+    assert!(s.enc.last_quantizer().unwrap() > 50);
+    s.check();
+}
+
+#[test]
+fn skipped_damage_reaches_the_next_coded_picture() {
+    let mut s = Switches::new(33);
+    let a = page(1, 0);
+    s.show(&a);
+    s.show(&page(2, 1));
+    let mut still = [0; W.div_ceil(16) * H.div_ceil(16)];
+    let skip = EncodeOptions {
+        refine: Some(Refine {
+            max_bytes: Some(1),
+            ..FINE
+        }),
+        static_mbs: Some(&mut still),
+        ..Default::default()
+    };
+    assert!(s.enc.encode(&a.view(), skip).unwrap().is_empty());
+    still.fill(1);
+    still[0] = 0;
+    s.push(
+        &page(1, 2),
+        EncodeOptions {
+            static_mbs: Some(&mut still),
+            ..Default::default()
+        },
+    );
+    assert_eq!(s.enc.last_plan.golden, Some(0));
+    s.check();
+}
+
+#[test]
+fn six_settled_pages_return_exactly() {
+    let mut s = Switches::new(250);
+    let mut slots = [0; 6];
+    for turn in 0..18 {
+        let i = turn % 6;
+        let p = page(i + 1, 0);
+        s.show(&p);
+        if turn >= 6 {
+            assert_eq!(s.enc.last_screen(), Screen::Back(slots[i]));
+        }
+        slots[i] = s.settle(&p);
+    }
+    s.check();
+}
+
+#[test]
+fn a_failed_return_restores_rate_control_and_forgets_the_pictures() {
+    for resize in [false, true] {
+        let mut s = Stream::new(500);
+        let a = s.pic.clone();
+        s.pic = page(2, 0);
+        s.frame(None);
+        assert_eq!(s.enc.last_plan.refresh, 7);
+        s.frame(Some(FINE));
+        assert_eq!(s.enc.last_screen(), Screen::Store(1));
+        if resize {
+            let resized = Picture::new(W / 2, H);
+            assert!(s
+                .enc
+                .encode(&resized.view(), EncodeOptions::default())
+                .is_err());
+        } else {
+            let duration = s.enc.replace_duration(0);
+            assert!(s.enc.encode(&a.view(), EncodeOptions::default()).is_err());
+            assert!(s.enc.last_plan.cap);
+            s.enc.replace_duration(duration);
+        }
+        assert_eq!(s.enc.screens().unwrap(), [0; SCREENS]);
+        s.pic = page(3, 0);
+        assert!(s.encode(None, false, None).1);
+        s.pic = a;
+        s.frame(None);
+        assert_eq!(s.enc.last_plan.current, 0);
+        assert_eq!(s.enc.last_plan.golden, None);
+        for (i, y) in s.pic.y.iter_mut().enumerate() {
+            *y = ((i as u32).wrapping_mul(0x9e37_79b1) >> 13) as u8;
+        }
+        s.frame(None);
+        let q = s.enc.last_quantizer().unwrap();
+        assert!(q > 50, "resize {resize}, q {q}");
+    }
 }

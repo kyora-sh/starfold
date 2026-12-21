@@ -310,7 +310,7 @@ fn encoder_entries(usage: &str) -> String {
     };
     let stored = match cfg!(feature = "libaom") {
         true => {
-            "libaom keeps up to six settled screens and codes a return to one from it \
+            "libaom keeps the picture just left and up to six settled screens and codes a return from them \
              (default true)"
         }
         false => "accepted and ignored: this build's encoders keep no stored screens",
