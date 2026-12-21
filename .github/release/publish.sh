@@ -24,10 +24,11 @@ fail() {
 	echo "::error::$*" >&2
 	exit 1
 }
+expected=$("$here/expected-files.sh" "$v" "$@")
 files=()
 while IFS= read -r f; do
 	files+=("$dist/$f")
-done < <("$here/expected-files.sh" "$v" "$@")
+done <<<"$expected"
 for f in "${files[@]}"; do
 	[ -f "$f" ] || fail "no $f"
 done

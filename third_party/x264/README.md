@@ -1,7 +1,7 @@
 # x264 source
 
 After 0.5.0, starfold x264 releases statically link modified x264 r3222 (GPL-2.0-or-later).
-The combined binary is GPL-2.0-or-later. The default MIT build omits x264.
+The combined binary is GPL-3.0-or-later. The default MIT build omits x264.
 
 | Platform | Source | Build |
 | --- | --- | --- |

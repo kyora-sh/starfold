@@ -68,7 +68,7 @@ export function ServerPlatforms() {
 				<tr>
 					<th>Platform</th>
 					<th>Default (MIT)</th>
-					<th>x264 (GPL-2.0-or-later)</th>
+					<th>x264 (GPL-3.0-or-later)</th>
 					<th>npm platform package</th>
 				</tr>
 			</thead>

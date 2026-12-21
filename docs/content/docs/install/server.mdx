@@ -27,7 +27,7 @@ Each [release](https://github.com/kyora-sh/starfold/releases) attaches two build
 <ServerPlatforms />
 
 - **Default**: where the host has no hardware H.264 encoder it streams AV1 from libaom, which is linked in statically. Viewers need a protocol 2 client that decodes AV1. Distributed under MIT.
-- **x264**: adds x264, so where the host has no hardware H.264 encoder the base stream (recordings, protocol 1 viewers, browsers without AV1) is H.264 from x264, while browsers that decode AV1 still get AV1. GPL-2.0-or-later; the release attaches x264's source beside it.
+- **x264**: adds x264, so where the host has no hardware H.264 encoder the base stream (recordings, protocol 1 viewers, browsers without AV1) is H.264 from x264, while browsers that decode AV1 still get AV1. GPL-3.0-or-later; the release attaches x264's source beside it.
 
 Download an archive and its `.sha256`, check it and unpack it:
 
@@ -64,7 +64,7 @@ sudo apt install build-essential clang libclang-dev pkg-config esbuild cmake per
 cargo install --locked starfold
 ```
 
-That is the default build, with libaom and under MIT. For stock x264, add `--features x264` and install `libx264-dev`; that binary is GPL-2.0-or-later. On a Mac, `brew install opus pkgconf esbuild cmake nasm` (plus `x264` for `--features x264`) gives the libraries; Windows builds with vcpkg (see [Platforms](/server/platforms#windows)).
+That is the default build, with libaom and under MIT. For stock x264, add `--features x264` and install `libx264-dev`; that binary is GPL-3.0-or-later. On a Mac, `brew install opus pkgconf esbuild cmake nasm` (plus `x264` for `--features x264`) gives the libraries; Windows builds with vcpkg (see [Platforms](/server/platforms#windows)).
 
 The crate from crates.io carries libaom's source and the built web client. A build from a clone also needs git and esbuild, and the libaom submodule (`git clone --recursive`): the build checks that the submodule is at its pinned commit, so GitHub's source archives, which lack it, can't build libaom.
 

@@ -118,11 +118,12 @@ git push -q origin HEAD:refs/heads/main v0.0.1
 commit=$(git rev-parse HEAD)
 dist=$root/dist
 export GH_DIST=$dist
+expected=$("$here/expected-files.sh" 0.0.1 starfold)
 while IFS= read -r f; do
 	mkdir -p "$dist/$(dirname "$f")"
 	echo "$f" >"$dist/$f"
-done < <("$here/expected-files.sh" 0.0.1 starfold)
-count=$("$here/expected-files.sh" 0.0.1 starfold | wc -l | tr -d ' ')
+done <<<"$expected"
+count=$(wc -l <<<"$expected" | tr -d ' ')
 echo notes >"$root/notes.md"
 
 run() { "$here/publish.sh" v0.0.1 "$commit" "$root/notes.md" "$dist" starfold >"$root/out" 2>&1; }
@@ -138,6 +139,12 @@ releases() { find "$GH_STATE" -mindepth 1 -maxdepth 1 -type d | wc -l | tr -d ' 
 
 fresh a
 check "a fresh release holds every expected file, published" 'run && [ "$(released)" = "$count" ] && [ "$(draft)" = false ]'
+for source in x264-b35605ace3ddf7c1a5d67a2eb553f034aef41d55.tar.gz \
+	x264-starfold-r3222-patches.tar.gz x264-starfold-r3222-vcpkg-port.tar.gz \
+	libaom-b141d9c45db236335351c8a4b2a14b3ade27c937.tar.gz \
+	starfold-aom-sys-patches.tar.gz starfold-0.0.1-crates.tar.xz; do
+	check "$source and its checksum are published" '[ -f "$(rel)/assets/$source" ] && [ -f "$(rel)/assets/$source.sha256" ]'
+done
 check "a complete release re-runs without uploading or publishing" 'run && [ ! -e "$GH_STATE/uploads.log" ] && [ ! -e "$GH_STATE/edits.log" ] && grep -q "0 missing" "$root/out" && [ "$(releases)" = 1 ]'
 
 fresh b
@@ -170,6 +177,12 @@ fresh g
 run
 FAIL_UPLOAD_AFTER=1 GH_STATE=$GH_STATE "$GH" release create v0.0.1 "$dist"/*/* 2>/dev/null || true
 check "a release and a draft for the tag fail" '! run && grep -q "2 releases or drafts" "$root/out"'
+
+fresh missing
+mkdir -p .github/release
+cp "$here"/{publish,expected-files,tag-commit}.sh .github/release/
+check "a generator failure after partial output creates nothing" \
+	'! .github/release/publish.sh v0.0.1 "$commit" "$root/notes.md" "$dist" starfold >"$root/out" 2>&1 && grep -q "no libaom gitlink" "$root/out" && [ "$(releases)" = 0 ]'
 
 fresh h
 git commit -q --allow-empty -m two
