@@ -77,7 +77,7 @@ function main() {
 		readOnly: false,
 		inIframe: window !== window.top,
 		desk: { w: 0, h: 0 },
-		view: { scale: 1 },
+		view: { mode: params.get('view') === '1:1' ? '1:1' : 'fit', scale: 1 },
 	};
 
 	const cursor = createCursor(app);
@@ -102,7 +102,7 @@ function main() {
 	};
 	setupPointer(app, onInteract);
 	setupKeyboard(app, clipboard, onInteract);
-	setupToolbar(app, video.layout);
+	setupToolbar(app, video.layout, video.setMode);
 	onDprChange(video.layout);
 	const files = createFiles(app);
 	const mic = createMic(app);

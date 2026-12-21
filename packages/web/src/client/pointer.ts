@@ -16,10 +16,21 @@ export function setupPointer(
 	const { surface, send } = app;
 	const ls = listeners();
 
-	function toDesk(p: { clientX: number; clientY: number }): [number, number] {
+	function rect() {
+		if (!app.desk.w || surface.style.visibility === 'hidden') return null;
 		const r = surface.getBoundingClientRect();
-		const x = Math.round(((p.clientX - r.left) * app.desk.w) / r.width);
-		const y = Math.round(((p.clientY - r.top) * app.desk.h) / r.height);
+		return r.width && r.height ? r : null;
+	}
+
+	// in 1:1 the pixel that holds the point, give or take the layout's rounding
+	const quantize = (v: number) =>
+		app.view.mode === '1:1' ? Math.floor(v + 1 / 32) : Math.round(v);
+	function toDesk(
+		p: { clientX: number; clientY: number },
+		r: DOMRect
+	): [number, number] {
+		const x = quantize(((p.clientX - r.left) * app.desk.w) / r.width);
+		const y = quantize(((p.clientY - r.top) * app.desk.h) / r.height);
 		return [
 			Math.max(0, Math.min(app.desk.w - 1, x)),
 			Math.max(0, Math.min(app.desk.h - 1, y)),
@@ -27,12 +38,14 @@ export function setupPointer(
 	}
 	let lastMove = '';
 	function move(p: { clientX: number; clientY: number }, force = false) {
-		if (!app.desk.w) return;
-		const s = cmd.move(...toDesk(p));
+		const r = rect();
+		if (!r) return false;
+		const s = cmd.move(...toDesk(p, r));
 		if (s !== lastMove || force) {
 			lastMove = s;
 			send(s);
 		}
+		return true;
 	}
 
 	// Scroll is sent in desktop pixels, batched per frame; the server turns it into
@@ -55,7 +68,10 @@ export function setupPointer(
 		});
 	}
 	/** Desktop pixels per on-screen pixel. */
-	const deskPerPx = () => app.desk.w / surface.getBoundingClientRect().width;
+	const deskPerPx = () => {
+		const r = rect();
+		return r ? app.desk.w / r.width : 0;
+	};
 
 	const touch = createTouch(app, {
 		moveTo: (x, y) => move({ clientX: x, clientY: y }, true),
@@ -76,7 +92,7 @@ export function setupPointer(
 			return;
 		}
 		app.kbd.focus({ preventScroll: true });
-		move(e);
+		if (!move(e)) return;
 		try {
 			surface.setPointerCapture(e.pointerId);
 		} catch {}
@@ -88,7 +104,7 @@ export function setupPointer(
 			touch.up(e);
 			return;
 		}
-		move(e);
+		if (!move(e) && !surface.hasPointerCapture(e.pointerId)) return;
 		send(cmd.button(BUTTONS[e.button] || 1, false));
 	});
 	ls.on<PointerEvent>(surface, 'pointercancel', (e) => {
@@ -100,8 +116,9 @@ export function setupPointer(
 		surface,
 		'wheel',
 		(e) => {
+			if (e.altKey && app.view.mode === '1:1') return;
 			e.preventDefault();
-			move(e);
+			if (!move(e)) return;
 			const k =
 				(e.deltaMode === 1 ? 40 : e.deltaMode === 2 ? 800 : 1) * deskPerPx();
 			queueScroll(e.deltaX * k, e.deltaY * k);

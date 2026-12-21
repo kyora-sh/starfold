@@ -1,5 +1,6 @@
 // What the page's modules share: the worker, the main elements and the desktop geometry.
 import type { ToWorker } from '../protocol';
+import type { ViewMode } from './view';
 
 export interface App {
 	worker: Worker;
@@ -21,7 +22,7 @@ export interface App {
 	/** Desktop size in pixels; 0 until the server says hello. */
 	desk: { w: number; h: number };
 	/** On-screen CSS pixels per desktop pixel. */
-	view: { scale: number };
+	view: { mode: ViewMode; scale: number };
 }
 
 /**

@@ -597,21 +597,28 @@ describe('mount', () => {
 		port2.close();
 	});
 
-	test('a touch tap on the surface focuses the keyboard field', async () => {
+	test('a touch tap on the desktop focuses the keyboard field, a refused one does not', async () => {
 		const box = container();
 		const h = mount(box as never, recording().o);
 		const [surface, kbd] = box.children;
+		const tap = () => {
+			for (const type of ['pointerdown', 'pointerup'])
+				surface.dispatchEvent(
+					Object.assign(new Event(type, { cancelable: true }), {
+						pointerType: 'touch',
+						pointerId: 1,
+						button: 0,
+						clientX: 5,
+						clientY: 5,
+					})
+				);
+		};
+		tap();
 		expect(kbd.focused).toBe(0);
-		for (const type of ['pointerdown', 'pointerup'])
-			surface.dispatchEvent(
-				Object.assign(new Event(type, { cancelable: true }), {
-					pointerType: 'touch',
-					pointerId: 1,
-					button: 0,
-					clientX: 5,
-					clientY: 5,
-				})
-			);
+		FakeWorker.all
+			.at(-1)!
+			.emit({ t: 'hello', w: 1280, h: 720, stripes: [[0, 720]] });
+		tap();
 		expect(kbd.focused).toBe(1);
 		h.unmount();
 		await tick();

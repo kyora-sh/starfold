@@ -16,7 +16,7 @@ const MULTI_TAP_DESK_PX = 32;
 
 interface Hooks {
 	/** Move the remote pointer to a client (CSS pixel) position. */
-	moveTo(x: number, y: number): void;
+	moveTo(x: number, y: number): boolean;
 	queueScroll(dx: number, dy: number): void;
 	deskPerPx(): number;
 	/** A tap was recognized and clicked. */
@@ -66,8 +66,7 @@ export function createTouch(app: App, hooks: Hooks) {
 			timer = setTimeout(() => {
 				if (mode !== 'pending') return;
 				lastTap = null;
-				hooks.moveTo(start.x, start.y);
-				click(3);
+				if (hooks.moveTo(start.x, start.y)) click(3);
 				mode = 'done';
 				navigator.vibrate?.(10);
 			}, LONG_PRESS);
@@ -87,15 +86,17 @@ export function createTouch(app: App, hooks: Hooks) {
 		if (mode === 'pending' && Math.hypot(p.x - start.x, p.y - start.y) > SLOP) {
 			clearTimeout(timer);
 			lastTap = null;
-			mode = 'drag';
-			hooks.moveTo(start.x, start.y);
-			send(cmd.button(1, true));
+			if (hooks.moveTo(start.x, start.y)) {
+				mode = 'drag';
+				send(cmd.button(1, true));
+			} else mode = 'done';
 		}
 		if (mode === 'drag') hooks.moveTo(p.x, p.y);
 		else if (mode === 'scroll' && pts.size >= 2) {
 			const m = mid(),
 				k = hooks.deskPerPx();
-			hooks.queueScroll((lastMid[0] - m[0]) * k, (lastMid[1] - m[1]) * k);
+			if (k)
+				hooks.queueScroll((lastMid[0] - m[0]) * k, (lastMid[1] - m[1]) * k);
 			lastMid = m;
 		}
 	}
@@ -118,9 +119,10 @@ export function createTouch(app: App, hooks: Hooks) {
 					? lastTap
 					: start;
 			lastTap = { x: at.x, y: at.y, t: now, geometry: g };
-			hooks.moveTo(at.x, at.y);
-			click(1);
-			hooks.tapped?.();
+			if (hooks.moveTo(at.x, at.y)) {
+				click(1);
+				hooks.tapped?.();
+			}
 			mode = 'done';
 		} else if (mode === 'drag') {
 			send(cmd.button(1, false));

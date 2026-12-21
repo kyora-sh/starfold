@@ -189,7 +189,8 @@ cargo install --locked --path crates/starfold-server
 ## Usage
 
 Run it against an X display, then open the link it prints (`?stats` adds an FPS overlay,
-`?present=canvas` paints into a canvas instead of `<video>`; a page embedding it can wait for the
+`?present=canvas` paints into a canvas instead of `<video>`, `?view=1:1` shows one desktop pixel on one
+device pixel; a page embedding it can wait for the
 `starfold:firstframe` event on `window` rather than `load`):
 
 ```sh

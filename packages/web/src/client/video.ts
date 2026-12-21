@@ -1,7 +1,8 @@
 // Presenting decoded frames and fitting the desktop to the window.
 import type { Stripe, StripeFrame } from '../protocol';
 import type { App } from './app';
-import { fitHeight } from './view';
+import { fitHeight, setupScroll } from './view';
+import type { ViewMode } from './view';
 
 interface StripeOut {
 	video: HTMLVideoElement;
@@ -59,6 +60,8 @@ export function createVideo(
 	 */
 	contain = false
 ) {
+	const scroll = setupScroll(app.surface);
+	scroll.setMode(app.view.mode);
 	let outs: StripeOut[] = [];
 	let stripes: Stripe[] = [[0, 1]];
 	/** Waiting for the first presented frame of a stripe <video> (re-armed if it is removed first). */
@@ -159,24 +162,41 @@ export function createVideo(
 		const { desk, surface: el, view } = app;
 		if (!desk.w) return;
 		const dpr = window.devicePixelRatio || 1;
-		const q = desk.h / stripes.reduce((g, [y]) => gcd(g, y), desk.h);
-		const devH = fitHeight(desk, viewport(), dpr, q, contain);
-		view.scale = devH / dpr / desk.h;
-		el.style.width = `${desk.w * view.scale}px`;
-		el.style.height = `${desk.h * view.scale}px`;
-		rendering = devH === 2 * desk.h ? 'pixelated' : '';
+		if (view.mode === 'fit') {
+			const q = desk.h / stripes.reduce((g, [y]) => gcd(g, y), desk.h);
+			const devH = fitHeight(desk, viewport(), dpr, q, contain);
+			view.scale = devH / dpr / desk.h;
+			el.style.width = `${desk.w * view.scale}px`;
+			el.style.height = `${desk.h * view.scale}px`;
+			rendering = devH === 2 * desk.h ? 'pixelated' : '';
+		} else {
+			view.scale = 1 / dpr;
+			el.style.width = `${desk.w / dpr}px`;
+			el.style.height = `${desk.h / dpr}px`;
+			rendering = '';
+			scroll.align(dpr);
+		}
 		canvas.style.imageRendering = rendering;
 		for (const o of outs) o.video.style.imageRendering = rendering;
 		onLayout();
 	}
 
+	function setMode(mode: ViewMode) {
+		if (app.view.mode === mode) return false;
+		app.view.mode = mode;
+		scroll.setMode(mode);
+		layout();
+		return true;
+	}
+
 	/** Drops the stripes and a pending first-paint callback (embedded: on unmount). */
 	function dispose() {
+		scroll.dispose();
 		if (paintWait?.frame) cancelAnimationFrame(paintWait.id);
 		else if (paintWait) paintWait.v.cancelVideoFrameCallback(paintWait.id);
 		paintWait = null;
 		clear();
 	}
 
-	return { build, present, layout, setSurface, dispose };
+	return { build, present, layout, setMode, setSurface, dispose };
 }

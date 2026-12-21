@@ -13,6 +13,7 @@ function setup(deskPerPx = 1) {
 	const rect = { left: 0, top: 0, width: 800, height: 600 };
 	const app = {
 		send: () => {},
+		view: { mode: 'fit' },
 		surface: {
 			setPointerCapture: () => {},
 			getBoundingClientRect: () => ({ ...rect }),
@@ -21,7 +22,10 @@ function setup(deskPerPx = 1) {
 	const moves: [number, number][] = [];
 	const k = { deskPerPx };
 	const touch = createTouch(app, {
-		moveTo: (x, y) => moves.push([x, y]),
+		moveTo: (x, y) => {
+			moves.push([x, y]);
+			return true;
+		},
 		queueScroll: () => {},
 		deskPerPx: () => k.deskPerPx,
 	});

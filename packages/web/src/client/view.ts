@@ -1,4 +1,7 @@
-// The fitted desktop's size, and the pixel ratio it depends on.
+// The fitted desktop's size, the 1:1 view's scrolling, and the pixel ratio both depend on.
+import { listeners } from './listeners';
+
+export type ViewMode = 'fit' | '1:1';
 
 interface Size {
 	w: number;
@@ -28,6 +31,94 @@ export function fitHeight(
 	if (Math.abs(fit / (2 * desk.h) - 1) < EPS) return 2 * desk.h;
 	const snapped = Math.floor(fit / q) * q;
 	return contain && snapped < q ? fit : Math.max(q, snapped);
+}
+
+const snap = (v: number, dpr: number) => Math.round(v * dpr) / dpr;
+
+// styled scroll bars stay shown in Chromium and Safari, where overlay ones hide until a scroll
+const BARS = `[data-starfold-port]::-webkit-scrollbar{width:12px;height:12px}
+[data-starfold-port]::-webkit-scrollbar-thumb{background:#8888;background-clip:padding-box;border:3px solid #0000;border-radius:6px}
+[data-starfold-port]::-webkit-scrollbar-track,[data-starfold-port]::-webkit-scrollbar-corner{background:#0000}`;
+
+/**
+ * The 1:1 view's scroll port: in 1:1 it takes the surface's place and holds it, in fit the
+ * surface is back where it was.
+ */
+export function setupScroll(surface: HTMLElement) {
+	const port = document.createElement('div');
+	port.setAttribute('data-starfold-port', '');
+	Object.assign(port.style, {
+		display: 'block',
+		overflow: 'auto',
+		width: '100%',
+		height: '100%',
+		direction: 'ltr',
+		touchAction: 'none',
+	});
+	const bars = document.createElement('style');
+	bars.textContent = BARS;
+	port.append(bars);
+	const ls = listeners();
+	let timer: ReturnType<typeof setTimeout> | undefined;
+
+	function settle() {
+		const dpr = window.devicePixelRatio;
+		const x = snap(port.scrollLeft, dpr);
+		const y = snap(port.scrollTop, dpr);
+		if (port.scrollLeft !== x) port.scrollLeft = x;
+		if (port.scrollTop !== y) port.scrollTop = y;
+	}
+
+	ls.on<WheelEvent>(
+		port,
+		'wheel',
+		(e) => {
+			e.preventDefault();
+			if (!e.altKey) return;
+			const k =
+				e.deltaMode === 1 ? 40 : e.deltaMode === 2 ? port.clientHeight : 1;
+			const sideways = e.shiftKey && !e.deltaX;
+			port.scrollBy(
+				(sideways ? e.deltaY : e.deltaX) * k,
+				sideways ? 0 : e.deltaY * k
+			);
+		},
+		{ passive: false }
+	);
+	if ('onscrollend' in port) ls.on(port, 'scrollend', settle);
+	else
+		ls.on(port, 'scroll', () => {
+			clearTimeout(timer);
+			timer = setTimeout(settle, 100);
+		});
+
+	function setMode(mode: ViewMode) {
+		clearTimeout(timer);
+		if (mode === 'fit') {
+			if (port.isConnected) port.replaceWith(surface);
+		} else if (surface.parentElement && surface.parentElement !== port) {
+			surface.replaceWith(port);
+			port.append(surface);
+		}
+		port.scrollLeft = port.scrollTop = 0;
+		surface.style.left = surface.style.top = '';
+	}
+
+	// the port's origin stays put even when the surface has scrolled
+	function align(dpr: number) {
+		const { left, top } = port.getBoundingClientRect();
+		surface.style.left = `${snap(left, dpr) - left}px`;
+		surface.style.top = `${snap(top, dpr) - top}px`;
+		settle();
+	}
+
+	function dispose() {
+		clearTimeout(timer);
+		ls.off();
+		port.remove();
+	}
+
+	return { setMode, align, dispose };
 }
 
 /**

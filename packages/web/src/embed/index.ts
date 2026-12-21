@@ -38,6 +38,7 @@ import type {
 	ReconnectEvent,
 	ReconnectOptions,
 	Status,
+	ViewMode,
 } from './types.js';
 
 export type {
@@ -47,6 +48,7 @@ export type {
 	ReconnectOptions,
 	ReconnectWhy,
 	Status,
+	ViewMode,
 } from './types.js';
 export {
 	NO_COMMON_CODEC,
@@ -77,6 +79,13 @@ export interface MountOptions {
 	 * script, and a worker that fails to load ends the attempt with `connect-failed`.
 	 */
 	assetBase?: string | URL;
+	/**
+	 * `fit` (the default) scales the desktop to the container. `1:1` shows one desktop pixel on
+	 * one device pixel. The scroll bars, or the wheel with Alt (Option) held, move the view;
+	 * other wheel, touch and keyboard input goes to the desktop. The container needs a
+	 * definite height: with `height: auto` the view grows to the desktop's height.
+	 */
+	view?: ViewMode;
 	/** Play the desktop's audio (after the first user gesture). Default off. */
 	audio?: boolean;
 	/**
@@ -138,17 +147,33 @@ export interface Handle {
 	unmount(): void;
 }
 
+/** What `mount` returns. */
+export interface ViewHandle extends Handle {
+	/** Changes the `view` option; after `unmount()`, does nothing. */
+	setView(view: ViewMode): void;
+}
+
+function viewMode(view: ViewMode): ViewMode {
+	if (view !== 'fit' && view !== '1:1')
+		throw new TypeError("starfold: view is 'fit' or '1:1'");
+	return view;
+}
+
 /**
- * Shows a starfold desktop in `container` and connects once; see `Handle` for the rest.
+ * Shows a starfold desktop in `container` and connects once; see `ViewHandle` for the rest.
  * Callbacks always run after the call that caused them has returned, from a queued task; a
  * throwing callback is passed to `reportError` and changes nothing.
  */
-export function mount(container: HTMLElement, options: MountOptions): Handle {
+export function mount(
+	container: HTMLElement,
+	options: MountOptions
+): ViewHandle {
 	if (!window.isSecureContext)
 		throw new Error(
 			'starfold: browsers only decode video on secure pages (HTTPS or localhost)'
 		);
 	const base = assetBaseUrl(options.assetBase, import.meta.url);
+	const view = options.view === undefined ? 'fit' : viewMode(options.view);
 	// Before anything exists: limits that are not numbers throw here.
 	const reconnect = options.reconnect
 		? new Reconnector(options.reconnect, pageEnv())
@@ -205,7 +230,7 @@ export function mount(container: HTMLElement, options: MountOptions): Handle {
 		readOnly: false,
 		inIframe: window !== window.top,
 		desk: { w: 0, h: 0 },
-		view: { scale: 1 },
+		view: { mode: view, scale: 1 },
 	};
 
 	const stamps: number[] = [];
@@ -234,10 +259,7 @@ export function mount(container: HTMLElement, options: MountOptions): Handle {
 		useVideo,
 		cursor.apply,
 		() => {},
-		() => ({
-			w: container.clientWidth,
-			h: container.clientHeight,
-		}),
+		() => ({ w: container.clientWidth, h: container.clientHeight }),
 		STRIPE,
 		true
 	);
@@ -260,11 +282,15 @@ export function mount(container: HTMLElement, options: MountOptions): Handle {
 	disposers.add('keyboard', () => keyboard.dispose());
 
 	let videoOn: boolean | null = null;
+	let content = { width: 0, height: 0 };
 	const updateVisibility = (force = false) => {
-		const on =
-			!document.hidden &&
-			container.clientWidth > 0 &&
-			container.clientHeight > 0;
+		const actual = app.view.mode === '1:1';
+		const pixel = 1 / window.devicePixelRatio;
+		const room = actual
+			? content.width >= pixel && content.height >= pixel
+			: container.clientWidth > 0 && container.clientHeight > 0;
+		const on = !document.hidden && room;
+		surface.style.visibility = actual && !on ? 'hidden' : '';
 		if (on !== videoOn || force) {
 			videoOn = on;
 			post({ t: 'video', on });
@@ -279,14 +305,21 @@ export function mount(container: HTMLElement, options: MountOptions): Handle {
 	disposers.add('visibilitychange', () =>
 		document.removeEventListener('visibilitychange', onVisibility)
 	);
-	const resized = new ResizeObserver(() => {
+	const resized = new ResizeObserver((entries) => {
 		if (disposed) return;
+		content = entries[entries.length - 1].contentRect;
 		video.layout();
 		updateVisibility();
 	});
 	resized.observe(container);
 	disposers.add('resize observer', () => resized.disconnect());
-	disposers.add('pixel ratio listener', onDprChange(video.layout));
+	disposers.add(
+		'pixel ratio listener',
+		onDprChange(() => {
+			video.layout();
+			updateVisibility();
+		})
+	);
 
 	const life = new PageLife(lifeChannel.port1, {
 		preamble: options.connect.preamble,
@@ -354,9 +387,13 @@ export function mount(container: HTMLElement, options: MountOptions): Handle {
 	);
 	updateVisibility();
 
-	const handle: Handle = {
+	const handle: ViewHandle = {
 		connect() {
 			if (!disposed) life.connect();
+		},
+		setView(next) {
+			if (disposed || !video.setMode(viewMode(next))) return;
+			updateVisibility();
 		},
 		unmount() {
 			if (disposed) return;
