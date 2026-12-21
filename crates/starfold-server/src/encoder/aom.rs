@@ -7,12 +7,15 @@
 //! libaom's real-time path skips a block whose source didn't change only when LAST is a
 //! reference, so this is what makes it re-code a still picture.
 //!
-//! Stored screens: a refinement also keeps its picture in one of slots 1 to 6, keyed by a
-//! hash of its luma, and a frame that replaces most of the screen with one stored there
-//! predicts from that slot (named as GOLDEN), so switching back to a page or closing a menu
-//! costs a few bytes instead of the page again. The reference is only a prediction: the
-//! residual is coded as always, so a hash that matches the wrong screen costs bytes, never
-//! a wrong picture. Every keyframe clears the table, as libaom refreshes all slots with it.
+//! Slots 0 and 7 hold the working picture and the one just left. A switch writes
+//! the other slot. LAST always names the working picture so unchanged blocks keep
+//! their detail. A partial return can also use GOLDEN, even when it names the slot
+//! being overwritten. Slots 1 to 6 keep sharpened screens. An exact return uses
+//! its stored screen alone as GOLDEN. A keyframe starts over in slot 0.
+
+mod kept;
+use kept::Kept;
+pub(crate) use kept::Plan;
 
 use starfold_aom_sys as ffi;
 
@@ -41,17 +44,19 @@ const SPEED: c_int = 9;
 const FINEST_Q: c_int = 4;
 const FINEST_QP: u8 = 12;
 
+// Limit the loss of detail on a page coming back under rate control.
+const RETURN_MAX_Q: u32 = 50;
 const LAST: usize = 0;
+const LAST2: usize = 1;
 const GOLDEN: usize = 3;
 const ALTREF: usize = 6;
-/// The buffer slot no frame refreshes, for the reference names a frame doesn't use.
-const SPARE: c_int = 7;
+
 /// The slots that keep stored screens: 1 to `SCREENS`.
 pub(crate) const SCREENS: usize = 6;
 
 static STORED_SCREENS: AtomicBool = AtomicBool::new(true);
 
-/// `--stored-screens`: whether the libaom encoders opened from now on keep settled screens.
+/// `--stored-screens`: whether new libaom encoders keep earlier pictures.
 pub fn set_stored_screens(on: bool) {
     STORED_SCREENS.store(on, Ordering::Relaxed);
 }
@@ -134,8 +139,9 @@ impl Screens {
 }
 
 /// What an inter frame does with the stored screens.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum Screen {
+    #[default]
     None,
     /// A refinement that also refreshes this slot.
     Store(usize),
@@ -155,17 +161,14 @@ pub struct Aom {
     duration: u64,
     announced: bool,
     fresh: bool,
+    capped: bool,
     sharpness: Sharpness,
     /// None with `--stored-screens=false`.
-    screens: Option<Screens>,
-    /// The hash of the last frame that ran it, 0 if a frame since changed without it.
-    prev_hash: u64,
+    kept: Option<Box<Kept>>,
     #[cfg(test)]
     hashed: u64,
     #[cfg(test)]
-    wrong_match: bool,
-    #[cfg(test)]
-    last_screen: Screen,
+    pub(crate) last_plan: Plan,
 }
 
 unsafe impl Send for Aom {}
@@ -196,17 +199,21 @@ pub(crate) fn as_qp(q: c_int) -> i32 {
         .unwrap_or(51) as i32
 }
 
-/// An inter frame's references: LAST on slot 0, or for a refinement slot 0 named as GOLDEN
-/// with LAST off. Only slot 0 is refreshed, and every name a frame doesn't use points at the
-/// spare slot: a name left on slot 0 would be refreshed with it, and libaom's rate control
-/// would count every frame as a golden one. A refinement that stores its screen also
-/// refreshes that slot, named as ALTREF; a frame back on a stored screen names that slot as
-/// GOLDEN and references it alone.
-pub(crate) fn references(refine: bool, screen: Screen) -> ffi::aom_svc_ref_frame_config_t {
+// keep unused names off the refreshed slot so rate control doesn't count every frame
+// as golden. on a hold, disabled LAST2 names the new destination for libaom to refresh.
+pub(crate) fn references(refine: bool, plan: Plan) -> ffi::aom_svc_ref_frame_config_t {
+    let screen = plan.screen;
     let mut c: ffi::aom_svc_ref_frame_config_t = unsafe { std::mem::zeroed() };
-    c.ref_idx = [SPARE; 7];
-    c.ref_idx[LAST] = 0;
-    c.refresh[0] = 1;
+    let unused = (0..8)
+        .rev()
+        .find(|&k| k != plan.refresh && screen != Screen::Store(k))
+        .unwrap();
+    c.ref_idx = [unused as c_int; 7];
+    c.ref_idx[LAST] = plan.current as c_int;
+    c.refresh[plan.refresh] = 1;
+    if plan.current != plan.refresh {
+        c.ref_idx[LAST2] = plan.refresh as c_int;
+    }
     match screen {
         Screen::Back(k) if !refine => {
             c.ref_idx[GOLDEN] = k as c_int;
@@ -220,10 +227,14 @@ pub(crate) fn references(refine: bool, screen: Screen) -> ffi::aom_svc_ref_frame
         _ => {}
     }
     if refine {
-        c.ref_idx[GOLDEN] = 0;
+        c.ref_idx[GOLDEN] = plan.current as c_int;
         c.reference[GOLDEN] = 1;
     } else {
         c.reference[LAST] = 1;
+        if let Some(k) = plan.golden {
+            c.ref_idx[GOLDEN] = k as c_int;
+            c.reference[GOLDEN] = 1;
+        }
     }
     c
 }
@@ -294,6 +305,7 @@ impl Aom {
             if r != ffi::aom_codec_err_t_AOM_CODEC_OK {
                 return Err(EncodeError(format!("libaom init failed ({r})")));
             }
+            let blocks = c.width.div_ceil(16) as usize * c.height.div_ceil(16) as usize;
             let mut enc = Aom {
                 ctx,
                 cfg,
@@ -301,20 +313,15 @@ impl Aom {
                 duration: (1000 / c.fps.max(1)).max(1) as u64,
                 announced: false,
                 fresh: true,
-                sharpness: Sharpness::new(
-                    c.width.div_ceil(16) as usize * c.height.div_ceil(16) as usize,
-                    51,
-                ),
-                screens: STORED_SCREENS
+                capped: false,
+                sharpness: Sharpness::new(blocks, 51),
+                kept: STORED_SCREENS
                     .load(Ordering::Relaxed)
-                    .then(Screens::default),
-                prev_hash: 0,
+                    .then(|| Box::new(Kept::new(blocks))),
                 #[cfg(test)]
                 hashed: 0,
                 #[cfg(test)]
-                wrong_match: false,
-                #[cfg(test)]
-                last_screen: Screen::None,
+                last_plan: Plan::default(),
             };
             enc.controls(speed)?;
             Ok(enc)
@@ -331,57 +338,14 @@ impl Aom {
         }
     }
 
-    /// What an inter frame does with the stored screens, and the hash it runs on. The hash
-    /// runs only for a refinement, which stores its screen, and for a frame that changed most
-    /// of the screen, which may be back on a stored one.
-    fn screen(&mut self, p: &FrameView<'_>, damage: Option<&[u8]>, refine: bool) -> (Screen, u64) {
-        let Some(screens) = self.screens.as_ref() else {
-            return (Screen::None, 0);
-        };
-        if !refine && !most_changed(damage) {
-            self.prev_hash = 0;
-            return (Screen::None, 0);
-        }
-        let h = screen_hash(p);
-        #[cfg(test)]
-        {
-            self.hashed += 1;
-        }
-        let prev = std::mem::replace(&mut self.prev_hash, h);
-        if refine {
-            return (Screen::Store(screens.place(h)), h);
-        }
-        if h == prev {
-            return (Screen::None, h);
-        }
-        #[cfg(test)]
-        if self.wrong_match {
-            return (screens.other(h).map_or(Screen::None, Screen::Back), h);
-        }
-        (screens.find(h).map_or(Screen::None, Screen::Back), h)
-    }
-
-    /// The table once a frame is out: a keyframe empties it, a stored screen goes in.
-    fn screen_coded(&mut self, key: bool, screen: Screen, h: u64) {
-        let Some(screens) = self.screens.as_mut() else {
-            return;
-        };
-        match screen {
-            _ if key => screens.clear(),
-            Screen::Store(k) => screens.store(k, h),
-            Screen::Back(k) => screens.used(k),
-            Screen::None => {}
-        }
-    }
-
     #[cfg(test)]
     pub(crate) fn stored_screens(&mut self, on: bool) {
-        self.screens = on.then(Screens::default);
+        self.kept = on.then(|| Box::new(Kept::new(self.sharpness.qp.len())));
     }
 
     #[cfg(test)]
     pub(crate) fn screens(&self) -> Option<[u64; SCREENS]> {
-        self.screens.as_ref().map(Screens::hashes)
+        self.kept.as_ref().map(|k| k.screens.hashes())
     }
 
     #[cfg(test)]
@@ -389,20 +353,38 @@ impl Aom {
         self.hashed
     }
 
-    /// Every frame back on a stored screen is pointed at another one instead.
+    /// Point a return at another picture instead.
     #[cfg(test)]
     pub(crate) fn force_wrong_match(&mut self) {
-        self.wrong_match = true;
+        self.kept.as_mut().unwrap().wrong_match = true;
+    }
+
+    /// libaom rejects a picture with zero duration.
+    #[cfg(test)]
+    pub(crate) fn replace_duration(&mut self, ms: u64) -> u64 {
+        std::mem::replace(&mut self.duration, ms)
+    }
+
+    /// Change only the configuration to be restored. libaom rejects a maximum above 63.
+    #[cfg(test)]
+    pub(super) fn set_restore_max(&mut self, q: u32) {
+        self.cfg.rc_max_quantizer = q;
+    }
+
+    #[cfg(test)]
+    pub(super) fn applied_max(&self) -> u32 {
+        // libaom points config.enc at its own copy on initialization.
+        unsafe { (*self.ctx.config.enc).rc_max_quantizer }
     }
 
     /// What the last frame handed to libaom did with the stored screens.
     #[cfg(test)]
     pub(crate) fn last_screen(&self) -> Screen {
-        self.last_screen
+        self.last_plan.screen
     }
 
-    fn set_references(&mut self, refine: bool, screen: Screen) -> Result<(), EncodeError> {
-        let mut c = references(refine, screen);
+    fn set_references(&mut self, refine: bool, plan: Plan) -> Result<(), EncodeError> {
+        let mut c = references(refine, plan);
         let ctx: *mut ffi::aom_codec_ctx_t = &mut *self.ctx;
         let r = unsafe {
             ffi::aom_codec_control(
@@ -496,13 +478,20 @@ impl Aom {
         )
     }
 
+    // only a successful restore clears the temporary ceiling.
+    fn configure(&mut self, cfg: ffi::aom_codec_enc_cfg_t, what: &str) -> Result<(), EncodeError> {
+        let r = unsafe { ffi::aom_codec_enc_config_set(&mut *self.ctx, &cfg) };
+        if r != ffi::aom_codec_err_t_AOM_CODEC_OK {
+            return Err(self.error(what));
+        }
+        self.capped = cfg.rc_max_quantizer != self.cfg.rc_max_quantizer;
+        Ok(())
+    }
+
     /// Back to the stream's rate control after a refinement's fixed quantizer, which also
     /// turned adaptive quantisation off.
     fn restore(&mut self) -> Result<(), EncodeError> {
-        let r = unsafe { ffi::aom_codec_enc_config_set(&mut *self.ctx, &*self.cfg) };
-        if r != ffi::aom_codec_err_t_AOM_CODEC_OK {
-            return Err(self.error("rate restore after a refinement"));
-        }
+        self.configure(*self.cfg, "rate restore after a refinement")?;
         self.control(ffi::aome_enc_control_id_AV1E_SET_AQ_MODE, 3)
     }
 
@@ -604,22 +593,8 @@ impl Aom {
             });
         }
     }
-}
 
-impl VideoEncoder for Aom {
-    fn set_rate(&mut self, rate: RateConfig) -> Result<(), EncodeError> {
-        let mut cfg = *self.cfg;
-        apply(&mut cfg, rate);
-        let r = unsafe { ffi::aom_codec_enc_config_set(&mut *self.ctx, &cfg) };
-        if r != ffi::aom_codec_err_t_AOM_CODEC_OK {
-            return Err(self.error("rate change"));
-        }
-        *self.cfg = cfg;
-        self.duration = (1000 / rate.fps.max(1)).max(1) as u64;
-        Ok(())
-    }
-
-    fn encode(
+    fn encode_frame(
         &mut self,
         p: &FrameView<'_>,
         opts: EncodeOptions<'_>,
@@ -637,7 +612,14 @@ impl VideoEncoder for Aom {
                 "macroblock map has fewer than {mbs} entries"
             )));
         }
+        if self.capped {
+            self.configure(*self.cfg, "quantizer restore")?;
+        }
         let key = opts.force_keyframe || self.fresh;
+        let still = opts.static_mbs.as_deref().map(|m| &m[..mbs]);
+        if let Some(kept) = &mut self.kept {
+            kept.update(p, still.filter(|_| !key));
+        }
         let refine = opts.refine.filter(|_| !key).map(finest);
         let fixed = refine.and_then(|r| self.sharpness.pick(r));
         if refine.is_some() && fixed.is_none() {
@@ -666,27 +648,37 @@ impl VideoEncoder for Aom {
         img.stride[2] = p.stride_uv as c_int;
         img.range = ffi::aom_color_range_AOM_CR_STUDIO_RANGE;
         self.pts = opts.pts_ms.max(self.pts + 1);
-        let flags = if opts.force_keyframe {
+        let flags = if opts.force_keyframe || (key && self.kept.is_some()) {
             ffi::AOM_EFLAG_FORCE_KF as ffi::aom_enc_frame_flags_t
         } else {
             0
         };
-        let (screen, h) = match key {
-            true => (Screen::None, 0),
-            false => self.screen(
-                p,
-                opts.static_mbs.as_deref().map(|m| &m[..mbs]),
-                fixed.is_some(),
-            ),
-        };
+        let mut plan = Plan::default();
+        if !key {
+            if let Some(kept) = &mut self.kept {
+                let hash = if fixed.is_some() || most_changed(still) {
+                    #[cfg(test)]
+                    {
+                        self.hashed += 1;
+                    }
+                    screen_hash(p)
+                } else {
+                    0
+                };
+                plan = kept.plan(self.pts, hash, fixed.is_some());
+            }
+            self.set_references(fixed.is_some(), plan)?;
+        }
         #[cfg(test)]
         {
-            self.last_screen = screen;
+            self.last_plan = plan;
         }
-        if !key {
-            self.set_references(fixed.is_some(), screen)?;
-        }
-        if let Some(qp) = fixed {
+        let ceiling = RETURN_MAX_Q.max(self.cfg.rc_min_quantizer);
+        if plan.cap && ceiling < self.cfg.rc_max_quantizer {
+            let mut cfg = *self.cfg;
+            cfg.rc_max_quantizer = ceiling;
+            self.configure(cfg, "quantizer ceiling")?;
+        } else if let Some(qp) = fixed {
             let q = quantizer(qp as u8);
             if let Err(e) = self.control(ffi::aome_enc_control_id_AV1E_SET_QUANTIZER_ONE_PASS, q) {
                 let _ = self.restore();
@@ -697,7 +689,6 @@ impl VideoEncoder for Aom {
             ffi::aom_codec_encode(&mut *self.ctx, &img, self.pts, self.duration as _, flags)
         };
         let out = if r == ffi::aom_codec_err_t_AOM_CODEC_OK {
-            self.fresh = false;
             self.collect()
         } else {
             Err(self.error("encode"))
@@ -708,30 +699,50 @@ impl VideoEncoder for Aom {
         };
         let restored = match fixed {
             Some(_) => self.restore(),
+            None if self.capped => self.configure(*self.cfg, "quantizer restore"),
             None => Ok(()),
         };
-        match (&out, &q, &restored) {
-            (Ok(o), Ok(_), Ok(())) if !o.is_empty() => {
-                let whole = o.iter().any(|a| a.keyframe);
-                self.screen_coded(key || whole, screen, h);
-            }
-            _ => self.screen_coded(true, Screen::None, 0),
-        }
         let (out, q) = (out?, q?);
         restored?;
+        if out.is_empty() {
+            return Ok(out);
+        }
+        self.fresh = false;
+        let whole = out.iter().any(|a| a.keyframe);
+        if let Some(kept) = &mut self.kept {
+            kept.coded(self.pts, plan, key || whole);
+        }
         let bytes: usize = out.iter().map(|a| a.data.len()).sum();
-        if bytes > 0 {
-            match fixed {
-                Some(qp) if q == quantizer(qp as u8) => self.sharpness.refined(qp, bytes),
-                Some(_) => self.sharpness.refined(as_qp(q), bytes),
-                None => {
-                    let whole = out.iter().any(|a| a.keyframe);
-                    let map = opts.static_mbs.as_deref().filter(|_| !whole);
-                    self.sharpness.moved(MOTION_QP, map.map(|m| &m[..mbs]));
-                }
-            }
+        match fixed {
+            Some(qp) if q == quantizer(qp as u8) => self.sharpness.refined(qp, bytes),
+            Some(_) => self.sharpness.refined(as_qp(q), bytes),
+            None => self.sharpness.moved(MOTION_QP, still.filter(|_| !whole)),
         }
         Ok(out)
+    }
+}
+
+impl VideoEncoder for Aom {
+    fn set_rate(&mut self, rate: RateConfig) -> Result<(), EncodeError> {
+        let mut cfg = *self.cfg;
+        apply(&mut cfg, rate);
+        self.configure(cfg, "rate change")?;
+        *self.cfg = cfg;
+        self.duration = (1000 / rate.fps.max(1)).max(1) as u64;
+        Ok(())
+    }
+
+    fn encode(
+        &mut self,
+        p: &FrameView<'_>,
+        opts: EncodeOptions<'_>,
+    ) -> Result<Vec<AccessUnit>, EncodeError> {
+        let result = self.encode_frame(p, opts);
+        if let (Err(_), Some(kept)) = (&result, &mut self.kept) {
+            kept.clear();
+            self.fresh = true;
+        }
+        result
     }
 
     fn refinable(&self, r: Refine) -> bool {
