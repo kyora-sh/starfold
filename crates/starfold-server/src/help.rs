@@ -455,7 +455,7 @@ mod tests {
         );
         assert!(words.contains("--scroll-hints"), "{text}");
         assert_eq!(
-            words.contains("so a scroll needs fewer bytes (default false)"),
+            words.contains("so a scroll can take fewer bytes (default false)"),
             cfg!(feature = "libaom"),
             "{text}"
         );
