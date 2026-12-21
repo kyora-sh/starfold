@@ -77,6 +77,11 @@ updates:
       - dependency-name: typescript
         update-types: ['version-update:semver-major']
     groups:
+      # ui, core and mdx majors only build together
+      fumadocs:
+        applies-to: version-updates
+        patterns: ['fumadocs-*']
+        update-types: [major]
       docs:
         applies-to: version-updates
         patterns: ['*']
