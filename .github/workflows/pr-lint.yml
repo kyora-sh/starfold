@@ -18,7 +18,7 @@ jobs:
         run: |
           types='build|bump|chore|ci|docs|feat|fix|perf|refactor|revert|style|test'
           pattern="^($types)(\([^[:space:]()]+\))?!?: [^[:space:]].*$"
-          if [[ ! $PR_TITLE =~ $pattern || $PR_TITLE == *$'\n'* ]]; then
+          if [[ ! $PR_TITLE =~ $pattern || $PR_TITLE == *[[:cntrl:]]* ]]; then
             echo "::error::The title must read 'type(optional scope): subject', with one of these types: ${types//|/, }"
             exit 1
           fi
