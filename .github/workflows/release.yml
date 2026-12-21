@@ -629,7 +629,7 @@ jobs:
           ref: ${{ needs.version.outputs.commit }}
       - uses: astral-sh/setup-uv@v7
         with:
-          version: 0.11.8
+          version: 0.14.0
       # Each pyproject.toml declares the version, and starfold-server's client extra requires exactly
       # that starfold (the Version job checked them against Cargo.toml and the tag); they are checked
       # again here, never rewritten.
@@ -658,6 +658,7 @@ jobs:
           versions() { python3 -I ../.github/release/versions.py "$@"; }
           versions check wheel "$wheel" "$VERSION"
           versions check sdist "$sdist" "$VERSION"
+          python3 -I ../.github/release/sdist-format.py "$sdist"
           versions check wheel "$server" "$VERSION"
           versions check-pin wheel "$server" starfold "$VERSION"
           python3 -I ../.github/release/python-licence.py "$wheel" "$sdist" "starfold-$VERSION" ../LICENSE
@@ -741,7 +742,7 @@ jobs:
           node-version: '24.11.1'
       - uses: astral-sh/setup-uv@v7
         with:
-          version: 0.11.8
+          version: 0.14.0
       - run: bun install --frozen-lockfile
       # The default flavour's archives only (starfold-<version>-<target>, never starfold-x264-*).
       - uses: actions/download-artifact@v4
@@ -841,7 +842,7 @@ jobs:
           node-version: '24.11.1'
       - uses: astral-sh/setup-uv@v7
         with:
-          version: 0.11.8
+          version: 0.14.0
       # The guard both SDKs run the server under, on this system's /bin/sh (dash on Linux, bash
       # 3.2 in sh mode on macOS) with stand-in servers; Windows runs the server without one.
       - uses: actions/checkout@v4
@@ -1369,7 +1370,7 @@ jobs:
           path: dist
       - uses: astral-sh/setup-uv@v7
         with:
-          version: 0.11.8
+          version: 0.14.0
       # The files the release attached, without their .sha256 files, as the two publish jobs take them.
       - name: Dry run
         run: |
