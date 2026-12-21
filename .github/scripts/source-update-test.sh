@@ -34,13 +34,17 @@ for repo in "${repos[@]}"; do
 	git -C "$lib" tag -a v98.10.0 -m release
 	git -C "$lib" tag v99.0.0-rc1
 done
+mkdir -p aom/aom/internal aom/third_party/{fastfeat,vector,x86inc}
+echo old >aom/aom/internal/nested.h
+git -C aom add .
+git -C aom commit -qm nested
 aom=$(git -C aom rev-parse HEAD)
 x264=$(git -C x264 rev-parse HEAD)
-mkdir -p aom/aom aom/third_party/{fastfeat,vector,x86inc}
 for notice in aom/{LICENSE,PATENTS} aom/third_party/{fastfeat,vector,x86inc}/LICENSE; do
 	echo "new $notice" >"$notice"
 done
 echo old >aom/aom/new.h
+echo new >aom/aom/internal/nested.h
 git -C aom add .
 git -C aom commit -qm 'CVE-2030-1234 fixes @name #123 `bad` $(touch injected)'
 git -C aom tag -a v98.1.0 -m release
@@ -142,7 +146,7 @@ case "$*" in
 *clone*stable*) [[ "$*" == *core.symlinks=false* ]] || exit 1 ;;
 "cat-file blob "*:x264.h) echo "$3" >"$root/git-header" ;;
 *" archive "*) if [ -f "$root/archive-error" ]; then "$real_git" "$@"; exit 1; fi ;;
-*diff*'aom/*.h'*) if [ -e "$root/header" ]; then printf 'aom/https://bad.h\0'; exit; fi ;;
+*diff*':(glob)aom/*.h'*) if [ -e "$root/header" ]; then printf 'aom/https://bad.h\0'; exit; fi ;;
 *"apply -v"*) if [ -e "$root/spoof" ]; then echo "applying patches/https://bad"; exit 1; fi ;;
 esac
 exec "$real_git" "$@"
@@ -562,6 +566,7 @@ has "Subproject commit $(git -C "$root/aom" rev-parse HEAD)" "$diff"
 has '+version = "' "$diff"
 has '+libaom.98.1.0' "$diff"
 has 'aom/new.h' "$out/body"
+if grep -Fq 'internal/nested.h' "$out/body"; then fail "nested header listed"; fi
 has '+new aom/LICENSE' "$diff"
 for notice in third_party/libaom/*; do
 	has "Updated $notice" "$out/body"
@@ -609,7 +614,7 @@ for bad in symlink executable parent header; do
 		symlink) rm LICENSE; ln -s PATENTS LICENSE ;;
 		executable) chmod +x LICENSE ;;
 		parent) git rm -qr third_party/vector; ln -s fastfeat third_party/vector ;;
-		header) mkdir aom/https:; touch aom/https://bad.h ;;
+		header) touch aom/bad-name.h ;;
 		esac
 		git add -A
 		git commit -qm "$bad"

@@ -28,7 +28,7 @@ span = f"{before}..{sha}"
 u.change("libaom", old, new, f"{url}/+log/{span}")
 u.scan(u.run("git", "log", "--format=%s", span, cwd=tree))
 headers = subprocess.check_output(["git", "diff", "-z", "--name-only", "--no-renames", span,
-                                   "--", "aom/*.h"], cwd=tree).decode().split("\0")[:-1]
+                                   "--", ":(glob)aom/*.h"], cwd=tree).decode().split("\0")[:-1]
 for name in headers:
     u.check(header, name)
 u.body.append(header_note + "\n" + ("\n".join(headers) or "None"))
