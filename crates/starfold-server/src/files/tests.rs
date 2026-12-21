@@ -70,6 +70,11 @@ async fn get_list(f: &Arc<Files>, path: &str) -> (StatusCode, serde_json::Value)
     (status, serde_json::from_slice(&b).unwrap_or_default())
 }
 
+fn zip_names(zipped: impl AsRef<[u8]>) -> Vec<String> {
+    let z = zip::ZipArchive::new(std::io::Cursor::new(zipped)).unwrap();
+    z.file_names().map(|n| n.unwrap().into_owned()).collect()
+}
+
 async fn get_file(f: &Arc<Files>, path: &str) -> (StatusCode, Vec<u8>) {
     let r = download(State(f.clone()), q(&[("path", path)])).await;
     let status = r.status();
@@ -259,8 +264,7 @@ async fn downloads_never_go_through_a_symlink() {
     );
     let (s, zip) = get_file(&f, "folder").await;
     assert_eq!(s, StatusCode::OK);
-    let z = zip::ZipArchive::new(std::io::Cursor::new(zip)).unwrap();
-    let names: Vec<_> = z.file_names().map(String::from).collect();
+    let names = zip_names(zip);
     assert!(names.contains(&"folder/kept".into()), "{names:?}");
     assert!(
         !names.iter().any(|n| n.contains("-out")),
@@ -615,8 +619,8 @@ async fn a_wide_folder_downloads_whole() {
     let f = t.files("Downloads");
     let (s, zipped) = get_file(&f, "wide").await;
     assert_eq!(s, StatusCode::OK);
-    let z = zip::ZipArchive::new(std::io::Cursor::new(zipped)).unwrap();
-    assert_eq!(z.file_names().filter(|n| n.ends_with("/f")).count(), 300);
+    let names = zip_names(zipped);
+    assert_eq!(names.iter().filter(|n| n.ends_with("/f")).count(), 300);
 }
 
 #[test]
@@ -709,10 +713,10 @@ fn zip_child_under_a_low_fd_limit() {
     };
     write_zip(top, "wide", out).unwrap();
     let zipped = reader.join().unwrap();
-    let z = zip::ZipArchive::new(std::io::Cursor::new(zipped)).unwrap();
+    let names = zip_names(zipped);
     println!(
         "FILES {}",
-        z.file_names().filter(|n| n.ends_with("/f")).count()
+        names.iter().filter(|n| n.ends_with("/f")).count()
     );
 }
 
@@ -869,8 +873,7 @@ async fn an_upload_in_progress_is_never_listed_zipped_or_downloaded() {
     assert_eq!(list["entries"].as_array().unwrap().len(), 1, "{list}");
     let (s, zipped) = get_file(&f, "Downloads").await;
     assert_eq!(s, StatusCode::OK);
-    let z = zip::ZipArchive::new(std::io::Cursor::new(zipped)).unwrap();
-    let names: Vec<&str> = z.file_names().collect();
+    let names = zip_names(zipped);
     assert!(names.iter().all(|n| !n.contains(PART_PREFIX)), "{names:?}");
     assert!(names.iter().any(|n| n.ends_with("done.txt")), "{names:?}");
     assert_eq!(
@@ -947,11 +950,10 @@ async fn an_entry_the_filesystem_names_reserved_is_never_opened() {
     assert!(!list.to_string().contains("starfold-upload"), "{list}");
     let (s, zipped) = get_file(&f, "").await;
     assert_eq!(s, StatusCode::OK);
-    let z = zip::ZipArchive::new(std::io::Cursor::new(zipped)).unwrap();
+    let names = zip_names(zipped);
     assert!(
-        z.file_names().all(|n| !n.contains("starfold-upload")),
-        "{:?}",
-        z.file_names().collect::<Vec<_>>()
+        names.iter().all(|n| !n.contains("starfold-upload")),
+        "{names:?}"
     );
 }
 
