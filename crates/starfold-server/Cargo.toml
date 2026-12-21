@@ -127,7 +127,7 @@ block2 = "0.6"
 dispatch2 = "0.3"
 
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.61", features = [
+windows = { version = "0.101", features = [
 	"Win32_Devices_FunctionDiscovery",
 	"Win32_Foundation",
 	"Win32_Graphics_Direct3D",
