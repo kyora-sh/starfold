@@ -7,7 +7,7 @@
 76c696c299a0135b91d0b5c5dee28f7387b183926f47d71bf861c6c211c4adb0  patches/0005-Skip-constant-macroblocks-only-where-the-full-path-would-at-emergency-QPs.patch
 22761415e7a2e8c1bc92ea39f08d5d4d6fd517c87725edd48ba4987fab450d6e  patches/0006-Align-changed-luma-runs-to-the-AVX-512-copy-s-64-bytes.patch
 eb036629e5c44e752def631dcbe413b6e1bc6b08a224ec0c7ee6c6249aa376df  patches/0007-Respect-thread-slice-boundaries-when-skipping-constant-macroblocks.patch
-9fb5cde35b057d1b10e3b4127fdfb2fd1d87b3b9e38672a2f0c6e443168feea5  patches/0008-Mark-the-files-modified-by-starfold.patch
+f9892ea79c6d7e23707e1f3afb24fe625dfe362780d07fac9adb1c2ad9e67520  patches/0008-Mark-the-files-modified-by-starfold.patch
 ecbac27e826176ba0c533e6bc7081514afd2d463043b7738c850e4f4bc19dcda  vcpkg-port/allow-clang-cl.patch
 c9913b7c6547003c66c2021533514f492800836238b5ecf148341a5668fa7f99  vcpkg-port/configure.patch
 64240440a0dd23025481d5c25bcbd6c3c7aa1b031cedf6e7a271c084c484f7a0  vcpkg-port/parallel-install.patch
