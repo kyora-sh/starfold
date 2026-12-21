@@ -133,6 +133,30 @@ fn fill_uses_each_panes_own_scroll() {
 }
 
 #[test]
+fn scroll_match_and_agreement_thresholds() {
+    let w = 128;
+    let block = 32 * w;
+    // Each matched block covers two bands. Only the first `agree` share a step.
+    for (bands, matched, agree, found) in [
+        (32, 4, 2, true),
+        (32, 4, 1, false),
+        (33, 4, 2, false),
+        (96, 10, 9, true),
+        (96, 10, 8, false),
+    ] {
+        let old = picture(w, bands * 16);
+        let mut next = old.clone();
+        next.y.fill(0);
+        for i in 0..matched {
+            let step = if i < agree { 1 } else { i + 1 };
+            let src = (i + step) * block;
+            next.y[i * block..(i + 1) * block].copy_from_slice(&old.y[src..src + block]);
+        }
+        assert_eq!(hints(&old, &next).is_some(), found, "{bands} {agree}");
+    }
+}
+
+#[test]
 fn repeated_rows_with_conflicting_steps_are_not_a_scroll() {
     let (w, h) = (256, 384);
     let mut old = picture(w, h);
