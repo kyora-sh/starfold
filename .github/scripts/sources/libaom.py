@@ -31,7 +31,9 @@ for notice in sorted(Path("third_party/libaom").iterdir()):
     upstream = tree / notice.name
     if notice.name.startswith("LICENSE-"):
         upstream = tree / "third_party" / notice.name.removeprefix("LICENSE-") / "LICENSE"
-    if upstream.is_file() and notice.read_bytes() != upstream.read_bytes():
+    if not upstream.is_file():
+        sys.exit(f"missing upstream notice {upstream.relative_to(tree)}")
+    if notice.read_bytes() != upstream.read_bytes():
         notice.write_bytes(upstream.read_bytes())
         u.body.append(f"Updated {notice}")
 

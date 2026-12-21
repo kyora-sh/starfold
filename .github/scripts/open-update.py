@@ -16,6 +16,7 @@ linked = ".github/release/linked-sources.list"
 crate = "crates/starfold-aom-sys"
 x264 = "third_party/x264"
 dav1d = "packages/web/dav1d"
+libs = "bench/arms/libs.sh"
 allowed = {
     "libaom": {"README.md", "THIRD_PARTY.md", "Cargo.lock", "crates/starfold-server/Cargo.toml",
                f"{crate}/aom", f"{crate}/build.rs", f"{crate}/src/lib.rs", f"{crate}/Cargo.toml",
@@ -27,6 +28,7 @@ allowed = {
     "opus": {linked},
     "vcpkg": {pins, linked},
     "dav1d": {f"{dav1d}/build.sh", f"{dav1d}/dav1d.wasm", f"{dav1d}/COPYING-dav1d"},
+    "bench": {libs},
     "tools": {pins},
 }
 
@@ -100,6 +102,14 @@ def validate():
         require(changed, "missing tool pins")
         version = ",".join(f"{key}={value}" for key, value in changed.items())
         subject = "pinned tools"
+    elif source == "bench":
+        pattern = re.compile(rf"^(\t+fetch https://github\.com/\S+\.git )v({semver}) "
+                             r"[0-9a-f]{40} (libvpx|svt|kvazaar)$", re.M)
+        old = Path(libs).read_text()
+        new = subprocess.check_output(["git", "show", ":" + libs]).decode()
+        require(pattern.subn(r"\1\3", old) == pattern.subn(r"\1\3", new), "invalid benchmark pin")
+        version = ",".join(f"{name}={tag}" for _, tag, name in pattern.findall(new))
+        subject = "benchmark libraries"
     elif source == "dav1d":
         build = f"{dav1d}/build.sh"
         tag = field(build, rf"^DAV1D=({semver})$")
@@ -144,6 +154,7 @@ title, version, draft, body = validate()
 repo = os.environ["GITHUB_REPOSITORY"]
 owner = repo.split("/")[0]
 marker = f"<!-- source-update {source} {version} -->"
+text = body + "\n\n" + marker + "\n"
 query = f"repos/{repo}/pulls?state=all&base=main&head={owner}:{branch}&per_page=100"
 pages = json.loads(run("gh", "api", "--paginate", "--slurp", query))
 pulls = [pr for page in pages for pr in page if pr["head"]["repo"]["full_name"] == repo]
@@ -160,18 +171,25 @@ if remote:
 tree = git("write-tree")
 unchanged = remote and changes(remote) == changes("HEAD", tree)
 for pr in pulls:
-    same = marker in (pr["body"] or "")
-    if source not in ("tools", "dav1d"):
+    current = (pr["body"] or "").replace("\r\n", "\n")
+    same = marker in current
+    if source not in ("tools", "dav1d", "bench"):
         same = same or pr["title"] == title
     if same and pr["state"] == "open":
         require(remote and remote == pr["head"]["sha"], "pull request head changed")
-        if unchanged and draft == pr["draft"]:
+        if unchanged and draft == pr["draft"] and text.rstrip("\n") == current.rstrip("\n"):
             dispatch(remote)
             sys.exit()
         break
     if same and not pr["merged_at"]:
         print("Skipping a closed update")
         sys.exit()
+
+if opened and draft != opened["draft"]:
+    if draft:
+        run("gh", "pr", "ready", str(opened["number"]), "--undo")
+    if unchanged and git("rev-parse", remote + "^") != git("rev-parse", "HEAD"):
+        unchanged = False
 
 if unchanged:
     head = remote
@@ -184,12 +202,11 @@ else:
     git("push", "--quiet", f"--force-with-lease={ref}:{remote}", "origin", f"{head}:{ref}")
 
 args = ["--title", title, "--body-file", "-"]
-text = body + "\n\n" + marker + "\n"
 if opened:
     number = str(opened["number"])
     run("gh", "pr", "edit", number, *args, input=text)
-    if draft != opened["draft"]:
-        run("gh", "pr", "ready", number, *(["--undo"] if draft else []))
+    if not draft and opened["draft"]:
+        run("gh", "pr", "ready", number)
 else:
     run("gh", "pr", "create", "--base", "main", "--head", branch, *args,
         *(["--draft"] if draft else []), input=text)

@@ -42,8 +42,9 @@ about = u.api("https://crates.io/api/v1/crates/cargo-about")
 bump("CARGO_ABOUT", "cargo-about", about["crate"]["max_stable_version"], "EmbarkStudios/cargo-about")
 npm = u.api("https://registry.npmjs.org/npm")
 bump("NPM_VERSION", "npm", same_major("NPM_VERSION", npm["versions"]), "npm/cli", "v")
-twine = u.api("https://pypi.org/pypi/twine/json")
-bump("TWINE_VERSION", "twine", twine["info"]["version"], "pypa/twine")
+for name in ("twine", "auditwheel"):
+    release = u.api(f"https://pypi.org/pypi/{name}/json")
+    bump(name.upper() + "_VERSION", name, release["info"]["version"], f"pypa/{name}")
 
 if u.body:
     u.finish("pinned tools")

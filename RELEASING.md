@@ -41,7 +41,8 @@ version, so `starfold-server[client]` never appears without the client it requir
 
 Dependabot opens pull requests for Cargo, uv, Bun and tagged GitHub Actions.
 The Source updates workflow checks libaom, x264, vcpkg (including Windows Opus and libyuv),
-Homebrew Opus, dav1d, wasi-sdk and the tools in `.github/pins.env`.
+Homebrew Opus, dav1d, wasi-sdk, the benchmark libraries (libvpx, SVT-AV1 and Kvazaar)
+and the tools in `.github/pins.env`.
 Run it by hand for one source or all. Allow GitHub Actions to create pull
 requests in the repository settings.
 
@@ -52,7 +53,9 @@ the update branch because `release.yml` filters pushes by path.
 The bot leaves your commits alone. Closing a pull request skips that version.
 
 Bun gets no Dependabot security updates. The weekly audit fails on high or
-critical advisories. Update `GCC_MINGW_BASE` and actions pinned to branches by hand.
+critical advisories. Update `GCC_MINGW_BASE`, actions pinned to branches, the Inter font
+(`packages/web/inter.woff2`) and constants transcribed from vendor headers by hand
+(see `THIRD_PARTY.md` for header versions).
 
 ## Before the first release (once)
 

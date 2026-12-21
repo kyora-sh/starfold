@@ -23,6 +23,15 @@ remote aom https://aomedia.googlesource.com/aom
 remote x264 https://code.videolan.org/videolan/x264.git
 remote ports https://github.com/microsoft/vcpkg.git
 remote dav1d https://github.com/videolan/dav1d.git
+repos=(webmproject/libvpx AOMediaCodec/SVT-AV1 ultravideo/kvazaar)
+for repo in "${repos[@]}"; do
+	lib=${repo##*/}
+	remote "$lib" "https://github.com/$repo.git"
+	git -C "$lib" tag v98.9.0
+	git -C "$lib" commit -q --allow-empty -m "$lib"
+	git -C "$lib" tag -a v98.10.0 -m release
+	git -C "$lib" tag v99.0.0-rc1
+done
 aom=$(git -C aom rev-parse HEAD)
 x264=$(git -C x264 rev-parse HEAD)
 mkdir -p aom/aom aom/third_party/{fastfeat,vector,x86inc}
@@ -44,7 +53,7 @@ cd "$here/../.."
 tar -cf - .github/pins.env .github/release/linked-sources.list .github/workflows/ci.yml \
 	third_party/{libaom,x264} README.md THIRD_PARTY.md CHANGELOG.md docs/content/docs/install/server.mdx \
 	crates/starfold-aom-sys/{build.rs,src/lib.rs,Cargo.toml,patches} crates/starfold-server/Cargo.toml \
-	Cargo.lock packages/web/dav1d | tar -xf - -C "$root/seed"
+	Cargo.lock packages/web/dav1d bench/arms/libs.sh | tar -xf - -C "$root/seed"
 cd "$root/seed"
 sys=crates/starfold-aom-sys
 old=$(sed -n 's/^const COMMIT: .*"\([a-f0-9]*\)";$/\1/p' "$sys/build.rs")
@@ -97,13 +106,16 @@ set -eu
 [ ! -f "$root/offline" ] || exit 22
 case "$*" in *test-token*) echo "token on command line" >&2; exit 1 ;; esac
 config=
+redirect=no
 while [ $# -gt 1 ]; do
+	case $1 in --location | -L* | -[!-]*L*) redirect=yes ;; esac
 	if [ "$1" = --config ]; then [ "$2" = - ]; config=$(cat); shift; fi
 	if [ "$1" = -o ]; then out=$2; shift; fi
 	shift
 done
 case "$RUNNER_TEMP:$1" in
 */run-dav1d:https://api.github.com/* | */run-vcpkg:https://api.github.com/*)
+	[ "$redirect" = no ] || exit 1
 	[ "$config" = 'header = "Authorization: Bearer test-token"' ] || exit 1 ;;
 *) [ -z "$config" ] || exit 1 ;;
 esac
@@ -136,6 +148,7 @@ case $1 in
 */crates/cargo-about) echo '{"crate":{"max_stable_version":"98.3.0"}}' ;;
 */npm) echo '{"versions":{"11.99.0":{},"12.0.0":{},"11.99.1-rc":{}}}' ;;
 */twine/json) echo '{"info":{"version":"98.4.0"}}' ;;
+*/auditwheel/json) echo '{"info":{"version":"98.5.0"}}' ;;
 *) exit 22 ;;
 esac
 CURL
@@ -147,7 +160,8 @@ case "$1 $2" in
 'api --paginate') cat "$root/pulls" ;;
 'pr create' | 'pr edit') cat >"$root/sent"; [ ! -f "$root/interrupt" ] ;;
 'run list') if [ -f "$root/$4" ]; then echo 1; else echo 0; fi ;;
-'workflow run' | 'pr ready') ;;
+'pr ready') if [ "${4:-}" = --undo ]; then git -C "$root/origin" rev-parse update/dav1d >"$root/before-draft"; fi ;;
+'workflow run') ;;
 *) exit 2 ;;
 esac
 GH
@@ -157,6 +171,7 @@ echo '[[]]' >pulls
 checkout() {
 	cd "$root"
 	export RUNNER_TEMP=$root/run-$1
+	export GITHUB_OUTPUT=$RUNNER_TEMP/output
 	mkdir "$RUNNER_TEMP"
 	git clone -q "$root/origin" "$RUNNER_TEMP/work"
 	prepared "$1"
@@ -170,6 +185,7 @@ prepare() {
 	checkout "$1"
 	case $1 in dav1d | vcpkg) export GITHUB_TOKEN=test-token ;; esac
 	"$here/source-update.sh" "$1"
+	grep -qx status=updated "$GITHUB_OUTPUT" || fail "updated output for $1"
 	grep -qx 'false' "$out/draft" || fail "unexpected draft for $1"
 	[ "$(cat "$out/base")" = "$(git rev-parse HEAD)" ] || fail base
 	grep -Eq '^(build|bump|chore|ci|docs|feat|fix|perf|refactor|revert|style|test)(\([^[:space:]()]+\))?!?: [^[:space:]].*$' "$out/title"
@@ -183,6 +199,7 @@ checkout open
 checkout no-update
 touch "$root/current"
 "$here/source-update.sh" opus
+grep -qx status=up-to-date "$GITHUB_OUTPUT" || fail "unchanged output"
 [ ! -e "$out" ] || fail "nothing newer"
 mv "$root/current" "$root/offline"
 if "$here/source-update.sh" opus >log 2>&1 || [ -e "$out" ] || [ -e "$root/calls" ]; then fail network; fi
@@ -190,7 +207,7 @@ mv "$root/offline" "$root/online"
 echo "ok   current and offline"
 
 jobs=()
-for source in libaom x264 vcpkg tools dav1d opus; do
+for source in libaom x264 vcpkg tools bench dav1d opus; do
 	prepare "$source" &
 	jobs+=("$!")
 done
@@ -220,6 +237,12 @@ has --draft "$root/calls"
 has test.patch "$root/sent"
 [ "$(git -C "$root/origin" rev-parse "update/libaom:$sys/aom")" = "$(git -C "$root/aom" rev-parse HEAD)" ]
 echo "ok   prerelease ignored and shifted hunk rejected"
+checkout missing-notice
+git -C "$root/aom" rm -q third_party/vector/LICENSE
+git -C "$root/aom" commit -qm missing
+git -C "$root/aom" tag v98.1.2
+if "$here/source-update.sh" libaom >log 2>&1 || [ -e "$out" ]; then fail "missing notice"; fi
+has "missing upstream notice third_party/vector/LICENSE" log
 
 prepared x264
 has "x264-$new.tar.gz" "$diff"
@@ -250,15 +273,51 @@ has "+libyuv-$(printf '%040d' 2)" "$diff"
 open_pr vcpkg
 prepared tools
 for pin in RUST_TOOLCHAIN=98.0.0 UV_VERSION=98.1.0 BUN_VERSION=98.2.0 NODE_VERSION=24.99.0 \
-	CARGO_ABOUT=98.3.0 NPM_VERSION=11.99.0 TWINE_VERSION=98.4.0; do
+	CARGO_ABOUT=98.3.0 NPM_VERSION=11.99.0 TWINE_VERSION=98.4.0 AUDITWHEEL_VERSION=98.5.0; do
 	has "+$pin" "$diff"
 done
 open_pr tools
+cp "$here/../release/python-platform-wheels.sh" .github/release/
+wheel=.github/release/python-platform-wheels.sh
+env -u AUDITWHEEL_VERSION bash -x "$wheel" 1 . missing . >log 2>&1 || true
+has 'AUDITWHEEL=auditwheel==98.5.0' log
+AUDITWHEEL_VERSION=98.6.0 bash -x "$wheel" 1 . missing . >log 2>&1 || true
+has 'AUDITWHEEL=auditwheel==98.6.0' log
+
+prepared bench
+workflow=$here/../workflows/source-updates.yml
+grep -q 'options: .*bench' "$workflow" || fail "bench option"
+[ "$(grep -c 'source: .*"bench"' "$workflow")" = 2 ] || fail "bench matrices"
+libs=bench/arms/libs.sh
+grep -qx 'chore: benchmark libraries' "$out/title"
+for repo in "${repos[@]}"; do
+	tag=$(awk -v url="https://github.com/$repo.git" '$2 == url { print $3 }' "$root/seed/$libs")
+	has "fetch https://github.com/$repo.git v98.10.0 $(git -C "$root/${repo##*/}" rev-parse HEAD)" "$diff"
+	has "https://github.com/$repo/compare/$tag...v98.10.0" "$out/body"
+done
+open_pr bench
+for edit in 's/v98.10.0/v98.10.0-rc1/' 's/v98.10.0 /v98.10.0 f/' 's/v98.10.0 ./v98.10.0 z/' \
+	's/webmproject/other/' 's/libx265-dev/other/'; do
+	sed -i.bak "$edit" "$libs"
+	git diff HEAD -- "$libs" >"$diff"
+	mv "$libs.bak" "$libs"
+	if open_pr bench >log 2>&1; then fail "accepted $edit"; fi
+	has 'invalid benchmark pin' log
+done
+
 prepared dav1d
 has '+DAV1D=98.2.0' "$diff"
 has '+WASI_SDK=99' "$diff"
+sha() { echo "https://github.com/$1" | sha256sum | cut -d' ' -f1; }
+has "+DAV1D_SHA256=$(sha videolan/dav1d/archive/refs/tags/98.2.0.tar.gz)" "$diff"
+has "+WASI_SDK_SHA256=$(sha WebAssembly/wasi-sdk/releases/download/wasi-sdk-99/wasi-sdk-99.0-x86_64-linux.tar.gz)" "$diff"
 has 'GIT binary patch' "$diff"
 open_pr dav1d
+checkout changed-download
+sed -i.bak 's/^DAV1D=.*/DAV1D=98.2.0/' "$build"
+git commit -qam "same version"
+if "$here/source-update.sh" dav1d >log 2>&1 || [ -e "$out" ]; then fail "changed download"; fi
+has 'dav1d checksum changed without a new version' log
 checkout broken-build
 touch "$root/broken"
 "$here/source-update.sh" dav1d
@@ -277,12 +336,13 @@ PULL
 	open_pr dav1d
 	has "pr edit 8" "$root/calls"
 }
-dav1d_pr true
-if grep -q '^pr ready' "$root/calls"; then fail "draft unchanged"; fi
-has "failed" "$root/sent"
-[ "$(git -C "$root/origin" rev-parse update/dav1d)" != "$head" ] || fail "broken build not pushed"
 dav1d_pr false
 has "pr ready 8 --undo" "$root/calls"
+[ "$(cat "$root/before-draft")" = "$head" ] || fail "pushed before draft"
+has "failed" "$root/sent"
+[ "$(git -C "$root/origin" rev-parse update/dav1d)" != "$head" ] || fail "broken build not pushed"
+dav1d_pr true
+if grep -q '^pr ready' "$root/calls"; then fail "draft unchanged"; fi
 prepared dav1d
 dav1d_pr true
 grep -qx "pr ready 8" "$root/calls" || fail "still draft"
@@ -311,7 +371,7 @@ out=$root/run-opus/update
 pull() {
 	cat >"$root/pulls" <<PULL
 [[{"head":{"repo":{"full_name":"example/project"},"sha":"$head"},"number":9,"title":"chore: Opus 98.0.0",
-"state":"$1","merged_at":null,"draft":false,"body":""}]]
+"state":"$1","merged_at":null,"draft":${2:-false},"body":$(jq -Rs . "$root/sent")}]]
 PULL
 }
 head=$(git rev-parse HEAD)
@@ -348,6 +408,15 @@ touch "$root/release.yml"
 open_pr opus
 [ "$(git -C "$root/origin" rev-parse update/opus)" = "$head" ] || fail "main alone caused a push"
 if grep -Eq '^pr |^workflow ' "$root/calls"; then fail duplicate; fi
+echo "More notes" >>"$out/body"
+open_pr opus
+has "pr edit 9" "$root/calls"
+has "More notes" "$root/sent"
+[ "$(git -C "$root/origin" rev-parse update/opus)" = "$head" ] || fail "body alone caused a push"
+pull open true
+open_pr opus
+has "pr ready 9" "$root/calls"
+[ "$(git -C "$root/origin" rev-parse update/opus^)" = "$(cat "$out/base")" ] || fail "stale parent"
 echo '[[]]' >"$root/pulls"
 for author in "$GIT_AUTHOR_EMAIL" '41898282+github-actions[bot]@users.noreply.github.com'; do
 	human=$(GIT_AUTHOR_EMAIL=$author git commit-tree "HEAD^{tree}" -p HEAD -m human)
