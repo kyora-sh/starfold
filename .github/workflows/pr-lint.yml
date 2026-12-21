@@ -1,9 +1,24 @@
 name: PR Lint
 
+# Checks that the pull request title is a Conventional Commit: type(optional scope)!: subject.
 on:
   pull_request:
     types: [opened, edited, synchronize, reopened]
 
+permissions: {}
+
 jobs:
   prlint:
-    uses: kyora-sh/kyora-workflows/.github/workflows/pr-lint.yml@v1.3
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Lint PR title
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          types='build|bump|chore|ci|docs|feat|fix|perf|refactor|revert|style|test'
+          pattern="^($types)(\([^[:space:]()]+\))?!?: [^[:space:]].*$"
+          if [[ ! $PR_TITLE =~ $pattern || $PR_TITLE == *$'\n'* ]]; then
+            echo "::error::The title must read 'type(optional scope): subject', with one of these types: ${types//|/, }"
+            exit 1
+          fi
