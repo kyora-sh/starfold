@@ -1,6 +1,6 @@
 [package]
 name = "starfold-aom-sys"
-version = "0.1.2+libaom.3.15.3"
+version = "0.1.3+libaom.3.15.3"
 edition = "2021"
 # These bindings and build script are MIT; libaom, built from aom/ and linked statically, is
 # BSD-2-Clause; the libaom source this crate ships also has third_party/ code under BSD-3-Clause
