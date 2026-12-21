@@ -137,6 +137,8 @@ fn make(now: SystemTime) -> io::Result<(quinn::ServerConfig, Cert)> {
     let der = cert.der().clone();
     let sha256 = hex(ring::digest::digest(&ring::digest::SHA256, &der).as_ref());
     let key = rustls::pki_types::PrivatePkcs8KeyDer::from(key.serialize_der());
+    // keep ring as the provider despite its lack of post-quantum support
+    #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let mut tls = rustls::ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
@@ -720,6 +722,8 @@ pub mod receiver {
         alpn: &[u8],
         streams: u32,
     ) -> io::Result<(quinn::Endpoint, quinn::Connection)> {
+        // keep ring as the provider despite its lack of post-quantum support
+        #[allow(deprecated)]
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let mut tls = rustls::ClientConfig::builder_with_provider(provider.clone())
             .with_protocol_versions(&[&rustls::version::TLS13])
