@@ -12,8 +12,8 @@ cd "$work"
 DAV1D=1.5.5
 DAV1D_COMMIT=6c7bee685677fd997a431302be4fea8ea4017606
 DAV1D_SHA256=725d0ebe5bd19316aaaeee84a170b0f6f3930fc7cf53fa0c5bbe3c86ba1c2b15
-WASI_SDK=35
-WASI_SDK_SHA256=92848e3c1e3ba924d88489232ab916af7e7ff143ae9dd5f0e437ee0ba4e88d72
+WASI_SDK=34
+WASI_SDK_SHA256=b761e3a0721dbae9c09a0059e5fdb2bf917d1b4a8a7b430fb3b5aafb0984b2c4
 
 fetch() {
 	[ -f "$1" ] || curl -fsSL --retry 5 --retry-all-errors -o "$1" "$2"
