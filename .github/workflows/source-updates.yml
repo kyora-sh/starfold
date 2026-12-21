@@ -56,11 +56,12 @@ jobs:
         id: update
         env:
           SOURCE: ${{ matrix.source }}
+          GITHUB_TOKEN: ${{ github.token }}
         run: .github/scripts/source-update.sh "$SOURCE"
       - uses: actions/upload-artifact@v4
         if: steps.update.outputs.status == 'updated'
         with:
-          name: update-${{ matrix.source }}
+          name: update-${{ matrix.source }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/update
           if-no-files-found: error
           retention-days: 7
@@ -85,14 +86,14 @@ jobs:
           fetch-depth: 0
       - uses: actions/download-artifact@v4
         with:
-          pattern: update-${{ matrix.source }}
+          pattern: update-${{ matrix.source }}-*
           path: ${{ runner.temp }}/updates
       - name: Open or update the pull request
         env:
           SOURCE: ${{ matrix.source }}
           GH_TOKEN: ${{ github.token }}
         run: |
-          artifact="$RUNNER_TEMP/updates/update-$SOURCE"
-          if [ -d "$artifact" ]; then
+          artifact=$(find "$RUNNER_TEMP" -path "*/updates/update-$SOURCE-*" -prune | sort -V | tail -1)
+          if [ -n "$artifact" ]; then
             python3 -I .github/scripts/open-update.py "$SOURCE" "$artifact"
           fi

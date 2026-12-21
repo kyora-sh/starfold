@@ -27,6 +27,14 @@ headers = u.run("git", "diff", "--name-only", "--no-renames", span, "--", "aom/*
 u.body.append("Check layout.c and the bindings in src if public headers changed.\n"
               "Changed headers\n" + ("\n".join(map(u.clean, headers.splitlines()))[:6000] or "None"))
 
+for notice in sorted(Path("third_party/libaom").iterdir()):
+    upstream = tree / notice.name
+    if notice.name.startswith("LICENSE-"):
+        upstream = tree / "third_party" / notice.name.removeprefix("LICENSE-") / "LICENSE"
+    if upstream.is_file() and notice.read_bytes() != upstream.read_bytes():
+        notice.write_bytes(upstream.read_bytes())
+        u.body.append(f"Updated {notice}")
+
 major, minor, patch = u.number(base)
 bump = f"{major}.{minor}.{patch + 1}"
 for path in [manifest, "Cargo.lock"]:

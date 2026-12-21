@@ -20,6 +20,8 @@ if old == sha:
     sys.exit()
 u.run("git", "merge-base", "--is-ancestor", old, sha, cwd=tree)
 count = u.run("git", "rev-list", "--count", "HEAD", cwd=tree)
+if int(count) <= int(rev[1:]):
+    sys.exit("x264 revision did not increase")
 new = "r" + count
 u.change("x264", rev, new, f"{url}/-/compare/{old}...{sha}")
 u.scan(u.run("git", "log", "--format=%s", f"{old}..{sha}", cwd=tree))
@@ -74,4 +76,15 @@ if failure:
     if not patches:
         sys.exit("x264 check failed before applying patches")
     failure = patches[-1], failure[1]
+else:
+    overlay = u.work / "port"
+    u.run(build, "--vcpkg-port", overlay)
+    version = overlay / "version.diff.in"
+    version.write_text(version.read_text().replace("@revision@", count).replace("@short_ref@", sha[:7]))
+    patches = u.match(r"^\s*PATCHES\s+([^)]+)\)", port.read_text()).split()
+    patches[0] = version.name
+    for name in patches:
+        failure = u.rebuild(name, "git", "-C", tree, "apply", overlay / name)
+        if failure:
+            break
 u.finish(f"x264 {new}", failure)

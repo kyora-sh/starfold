@@ -8,7 +8,7 @@ export root TMPDIR=$root PATH="$root/bin:$PATH" GITHUB_REPOSITORY=example/projec
 export GIT_CONFIG_GLOBAL=$root/config GIT_CONFIG_NOSYSTEM=1 GIT_ALLOW_PROTOCOL=file
 export GIT_AUTHOR_NAME=test GIT_AUTHOR_EMAIL=test@example.com
 export GIT_COMMITTER_NAME=test GIT_COMMITTER_EMAIL=test@example.com
-unset GITHUB_OUTPUT
+unset GITHUB_OUTPUT GITHUB_TOKEN
 mkdir "$root/bin"
 cd "$root"
 fail() { echo "FAIL $*" >&2; exit 1; }
@@ -25,15 +25,16 @@ remote ports https://github.com/microsoft/vcpkg.git
 remote dav1d https://github.com/videolan/dav1d.git
 aom=$(git -C aom rev-parse HEAD)
 x264=$(git -C x264 rev-parse HEAD)
-mkdir aom/aom
+mkdir -p aom/aom aom/third_party/{fastfeat,vector,x86inc}
+for notice in aom/{LICENSE,PATENTS} aom/third_party/{fastfeat,vector,x86inc}/LICENSE; do
+	echo "new $notice" >"$notice"
+done
 echo old >aom/aom/new.h
 git -C aom add .
 # shellcheck disable=SC2016
 git -C aom commit -qm 'CVE-2030-1234 fixes @name #123 `bad` $(touch injected)'
 git -C aom tag -a v98.1.0 -m release
 git -C aom tag v99.0.0-rc1
-git -C x264 commit -q --allow-empty -m CVE-2030-1234
-new=$(git -C x264 rev-parse HEAD)
 git -C ports tag 2099.01.01
 git -C dav1d tag 98.2.0
 git -C dav1d tag 99.0.0-rc1
@@ -41,7 +42,7 @@ git -C dav1d tag 99.0.0-rc1
 mkdir seed
 cd "$here/../.."
 tar -cf - .github/pins.env .github/release/linked-sources.list .github/workflows/ci.yml \
-	third_party/x264 README.md THIRD_PARTY.md CHANGELOG.md docs/content/docs/install/server.mdx \
+	third_party/{libaom,x264} README.md THIRD_PARTY.md CHANGELOG.md docs/content/docs/install/server.mdx \
 	crates/starfold-aom-sys/{build.rs,src/lib.rs,Cargo.toml,patches} crates/starfold-server/Cargo.toml \
 	Cargo.lock packages/web/dav1d | tar -xf - -C "$root/seed"
 cd "$root/seed"
@@ -57,17 +58,25 @@ cat >"$sys/patches/test.patch" <<'PATCH'
 PATCH
 find "$sys/patches" -name '0*.patch' -delete
 old=$(sed -n 's/^X264_COMMIT=//p' .github/pins.env)
+rev=$(sed -n 's/^X264_REV=r//p' .github/pins.env)
+sed -i.bak "s/r$rev/r1/g; s/$rev /1 /g; s/\.$rev\"/.1\"/" .github/pins.env third_party/x264/{README.md,build.sh,vcpkg-port/vcpkg.json} \
+	README.md THIRD_PARTY.md CHANGELOG.md docs/content/docs/install/server.mdx
 short=$(echo "$old" | cut -c1-7)
 sed -i.bak "s/$old/$x264/g; s/$short/$(echo "$x264" | cut -c1-7)/g" \
 	.github/pins.env third_party/x264/{README.md,build.sh,vcpkg-port/portfile.cmake}
 mv "third_party/x264/x264-$old.tar.gz" "third_party/x264/x264-$x264.tar.gz"
 tar -xzf "third_party/x264/x264-$x264.tar.gz" -C "$root"
+cp -R "$root/x264-$old/." "$root/x264/"
+git -C "$root/x264" add .
+git -C "$root/x264" commit -qm CVE-2030-1234
+new=$(git -C "$root/x264" rev-parse HEAD)
 mv "$root/x264-$old" "$root/x264-$new"
 tar -czf "$root/source.tar.gz" -C "$root" "x264-$new"
 find . -name '*.bak' -delete
 build=packages/web/dav1d/build.sh
 sed -i.bak '/^fetch()/,$d' "$build"
 cat >>"$build" <<'BUILD'
+if env | grep -q test-token; then echo "token in rebuild"; exit 1; fi
 test -s "$1/dav1d.tar.gz" && test -s "$1/wasi-sdk.tar.gz"
 if [ -f "$root/broken" ]; then
 	echo 'failed @user #42 fixes `cmd` $(touch injected)'
@@ -86,10 +95,18 @@ cat >bin/curl <<'CURL'
 #!/usr/bin/env bash
 set -eu
 [ ! -f "$root/offline" ] || exit 22
+case "$*" in *test-token*) echo "token on command line" >&2; exit 1 ;; esac
+config=
 while [ $# -gt 1 ]; do
+	if [ "$1" = --config ]; then [ "$2" = - ]; config=$(cat); shift; fi
 	if [ "$1" = -o ]; then out=$2; shift; fi
 	shift
 done
+case "$RUNNER_TEMP:$1" in
+*/run-dav1d:https://api.github.com/* | */run-vcpkg:https://api.github.com/*)
+	[ "$config" = 'header = "Authorization: Bearer test-token"' ] || exit 1 ;;
+*) [ -z "$config" ] || exit 1 ;;
+esac
 case $1 in
 */libyuv/+log/*) echo ")]}'"; echo '{"log":[{"message":"CVE-2030-4567"}]}' ;;
 */compare/*) echo '{"total_commits":1,"commits":[{"commit":{"message":"CVE-2030-1234 fixes #1 @name `cmd` $(touch injected)"}}]}' ;;
@@ -128,29 +145,33 @@ set -eu
 echo "$*" >>"$root/calls"
 case "$1 $2" in
 'api --paginate') cat "$root/pulls" ;;
-'pr create' | 'pr edit') cat >"$root/sent" ;;
-'run list') cat "$root/runs" ;;
+'pr create' | 'pr edit') cat >"$root/sent"; [ ! -f "$root/interrupt" ] ;;
+'run list') if [ -f "$root/$4" ]; then echo 1; else echo 0; fi ;;
 'workflow run' | 'pr ready') ;;
 *) exit 2 ;;
 esac
 GH
 chmod +x bin/*
 echo '[[]]' >pulls
-echo 0 >runs
 
 checkout() {
 	cd "$root"
 	export RUNNER_TEMP=$root/run-$1
 	mkdir "$RUNNER_TEMP"
 	git clone -q "$root/origin" "$RUNNER_TEMP/work"
-	cd "$RUNNER_TEMP/work"
-	out=$RUNNER_TEMP/update
+	prepared "$1"
+}
+prepared() {
+	cd "$root/run-$1/work"
+	out=$root/run-$1/update
 	diff=$out/update.diff
 }
 prepare() {
 	checkout "$1"
+	case $1 in dav1d | vcpkg) export GITHUB_TOKEN=test-token ;; esac
 	"$here/source-update.sh" "$1"
-	grep -qx 'false' "$out/draft"
+	grep -qx 'false' "$out/draft" || fail "unexpected draft for $1"
+	[ "$(cat "$out/base")" = "$(git rev-parse HEAD)" ] || fail base
 	grep -Eq '^(build|bump|chore|ci|docs|feat|fix|perf|refactor|revert|style|test)(\([^[:space:]()]+\))?!?: [^[:space:]].*$' "$out/title"
 	has CVE-2030-1234 "$out/body"
 	if [ -e injected ] || grep -Eq '[@#`$]|fixes' "$out/body"; then fail "unsafe text"; fi
@@ -168,11 +189,24 @@ if "$here/source-update.sh" opus >log 2>&1 || [ -e "$out" ] || [ -e "$root/calls
 mv "$root/offline" "$root/online"
 echo "ok   current and offline"
 
-prepare libaom
+jobs=()
+for source in libaom x264 vcpkg tools dav1d opus; do
+	prepare "$source" &
+	jobs+=("$!")
+done
+failed=0
+for job in "${jobs[@]}"; do wait "$job" || failed=1; done
+[ "$failed" = 0 ] || fail prepare
+
+prepared libaom
 has "Subproject commit $(git -C "$root/aom" rev-parse HEAD)" "$diff"
 has '+version = "' "$diff"
 has '+libaom.98.1.0' "$diff"
 has 'aom/new.h' "$out/body"
+for notice in third_party/libaom/*; do
+	has "Updated $notice" "$out/body"
+	has "+$(cat "$notice")" "$diff"
+done
 checkout shifted
 echo extra >"$root/aom/aom/new.h"
 echo old >>"$root/aom/aom/new.h"
@@ -187,34 +221,40 @@ has test.patch "$root/sent"
 [ "$(git -C "$root/origin" rev-parse "update/libaom:$sys/aom")" = "$(git -C "$root/aom" rev-parse HEAD)" ]
 echo "ok   prerelease ignored and shifted hunk rejected"
 
-prepare x264
+prepared x264
 has "x264-$new.tar.gz" "$diff"
 has '+X264_REV=r2' "$diff"
 has "Debian unstable unavailable" "$out/body"
 (cd third_party/x264 && sha256sum -c SHA256SUMS && sha512sum -c SHA512SUMS) >/dev/null
 open_pr x264
 git -C "$root/origin" cat-file -e "update/x264:third_party/x264/x264-$new.tar.gz"
-checkout broken-x264
-patch=$(basename third_party/x264/patches/0001-*)
-echo "not a patch" >"third_party/x264/patches/$patch"
-git commit -qam broken
-"$here/source-update.sh" x264
-grep -qx true "$out/draft"
-has "$patch" "$out/body"
+checkout stale-x264
+sed -i.bak 's/^X264_REV=r1$/X264_REV=r2/' .github/pins.env
+git commit -qam stale
+if "$here/source-update.sh" x264 >log 2>&1; then fail revision; fi
+has 'revision did not increase' log
+for patch in third_party/x264/{patches/0001-*,vcpkg-port/configure.patch,vcpkg-port/version.diff.in}; do
+	checkout "broken-${patch##*/}"
+	echo "not a patch" >"$patch"
+	git commit -qam broken
+	"$here/source-update.sh" x264
+	grep -qx true "$out/draft" || fail "${patch##*/} did not give a draft"
+	has "${patch##*/}" "$out/body"
+done
 
-prepare vcpkg
+prepared vcpkg
 has CVE-2030-4567 "$out/body"
 has "+VCPKG_COMMIT=$(git -C "$root/ports" rev-parse HEAD)" "$diff"
 has '+opus-98.0.0-vcpkg.tar.gz' "$diff"
 has "+libyuv-$(printf '%040d' 2)" "$diff"
 open_pr vcpkg
-prepare tools
+prepared tools
 for pin in RUST_TOOLCHAIN=98.0.0 UV_VERSION=98.1.0 BUN_VERSION=98.2.0 NODE_VERSION=24.99.0 \
 	CARGO_ABOUT=98.3.0 NPM_VERSION=11.99.0 TWINE_VERSION=98.4.0; do
 	has "+$pin" "$diff"
 done
 open_pr tools
-prepare dav1d
+prepared dav1d
 has '+DAV1D=98.2.0' "$diff"
 has '+WASI_SDK=99' "$diff"
 has 'GIT binary patch' "$diff"
@@ -227,13 +267,31 @@ has 'dav1d build.sh' "$out/body"
 has 'failed' "$out/body"
 if grep -Eq '[@#`$]|fixes' "$out/body"; then fail "unsafe draft"; fi
 
-echo '[[{"head":{"repo":{"full_name":"example/project"}},"number":8,"title":"chore: dav1d 97.0.0","state":"open","body":"","draft":false}]]' >"$root/pulls"
-open_pr dav1d
-has "pr edit 8" "$root/calls"
-has "pr ready 8 --undo" "$root/calls"
+dav1d_pr() {
+	head=$(git -C "$root/origin" rev-parse update/dav1d)
+	cat >"$root/pulls" <<PULL
+[[{"head":{"repo":{"full_name":"example/project"},"sha":"$head"},"number":8,"title":"chore: dav1d 98.2.0",
+"state":"open","body":"<!-- source-update dav1d 98.2.0-99 -->","draft":$1}]]
+PULL
+	: >"$root/calls"
+	open_pr dav1d
+	has "pr edit 8" "$root/calls"
+}
+dav1d_pr true
+if grep -q '^pr ready' "$root/calls"; then fail "draft unchanged"; fi
 has "failed" "$root/sent"
+[ "$(git -C "$root/origin" rev-parse update/dav1d)" != "$head" ] || fail "broken build not pushed"
+dav1d_pr false
+has "pr ready 8 --undo" "$root/calls"
+prepared dav1d
+dav1d_pr true
+grep -qx "pr ready 8" "$root/calls" || fail "still draft"
+if grep -q 'failed' "$root/sent"; then fail "stale body"; fi
+git -C "$root/origin" show update/dav1d:packages/web/dav1d/dav1d.wasm | cmp - packages/web/dav1d/dav1d.wasm
+dav1d_pr true
+grep -qx "pr ready 8" "$root/calls" || fail "still draft"
 : >"$root/calls"
-prepare opus
+prepared opus
 has '+opus-98.0.0.tar.gz' "$diff"
 echo bad >>.github/workflows/ci.yml
 git diff .github/workflows/ci.yml >>"$diff"
@@ -244,32 +302,59 @@ echo 'chore: Opus 1.2.3' >"$out/title"
 if open_pr opus >log 2>&1; then fail "mismatched title"; fi
 has 'title does not match' log
 echo 'chore: Opus 98.0.0' >"$out/title"
+git -C "$root/aom" rev-parse HEAD >"$out/base"
+if open_pr opus >log 2>&1; then fail "stale base"; fi
+has 'main moved' log
+git rev-parse HEAD >"$out/base"
 checkout publisher
 out=$root/run-opus/update
 pull() {
-	echo "[[{\"head\":{\"repo\":{\"full_name\":\"example/project\"},\"sha\":\"$head\"},\"title\":\"chore: Opus 98.0.0\",\"state\":\"$1\",\"merged_at\":null,\"body\":\"\"}]]" >"$root/pulls"
+	cat >"$root/pulls" <<PULL
+[[{"head":{"repo":{"full_name":"example/project"},"sha":"$head"},"number":9,"title":"chore: Opus 98.0.0",
+"state":"$1","merged_at":null,"draft":false,"body":""}]]
+PULL
 }
 head=$(git rev-parse HEAD)
 pull closed
 open_pr opus
 if git -C "$root/origin" rev-parse --verify -q update/opus; then fail closed; fi
 echo '[[]]' >"$root/pulls"
+touch "$root/interrupt"
+if open_pr opus >log 2>&1; then fail "interrupted create"; fi
+head=$(git -C "$root/origin" rev-parse update/opus)
+mv "$root/interrupt" "$root/resume"
+: >"$root/calls"
 open_pr opus
+[ "$(git -C "$root/origin" rev-parse update/opus)" = "$head" ] || fail "duplicate push"
 has 'pr create --base main --head update/opus' "$root/calls"
 has 'workflow run ci.yml --ref update/opus' "$root/calls"
 has 'workflow run release.yml --ref update/opus -f dry_run=true' "$root/calls"
 has CVE-2030-1234 "$root/sent"
-head=$(git -C "$root/origin" rev-parse update/opus)
 pull open
-echo 1 >"$root/runs"
+touch "$root/ci.yml"
 : >"$root/calls"
 open_pr opus
+has 'workflow run release.yml --ref update/opus -f dry_run=true' "$root/calls"
+if grep -Eq '^pr |^workflow run ci.yml' "$root/calls"; then fail "extra dispatch"; fi
+touch "$root/release.yml"
+(
+	cd "$root/run-open/work"
+	git read-tree HEAD
+	echo unrelated >>README.md
+	git commit -qam unrelated
+	git rev-parse HEAD >"$out/base"
+)
+: >"$root/calls"
+open_pr opus
+[ "$(git -C "$root/origin" rev-parse update/opus)" = "$head" ] || fail "main alone caused a push"
 if grep -Eq '^pr |^workflow ' "$root/calls"; then fail duplicate; fi
-human=$(git commit-tree "HEAD^{tree}" -p HEAD -m human)
-git push -q -f origin "$human:refs/heads/update/opus"
 echo '[[]]' >"$root/pulls"
-open_pr opus >log
-has 'human commits' log
-[ "$(git -C "$root/origin" rev-parse update/opus)" = "$human" ] || fail human
+for author in "$GIT_AUTHOR_EMAIL" '41898282+github-actions[bot]@users.noreply.github.com'; do
+	human=$(GIT_AUTHOR_EMAIL=$author git commit-tree "HEAD^{tree}" -p HEAD -m human)
+	git push -q -f origin "$human:refs/heads/update/opus"
+	open_pr opus >log
+	has 'human commits' log
+	[ "$(git -C "$root/origin" rev-parse update/opus)" = "$human" ] || fail human
+done
 [ "$(git -C "$root/origin" rev-parse main)" = "$(git -C "$root/seed" rev-parse HEAD)" ] || fail main
 echo "all passed"

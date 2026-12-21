@@ -5,6 +5,7 @@ import re
 import subprocess
 import sys
 
+token = sys.stdin.readline().strip()
 work = Path(sys.argv[1]).resolve()
 pins = Path(".github/pins.env")
 linked = Path(".github/release/linked-sources.list")
@@ -15,13 +16,17 @@ body = []
 cves = set()
 
 
-def run(*args, cwd=None):
-    return subprocess.check_output(args, cwd=cwd).decode(errors="replace").strip()
+def run(*args, cwd=None, input=None):
+    return subprocess.check_output(args, cwd=cwd, input=input).decode(errors="replace").strip()
 
 
 def get(url):
-    return run("curl", "-fsSL", "--retry", "3", "--max-time", "120",
-               "--user-agent", "starfold-source-updates", url)
+    options, config = ["-L"], None
+    if token and url.startswith("https://api.github.com/"):
+        options = ["-q", "--config", "-"]
+        config = f'header = "Authorization: Bearer {token}"\n'.encode()
+    return run("curl", *options, "-fsS", "--retry", "3", "--max-time", "120",
+               "--user-agent", "starfold-source-updates", url, input=config)
 
 
 def api(url):

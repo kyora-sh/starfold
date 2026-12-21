@@ -18,7 +18,9 @@ x264 = "third_party/x264"
 dav1d = "packages/web/dav1d"
 allowed = {
     "libaom": {"README.md", "THIRD_PARTY.md", "Cargo.lock", "crates/starfold-server/Cargo.toml",
-               f"{crate}/aom", f"{crate}/build.rs", f"{crate}/src/lib.rs", f"{crate}/Cargo.toml"},
+               f"{crate}/aom", f"{crate}/build.rs", f"{crate}/src/lib.rs", f"{crate}/Cargo.toml",
+               "third_party/libaom/LICENSE", "third_party/libaom/PATENTS", "third_party/libaom/LICENSE-fastfeat",
+               "third_party/libaom/LICENSE-vector", "third_party/libaom/LICENSE-x86inc"},
     "x264": {pins, "CHANGELOG.md", "README.md", "THIRD_PARTY.md", "docs/content/docs/install/server.mdx",
              f"{x264}/build.sh", f"{x264}/README.md", f"{x264}/SHA256SUMS", f"{x264}/SHA512SUMS",
              f"{x264}/vcpkg-port/portfile.cmake", f"{x264}/vcpkg-port/vcpkg.json"},
@@ -51,6 +53,9 @@ def read(name, limit=256):
 
 def validate():
     require(source in allowed and read("status") == "updated", "invalid source or status")
+    base = read("base")
+    require(re.fullmatch(r"[0-9a-f]{40}", base) and base == git("rev-parse", "HEAD"),
+            "main moved since preparation. Repeat the run.")
     title, draft = read("title"), read("draft")
     require(draft in ("true", "false"), "invalid draft flag")
     body = read("body", 30000)
@@ -122,6 +127,10 @@ def validate():
     return title, version, draft == "true", body
 
 
+def changes(*revs):
+    return git("diff-tree", "-r", "-z", "--no-renames", "--no-commit-id", *revs)
+
+
 def dispatch(head):
     for workflow in ("ci.yml", "release.yml"):
         runs = run("gh", "run", "list", "--workflow", workflow, "--commit", head,
@@ -148,20 +157,23 @@ if remote:
         print(f"::warning::{branch} has human commits. Leaving it alone.")
         sys.exit()
 
+tree = git("write-tree")
+unchanged = remote and changes(remote) == changes("HEAD", tree)
 for pr in pulls:
     same = marker in (pr["body"] or "")
     if source not in ("tools", "dav1d"):
         same = same or pr["title"] == title
     if same and pr["state"] == "open":
         require(remote and remote == pr["head"]["sha"], "pull request head changed")
-        dispatch(remote)
-        sys.exit()
+        if unchanged and draft == pr["draft"]:
+            dispatch(remote)
+            sys.exit()
+        break
     if same and not pr["merged_at"]:
         print("Skipping a closed update")
         sys.exit()
 
-tree = git("write-tree")
-if remote and git("rev-parse", f"{remote}^{{tree}}") == tree:
+if unchanged:
     head = remote
 else:
     env = os.environ.copy()

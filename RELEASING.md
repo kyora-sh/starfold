@@ -47,6 +47,8 @@ requests in the repository settings.
 
 Read the upstream notes and wait for CI and the release dry run before merging.
 For a draft, rebase the named patch or fix the failed build and rerun the checks.
+After pushing a fix, you may need to start CI and Release (dry run) by hand on
+the update branch because `release.yml` filters pushes by path.
 The bot leaves your commits alone. Closing a pull request skips that version.
 
 Bun gets no Dependabot security updates. The weekly audit fails on high or
