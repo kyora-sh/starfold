@@ -562,6 +562,57 @@ mod scroll_streams {
     }
 
     #[test]
+    fn scroll_hint_limit_counts_only_visible_pixels() {
+        let (w, h) = (192, 634);
+        let mut key = Picture::new(w, h);
+        key.y.fill(32);
+        for y in 0..32 {
+            key.y[y * w + 64..y * w + 80].fill(160 + y as u8);
+        }
+        // Unique detail beyond the 512-row search, with row 57 repeated for edge padding.
+        for y in 48..64 {
+            let mut seed = y.min(57) as u32;
+            for x in 176..192 {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                key.y[y * w + x] = 80 + (seed >> 25) as u8;
+            }
+        }
+
+        let stream = |hints, error: u8| {
+            let mut enc = Aom::new(&config(Backend::Libaom, w as u32, h as u32, 0)).unwrap();
+            enc.scroll_hints(hints, false);
+            assert!(encode_one(&mut enc, &key, 0, true)[0].keyframe);
+            let last = enc.reconstruction().unwrap();
+            let mut p = key.clone();
+            // 24 rows vote for -576. Blank every fourth row to put both voting cells
+            // over either limit. The two superblocks get only 2 and 1 of 16 votes.
+            p.y.copy_within(..32 * w, 576 * w);
+            for y in (576..608).step_by(4) {
+                p.y[y * w + 64..y * w + 80].fill(32);
+            }
+            for y in 624..h {
+                for x in 176..192 {
+                    p.y[y * w + x] = last[(y - 576) * w + x] + error;
+                }
+            }
+            let mut map = unchanged(&key.y, &p);
+            let opts = EncodeOptions {
+                pts_ms: 33,
+                static_mbs: Some(&mut map),
+                ..Default::default()
+            };
+            let mut aus = enc.encode(&p.view(), opts).unwrap();
+            assert_eq!(enc.last_scroll, hints.then_some(-576));
+            let frame = aus.pop().unwrap();
+            assert!(!frame.keyframe);
+            frame.data
+        };
+        // 16x10 visible: 320 < 480 < 512. The control costs only 160.
+        assert!(stream(true, 3) == stream(false, 3));
+        assert!(stream(true, 1) != stream(false, 1));
+    }
+
+    #[test]
     fn no_scroll_is_byte_identical() {
         for kind in ["typing", "noise", "still"] {
             let stream = |hints| {
