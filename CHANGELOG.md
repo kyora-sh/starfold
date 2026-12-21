@@ -8,6 +8,7 @@
 - With `--enable-resize`, two browser windows of different sizes no longer resize the desktop back and forth. A resize sent just before a disconnect can no longer reach the next connection
 - With `--enable-resize`, the server no longer drops a request for the size the desktop had when a restart of the capture began
 - The Python client's source archive on PyPI uses POSIX (pax) tar headers. PyPI is going to require them and warned about 0.5.0's GNU-style ones
+- x264 with `--crf` below 1 no longer switches silently to lossless coding in a profile browsers don't decode. The encoder refuses to open with a message, and the automatic choice falls back to another encoder
 
 ### Features
 
