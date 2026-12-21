@@ -365,6 +365,18 @@ impl Aom {
         std::mem::replace(&mut self.duration, ms)
     }
 
+    /// Change only the configuration to be restored. libaom rejects a maximum above 63.
+    #[cfg(test)]
+    pub(super) fn set_restore_max(&mut self, q: u32) {
+        self.cfg.rc_max_quantizer = q;
+    }
+
+    #[cfg(test)]
+    pub(super) fn applied_max(&self) -> u32 {
+        // libaom points config.enc at its own copy on initialization.
+        unsafe { (*self.ctx.config.enc).rc_max_quantizer }
+    }
+
     /// What the last frame handed to libaom did with the stored screens.
     #[cfg(test)]
     pub(crate) fn last_screen(&self) -> Screen {

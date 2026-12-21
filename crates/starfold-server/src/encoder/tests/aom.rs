@@ -23,20 +23,23 @@ struct Stream {
 
 impl Stream {
     fn new(kbps: u32) -> Self {
+        let mut s = Self::open(W, H, kbps, 1);
+        assert!(s.frame(None) > 0);
+        s
+    }
+
+    fn open(w: usize, h: usize, kbps: u32, threads: u32) -> Self {
         let cfg = EncoderConfig {
-            codec: Codec::Av1,
-            preset: String::new(),
-            ..config(Backend::Libaom, W as u32, H as u32, kbps)
+            threads,
+            ..config(Backend::Libaom, w as u32, h as u32, kbps)
         };
-        let mut s = Stream {
+        Stream {
             enc: Aom::new(&cfg).unwrap(),
-            pic: Picture::new(W, H),
+            pic: Picture::new(w, h),
             pts: 0,
             interval_ms: 33,
             scrolled: 0,
-        };
-        assert!(s.frame(None) > 0);
-        s
+        }
     }
 
     fn frame(&mut self, refine: Option<Refine>) -> usize {
@@ -371,7 +374,13 @@ fn a_refinement_after_a_partial_return_stays_within_budget() {
     still[..W / 16].fill(0);
     s.interval_ms = 2250;
     s.encode(None, false, Some(&mut still));
-    assert_eq!(s.enc.last_plan.golden, Some(s.enc.last_plan.refresh));
+    let plan = s.enc.last_plan;
+    assert_ne!(plan.current, plan.refresh);
+    assert_eq!(plan.golden, None);
+    check_refinement_budget(&mut s);
+}
+
+fn check_refinement_budget(s: &mut Stream) {
     let budget = 15_000;
     let bytes = s.frame(Some(Refine {
         max_bytes: Some(budget),
@@ -379,6 +388,53 @@ fn a_refinement_after_a_partial_return_stays_within_budget() {
     }));
     eprintln!("refinement after partial return: {bytes} of {budget} bytes");
     assert!((1..=budget).contains(&bytes), "{bytes} bytes");
+}
+
+fn small_return(patches: bool, keep: bool) -> (Stream, usize) {
+    let (w, h) = (960, 576);
+    let mut s = Stream::open(w, h, if patches { 1500 } else { 2000 }, 4);
+    s.enc.stored_screens(keep);
+    s.pic.video(0);
+    s.frame(None);
+    let mut still = vec![1; w * h / 256];
+    for y in [0, 192, 384] {
+        for x in (0..w).step_by(if patches { 64 } else { 16 }) {
+            s.pic.texture(1 << 29, x, y, x + 16, y + 16, 3);
+            still[y / 16 * (w / 16) + x / 16] = 0;
+        }
+    }
+    s.interval_ms = 250;
+    s.frame(None);
+    assert!(s.frame(Some(FINE)) > 0);
+    s.pic.video(0);
+    if !patches {
+        for y in [192, 384] {
+            s.pic.texture(3 << 29, 0, y, w, y + 16, 9);
+        }
+    }
+    s.interval_ms = 2250;
+    let (bytes, key) = s.encode(None, false, Some(&mut still));
+    assert!(bytes > 0 && !key);
+    (s, bytes)
+}
+
+#[test]
+fn small_bands_preserve_the_sharpened_rows() {
+    let (mut plain, baseline) = small_return(false, false);
+    let (mut kept, bytes) = small_return(false, true);
+    assert!(bytes * 100 <= baseline * 102, "{bytes} vs {baseline} bytes");
+    let a = plain.enc.reconstruction().unwrap();
+    let b = kept.enc.reconstruction().unwrap();
+    for y in [0, 192, 384] {
+        let rows = (y + 16) * kept.pic.w..(y + 64) * kept.pic.w;
+        assert!(a[rows.clone()] == b[rows], "band at {y}");
+    }
+}
+
+#[test]
+fn small_patches_keep_refinement_within_budget() {
+    let (mut s, _) = small_return(true, true);
+    check_refinement_budget(&mut s);
 }
 
 /// Frames now come a third as often: CBR's target is the bitrate times the frame interval,
@@ -904,6 +960,29 @@ fn six_settled_pages_return_exactly() {
         slots[i] = s.settle(&p);
     }
     s.check();
+}
+
+#[test]
+fn a_rejected_ceiling_restore_retries_before_encoding() {
+    let mut s = Stream::new(500);
+    let a = s.pic.clone();
+    s.pic = page(2, 0);
+    s.frame(None);
+    s.enc.set_restore_max(64);
+    for _ in 0..2 {
+        let err = s
+            .enc
+            .encode(&a.view(), EncodeOptions::default())
+            .err()
+            .unwrap();
+        assert!(err.0.contains("quantizer restore"), "{err}");
+        // A rejected retry must leave the capped return as the last frame sent to libaom.
+        assert!(s.enc.last_plan.cap);
+        assert_eq!(s.enc.applied_max(), 50);
+    }
+    s.enc.set_restore_max(63);
+    assert!(s.encode(None, false, None).1);
+    assert_eq!(s.enc.applied_max(), 63);
 }
 
 #[test]

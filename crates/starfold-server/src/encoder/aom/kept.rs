@@ -7,6 +7,8 @@ const MIN_CHANGE_PERCENT: usize = 2;
 const WINDOW_MS: i64 = 200;
 // A switch must stand out from that motion to be worth a slot.
 const HOLD_MULTIPLE: usize = 2;
+// On small edits GOLDEN can replace sharpened detail in nearby unchanged blocks.
+const OFFER_CHANGE_PERCENT: usize = 10;
 // Give libaom a second reference only if it explains a useful part of the change.
 const OFFER_PERCENT: usize = 25;
 // When most of the picture coming back is known, spare it a coarse repaint.
@@ -168,7 +170,7 @@ impl Kept {
         {
             plan.refresh = 7 - self.current;
         }
-        if plan.screen == Screen::None {
+        if plan.screen == Screen::None && n * 100 >= self.pending.len() * OFFER_CHANGE_PERCENT {
             let (best, hits) = self.best();
             if hits * 100 >= n * OFFER_PERCENT {
                 plan.golden = best;
@@ -251,15 +253,17 @@ mod tests {
         k.slots[5] = vec![2; 200];
         for (changes, hits, offer, cap) in [
             (3, 3, None, false),
-            (4, 1, Some(5), false),
-            (4, 2, Some(5), true),
-            (5, 1, None, false),
+            (19, 19, None, false),
+            (20, 5, Some(5), false),
+            (20, 10, Some(5), true),
+            (21, 5, None, false),
         ] {
             k.pending.fill(1);
             k.pending[..changes].fill(3);
             k.pending[..hits].fill(2);
             let plan = k.plan(250, 0, false);
             assert_eq!((plan.golden, plan.cap), (offer, cap));
+            assert_eq!(plan.qualifies, cap);
         }
     }
 
