@@ -24,7 +24,32 @@ vcpkg_from_gitlab(
         parallel-install.patch
         allow-clang-cl.patch
         configure.patch
+        0001-Skip-constant-macroblocks-without-analysing-them.patch
+        0002-Copy-only-the-input-macroblocks-that-changed.patch
+        0003-Filter-only-the-lowres-blocks-whose-input-changed.patch
+        0004-Copy-large-changes-whole-and-changed-luma-with-the-S.patch
+        0005-Skip-constant-macroblocks-only-where-the-full-path-would-at-emergency-QPs.patch
+        0006-Align-changed-luma-runs-to-the-AVX-512-copy-s-64-bytes.patch
+        0007-Respect-thread-slice-boundaries-when-skipping-constant-macroblocks.patch
+        0008-Mark-the-files-modified-by-starfold.patch
 )
+
+function(mark_modified path)
+    set(notice "modified by starfold for vcpkg, 2026-12-21")
+    file(READ "${path}" contents)
+    if(contents MATCHES "${notice}")
+        return()
+    endif()
+    if(path MATCHES "[.]h$")
+        file(WRITE "${path}" "/* ${notice} */\n${contents}")
+    else()
+        string(REGEX REPLACE "^(#![^\n]*\n)" "\\1# ${notice}\n" contents "${contents}")
+        file(WRITE "${path}" "${contents}")
+    endif()
+endfunction()
+
+mark_modified("${SOURCE_PATH}/configure")
+mark_modified("${SOURCE_PATH}/version.sh")
 
 function(add_cross_prefix)
   if(configure_env MATCHES "CC=([^\/]*-)gcc$")
@@ -47,6 +72,7 @@ elseif(VCPKG_TARGET_ARCHITECTURE IN_LIST gaspp_archs AND VCPKG_TARGET_IS_WINDOWS
     vcpkg_find_acquire_program(GASPREPROCESSOR)
     list(FILTER GASPREPROCESSOR INCLUDE REGEX gas-preprocessor)
     file(INSTALL "${GASPREPROCESSOR}" DESTINATION "${SOURCE_PATH}/tools" RENAME "gas-preprocessor.pl")
+    mark_modified("${SOURCE_PATH}/tools/gas-preprocessor.pl")
 endif()
 
 vcpkg_list(SET OPTIONS_RELEASE)
@@ -117,6 +143,7 @@ if(VCPKG_LIBRARY_LINKAGE STREQUAL "dynamic" AND VCPKG_TARGET_IS_WINDOWS AND NOT 
         file(RENAME "${CURRENT_PACKAGES_DIR}/debug/lib/libx264.dll.lib" "${CURRENT_PACKAGES_DIR}/debug/lib/libx264.lib")
     endif()
     vcpkg_replace_string("${CURRENT_PACKAGES_DIR}/include/x264.h" "#ifdef X264_API_IMPORTS" "#if 1")
+    mark_modified("${CURRENT_PACKAGES_DIR}/include/x264.h")
 elseif(VCPKG_LIBRARY_LINKAGE STREQUAL "static")
     vcpkg_replace_string("${CURRENT_PACKAGES_DIR}/include/x264.h" "defined(U_STATIC_IMPLEMENTATION)" "1" IGNORE_UNCHANGED)
     file(REMOVE_RECURSE

@@ -73,9 +73,9 @@ add `COPYING` (GPL-2.0) and `X264-SOURCE.txt`.
 What each platform needs at run time:
 
 - **Linux** (built on Ubuntu 24.04, so it needs a distribution at least that new): libyuv, Opus and
-  PulseAudio's client library, plus x264 for the x264 build. On Ubuntu 24.04:
-  `sudo apt install libyuv0 libopus0 libpulse0` for `starfold-*`, plus `libx264-164` for
-  `starfold-x264-*`. Plus an X server to stream, such as Xvfb (see [Usage](#usage)).
+  PulseAudio's client library for both builds. On Ubuntu 24.04, run
+  `sudo apt install libyuv0 libopus0 libpulse0`. In releases up to 0.5.0, `starfold-x264-*`
+  also needs `libx264-164`. Streaming also needs an X server such as Xvfb (see [Usage](#usage)).
 - **macOS**: nothing beyond the system; Opus and libaom are linked in, and x264 in the x264 build. The binary is not notarized,
   so clear the download quarantine first: `xattr -d com.apple.quarantine starfold`.
 - **Windows**: nothing beyond the system; `starfold.exe` is self-contained.
@@ -123,7 +123,7 @@ cargo install --locked --git https://github.com/kyora-sh/starfold starfold
 ```
 
 That is the default build, with libaom and under MIT; `--tag v<version>` installs a release
-instead of main's head. For x264, add `--features x264` and install `libx264-dev`; that binary is
+instead of main's head. For stock x264, add `--features x264` and install `libx264-dev`; that binary is
 GPL-2.0-or-later. On a Mac, `brew install opus pkgconf esbuild cmake nasm` (plus `x264` for
 `--features x264`) gives the libraries; Windows builds with vcpkg (see
 [Windows](#windows)). [Build](#build) has the details, and a Nix shell with everything.
@@ -166,10 +166,11 @@ the submodule's git metadata: GitHub's "Download ZIP" and its automatic source a
 neither the submodule nor that, and can't build libaom.
 
 H.264 in software is x264, an optional feature: `--features x264` adds it (`--encoder x264`) and
-makes it the base stream's encoder where there is no hardware H.264 one. It needs the x264
-library (`libx264-dev` on Debian and Ubuntu, `brew install x264` on a Mac, or
-`x264` in vcpkg on Windows), builds on x86_64 and aarch64 only (on other architectures the
-feature refuses to build), and makes the binary GPL-2.0-or-later (see [Licensing](#licensing)).
+makes it the base stream's encoder where there is no hardware H.264 one. It builds on x86_64
+and aarch64 only and makes the binary GPL-2.0-or-later (see [Licensing](#licensing)).
+Source builds use stock x264 from pkg-config, Homebrew, vcpkg or Nix. To use the releases'
+patched r3222 on Linux or macOS, set `STARFOLD_X264_LIB` to the path printed by
+`third_party/x264/build.sh target/x264`. Windows uses a [vcpkg overlay](third_party/x264/README.md).
 
 A build without an H.264 encoder (the default, on a host without hardware H.264) closes a
 protocol 1 viewer, which decodes only H.264, with WebSocket close code 4406 and a reason that names AV1 and the protocol 2 client. To keep protocol 1

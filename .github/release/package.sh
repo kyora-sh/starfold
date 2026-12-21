@@ -71,17 +71,30 @@ for f in Apache-2.0 BSD-2-Clause CC-BY-SA-4.0 GCC-exception-3.1 GPL-2.0-only GPL
 	required+=("licenses/rust-std/$f.txt")
 done
 if [ $x264 = 1 ]; then
-	src=$(echo "$root"/third_party/x264/x264_*.orig.tar.gz)
-	tar -xOzf "$src" "$(tar -tzf "$src" | grep -m1 '^[^/]*/COPYING$')" >"$dir/COPYING"
+	src='x264-b35605ace3ddf7c1a5d67a2eb553f034aef41d55'
+	tar -xOzf "$root/third_party/x264/$src.tar.gz" "$src/COPYING" >"$dir/COPYING"
 	grep -q 'GNU GENERAL PUBLIC LICENSE' "$dir/COPYING" && grep -q 'Version 2, June 1991' "$dir/COPYING" ||
 		fail "x264's COPYING isn't the GPL-2.0"
+	tar -xOzf "$root/third_party/x264/$src.tar.gz" "$src/x264.h" |
+		sed -n '4s/^ \* //p' >"$dir/licenses/x264-copyright.txt"
+	tar -xOzf "$root/third_party/x264/$src.tar.gz" "$src/common/x86/x86inc.asm" |
+		sed -En '4,21s/^;\* ?//p' >"$dir/licenses/x264-LICENSE-x86inc.txt"
+	required+=(licenses/x264-copyright.txt licenses/x264-LICENSE-x86inc.txt)
 	cat >"$dir/X264-SOURCE.txt" <<EOF
-This binary links x264 (GPL-2.0-or-later), so it is distributed under GPL-2.0-or-later as a
-combined work (COPYING); starfold's own source stays MIT (LICENSE).
+This binary statically links x264. The library is MODIFIED from r3222 with starfold's patches.
+The combined work is GPL-2.0-or-later (COPYING). starfold's own source stays MIT (LICENSE).
 
-The exact source of the x264 it links is attached to the same GitHub release,
-https://github.com/kyora-sh/starfold/releases/tag/v${version}, and kept in the repository's
-third_party/x264 (licenses/x264-source-README.md says which file each platform's build uses).
+The exact source is attached to the starfold v${version} release.
+  $src.tar.gz
+  x264-starfold-r3222-patches.tar.gz
+  x264-starfold-r3222-vcpkg-port.tar.gz
+
+On Linux or macOS, unpack the patches archive beside the original source tarball.
+Run ./build.sh out and set STARFOLD_X264_LIB to the path it prints. For Linux
+aarch64 cross-compilation, run ./build.sh --host aarch64-linux-gnu out.
+For Windows, unpack the port archive and run this command with vcpkg 2026.10.16
+  vcpkg install x264 --triplet x64-mingw-static --overlay-ports=vcpkg-port
+See licenses/x264-source-README.md for details.
 EOF
 	required+=(COPYING X264-SOURCE.txt)
 fi

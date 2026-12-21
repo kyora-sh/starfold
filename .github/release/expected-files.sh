@@ -16,7 +16,7 @@
 #     three as <artifact directory>/<file>, the wheel "-" when LINUX_WHEELS=0 leaves it out. The
 #     archive is the default (MIT) flavour's, which is the only one the packages carry.
 #   expected-files.sh x264-source
-#     x264's source files from third_party/x264, and the vcpkg port tarball made from it.
+#     x264's original source, starfold's patches and the vcpkg overlay.
 set -euo pipefail
 targets=(x86_64-linux:tar.gz aarch64-linux:tar.gz aarch64-macos:tar.gz x86_64-windows:zip)
 # target, @starfold/server-<suffix>, the wheel's platform tag. The macOS tag carries the binary's
@@ -29,11 +29,9 @@ packages=(
 	"x86_64-windows win32-x64 win_amd64"
 )
 x264_source=(
-	x264_0.164.3108+git31e19f9.orig.tar.gz
-	x264_0.164.3108+git31e19f9-1.debian.tar.xz
-	x264_0.164.3108+git31e19f9-1.dsc
 	x264-b35605ace3ddf7c1a5d67a2eb553f034aef41d55.tar.gz
-	vcpkg-2026.10.16-ports-x264.tar.gz
+	x264-starfold-r3222-patches.tar.gz
+	x264-starfold-r3222-vcpkg-port.tar.gz
 )
 fail() {
 	echo "expected-files.sh: $*" >&2

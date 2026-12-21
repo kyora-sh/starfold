@@ -41,11 +41,13 @@ tar -xzf starfold-<version>-x86_64-linux.tar.gz
 
 ## What each platform needs
 
-- **Linux**: built on Ubuntu 24.04, so glibc 2.39 or newer. libyuv, Opus and PulseAudio's client library, plus x264 for the x264 build, and an X server to stream, such as Xvfb. On Ubuntu 24.04:
+- **Linux**: built on Ubuntu 24.04, so glibc 2.39 or newer. Both builds need libyuv, Opus and PulseAudio's client library, plus an X server to stream, such as Xvfb. On Ubuntu 24.04:
 
   ```sh
-  sudo apt install libyuv0 libopus0 libpulse0   # plus libx264-164 for starfold-x264-*
+  sudo apt install libyuv0 libopus0 libpulse0
   ```
+
+  In releases up to 0.5.0, `starfold-x264-*` also needs `libx264-164`.
 
 - **macOS** (Apple silicon): nothing beyond the system. The binary is not notarized, so clear the download quarantine of an archive's binary first: `xattr -d com.apple.quarantine starfold`.
 - **Windows** x86_64 (Windows 10 version 1703 or later): nothing beyond the system; `starfold.exe` is self-contained.
@@ -62,7 +64,7 @@ sudo apt install build-essential clang libclang-dev pkg-config esbuild cmake per
 cargo install --locked starfold
 ```
 
-That is the default build, with libaom and under MIT. For x264, add `--features x264` and install `libx264-dev`; that binary is GPL-2.0-or-later. On a Mac, `brew install opus pkgconf esbuild cmake nasm` (plus `x264` for `--features x264`) gives the libraries; Windows builds with vcpkg (see [Platforms](/server/platforms#windows)).
+That is the default build, with libaom and under MIT. For stock x264, add `--features x264` and install `libx264-dev`; that binary is GPL-2.0-or-later. On a Mac, `brew install opus pkgconf esbuild cmake nasm` (plus `x264` for `--features x264`) gives the libraries; Windows builds with vcpkg (see [Platforms](/server/platforms#windows)).
 
 The crate from crates.io carries libaom's source and the built web client. A build from a clone also needs git and esbuild, and the libaom submodule (`git clone --recursive`): the build checks that the submodule is at its pinned commit, so GitHub's source archives, which lack it, can't build libaom.
 
@@ -71,5 +73,7 @@ git clone --recursive https://github.com/kyora-sh/starfold
 cd starfold
 cargo build --release
 ```
+
+The x264 releases after 0.5.0 statically link patched x264 r3222. To use it from a clone on Linux or macOS, set `STARFOLD_X264_LIB` to the path printed by `third_party/x264/build.sh target/x264` and build with `--features x264`. Windows can use the vcpkg overlay in `third_party/x264`. Regular system builds use stock x264.
 
 The repository's `nix-shell --arg withRust true` provides every build dependency.

@@ -1,11 +1,7 @@
 #!/usr/bin/env bash
-# stage-x264-source.sh <out dir>: the x264 source files expected-files.sh lists, into <out dir>
-# (which must not exist yet), each with a .sha256. A file from third_party/x264 must be listed in
-# both SHA256SUMS and SHA512SUMS and match both, and the files the Ubuntu .dsc names must match the
-# .dsc's own Checksums-Sha256 (sha256 and size); the vcpkg port tarball is made from the port
-# directory, whose files must match SHA256SUMS too, as a reproducible tar (sorted, fixed times and
-# owners, gzip -n).
+# stage the source, patches and overlay reproducibly in a new directory.
 set -euo pipefail
+export LC_ALL=C
 out=${1:?usage: stage-x264-source.sh <out dir>}
 here=$(cd "$(dirname "$0")" && pwd)
 x264=$(cd "$here/../../third_party/x264" && pwd)
@@ -13,41 +9,42 @@ fail() {
 	echo "::error::stage-x264-source.sh: $*"
 	exit 1
 }
-check() { # check <path relative to third_party/x264>: it matches its line in both manifests
-	local f=$1 sum
-	for sum in 256 512; do
-		line=$(awk -v f="$f" '$2 == f' "$x264/SHA${sum}SUMS")
-		[ -n "$line" ] || fail "$f isn't in third_party/x264/SHA${sum}SUMS"
-		(cd "$x264" && "sha${sum}sum" -c --quiet <<<"$line") || fail "$f doesn't match SHA${sum}SUMS"
-	done
+archive() {
+	tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner --mode='u+rwX,go+rX,go-w' \
+		-cf - "$@" | gzip -n
 }
 [ ! -e "$out" ] || fail "$out exists already"
 mkdir -p "$out"
-port=vcpkg-2026.10.16-ports-x264
-for f in $("$here/expected-files.sh" x264-source); do
-	if [ "$f" = "$port.tar.gz" ]; then
-		while IFS= read -r p; do
-			check "$port/$p"
-		done < <(cd "$x264/$port" && find . -type f | sed 's|^\./||' | sort)
-		[ "$(awk -v d="$port/" 'index($2, d) == 1' "$x264/SHA256SUMS" | wc -l)" = "$(find "$x264/$port" -type f | wc -l)" ] ||
-			fail "$port has files SHA256SUMS doesn't list, or the reverse"
-		tar --sort=name --mtime='2026-10-16 00:00:00Z' --owner=0 --group=0 --numeric-owner \
-			-cf - -C "$x264" "$port" | gzip -n >"$out/$f"
-	else
-		check "$f"
-		cp "$x264/$f" "$out/$f"
-	fi
-	(cd "$out" && sha256sum "$f" >"$f.sha256")
+out=$(cd "$out" && pwd)
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+cd "$x264"
+files=$("$here/expected-files.sh" x264-source)
+src=$(grep '^x264-[0-9a-f]\{40\}\.tar\.gz$' <<<"$files")
+find README.md build.sh patches vcpkg-port "$src" ! -type d | sort >"$work/files"
+[ -z "$(find README.md build.sh patches vcpkg-port "$src" ! -type d ! -type f)" ] || fail "non-regular source file"
+for bits in 256 512; do
+	manifest=SHA${bits}SUMS
+	awk '{print $2}' "$manifest" | sort | diff -u "$work/files" - || fail "$manifest doesn't list exactly the source files"
+	"sha${bits}sum" -c --strict "$manifest" || fail "$manifest doesn't check"
+	awk '$2 !~ /^vcpkg-port\//' "$manifest" >"$work/$manifest"
 done
-dsc=$(cd "$out" && echo x264_*.dsc)
-listed=$(python3 -I "$here/versions.py" dsc-sha256 "$out/$dsc") || fail "$dsc has no readable Checksums-Sha256"
-# Every Ubuntu file attached has a row, and every row a file.
-[ "$(cut -d' ' -f3 <<<"$listed" | sort)" = "$("$here/expected-files.sh" x264-source | grep '^x264_' | grep -v '\.dsc$' | sort)" ] ||
-	fail "$dsc's Checksums-Sha256 names $(cut -d' ' -f3 <<<"$listed" | tr '\n' ' '), not exactly the attached Ubuntu files"
-while read -r sum size name; do
-	[ -f "$out/$name" ] || fail "$dsc names $name, which isn't staged"
-	[ "$(sha256sum "$out/$name" | cut -d' ' -f1)" = "$sum" ] && [ "$(wc -c <"$out/$name" | tr -d ' ')" = "$size" ] ||
-		fail "$name doesn't match $dsc's Checksums-Sha256"
-	echo "$name matches $dsc"
-done <<<"$listed"
+./build.sh --vcpkg-port "$work/expected/vcpkg-port"
+while read -r file; do
+	case $file in
+	"$src") cp "$src" "$out/$file" ;;
+	*-patches.tar.gz) archive README.md build.sh patches -C "$work" SHA256SUMS SHA512SUMS >"$out/$file" ;;
+	*-vcpkg-port.tar.gz) archive -C "$work/expected" vcpkg-port >"$out/$file" ;;
+	*) fail "unknown source file $file" ;;
+	esac
+	(cd "$out" && sha256sum "$file" >"$file.sha256")
+done <<<"$files"
+mkdir "$work/check"
+cp "$out/$src" "$work/check/"
+tar -xzf "$out"/*-patches.tar.gz -C "$work/check"
+(cd "$work/check" && sha256sum -c --strict SHA256SUMS && sha512sum -c --strict SHA512SUMS)
+mkdir "$work/port"
+tar -xzf "$out"/*-vcpkg-port.tar.gz -C "$work/port"
+[ -z "$(find "$work/port" ! -type d ! -type f)" ] || fail "non-regular port file"
+diff -qr "$work/expected" "$work/port" || fail "archive differs from the generated vcpkg port"
 ls -l "$out"

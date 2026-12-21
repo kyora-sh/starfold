@@ -9,6 +9,11 @@
 - With `--enable-resize`, the server no longer drops a request for the size the desktop had when a restart of the capture began
 - The Python client's source archive on PyPI uses POSIX (pax) tar headers. PyPI is going to require them and warned about 0.5.0's GNU-style ones
 
+### Features
+
+- The x264 builds use less CPU when little of the screen changes. On a 4 vCPU Linux VM, typing and small windows took 19 to 39 % less encode time and CPU. Scrolling, video and games were unchanged within the noise
+- Linux x264 builds move from x264 r3108 to r3222 and no longer need `libx264-164`
+
 ## 0.5.0
 
 Video and audio travel on QUIC by default, beside the WebSocket: the server also listens on a UDP port (see below for moving it or turning it off). The browser client gains a 1:1 view and sharp pixels at exactly 2x, and the libaom encoder predicts from the picture you just left. It also fixes wrong pixels at the picture's edges from AV1 with two or more encoder threads, which 0.3.2, 0.4.0 and 0.4.1 have.
