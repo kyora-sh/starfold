@@ -210,11 +210,13 @@ checkout open
 has "if: always() && matrix.source != 'audit'" "$workflow"
 mkdir -p .github/scripts "$RUNNER_TEMP/updates"
 echo 'import sys; print(sys.argv[-1])' >.github/scripts/open-update.py
+open_step="Open or update the pull request"
+if (SOURCE=opus step "$open_step") >log 2>&1; then fail "missing artifact"; fi
+has "No artifact for opus" log
 first=$RUNNER_TEMP/updates/update-opus-1
 second=$RUNNER_TEMP/updates/update-opus-2
 mkdir "$first"
 echo updated >"$first/status"
-open_step="Open or update the pull request"
 [ "$(SOURCE=opus step "$open_step")" = "$first" ] || fail "retry open"
 mkdir "$second"
 for status in failed up-to-date; do

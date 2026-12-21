@@ -98,7 +98,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           artifact=$(find "$RUNNER_TEMP" -path "*/updates/update-$SOURCE-*" -prune | sort -V | tail -1)
-          if [ -n "$artifact" ] && [ "$(cat "$artifact/status")" = updated ]; then
+          if [ -z "$artifact" ]; then
+            echo "::error::No artifact for $SOURCE. Rerun all jobs."
+            exit 1
+          elif [ "$(cat "$artifact/status")" = updated ]; then
             python3 -I .github/scripts/open-update.py "$SOURCE" "$artifact"
           else
             echo "No update to open for $SOURCE"
