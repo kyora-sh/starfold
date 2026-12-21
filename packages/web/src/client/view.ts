@@ -32,9 +32,15 @@ export function deviceBox(
 		const e = entries[entries.length - 1];
 		const dpr = window.devicePixelRatio || 1;
 		const [d] = exact ? e.devicePixelContentBoxSize : [];
-		const box = d
+		const { width: w, height: h } = e.contentRect;
+		// an emulated pixel ratio is missing from the measured size
+		const real =
+			d &&
+			Math.abs(d.inlineSize - w * dpr) <= 1 &&
+			Math.abs(d.blockSize - h * dpr) <= 1;
+		const box = real
 			? { w: d.inlineSize, h: d.blockSize }
-			: whole({ w: e.contentRect.width, h: e.contentRect.height }, dpr);
+			: whole({ w, h }, dpr);
 		seen = { css: css(), dpr, box };
 		onChange();
 	});

@@ -148,7 +148,7 @@ describe('the picture of an embed', () => {
 		observer.fire({ inlineSize: 1919, blockSize: 1080 });
 		expect(surface.style.height).toBe('864px');
 		expect(surface.style.left).toBe('');
-		box.clientHeight = 863;
+		box.clientHeight = 863.5;
 		observer.fire({ inlineSize: 1920, blockSize: 1080 });
 		expect(surface.style.height).toBe('864px');
 		expect(surface.style.left).toBe('0px');

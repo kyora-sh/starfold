@@ -31,7 +31,8 @@ test('deviceBox drops a measurement once the size or ratio is another', () => {
 	FakeResizeObserver.supportDeviceBox();
 	env.window.devicePixelRatio = 2;
 	let changes = 0;
-	const box = deviceBox(container() as never, viewport, () => changes++);
+	const el = container(1279.5, 719.5);
+	const box = deviceBox(el as never, viewport, () => changes++);
 	const observer = FakeResizeObserver.all[0];
 	expect(observer.box).toBe('device-pixel-content-box');
 	observer.fire({ inlineSize: 2559, blockSize: 1439 });
@@ -42,9 +43,12 @@ test('deviceBox drops a measurement once the size or ratio is another', () => {
 	env.window.devicePixelRatio = 1;
 	expect(box.size()).toEqual({ w: 1280, h: 720 });
 	env.window.devicePixelRatio = 2;
-	observer.fire({ inlineSize: 2560, blockSize: 1500 });
+	observer.fire({ inlineSize: 1280, blockSize: 720 });
+	expect(box.size()).toEqual({ w: 2559, h: 1439 });
+	el.clientHeight = 750;
+	observer.fire({ inlineSize: 2559, blockSize: 1500 });
 	expect(box.size()).toEqual({ w: 2560, h: 1440 });
-	expect(changes).toBe(2);
+	expect(changes).toBe(3);
 	box.dispose();
 	expect(observer.disconnected).toBe(true);
 });
@@ -53,7 +57,7 @@ function start(override: string | null) {
 	const sent: string[] = [];
 	const resize = createResize(
 		{ send: (s) => sent.push(s) },
-		container() as never,
+		container(1279, 720) as never,
 		viewport,
 		() => {},
 		override
