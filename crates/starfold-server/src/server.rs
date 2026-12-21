@@ -1812,12 +1812,7 @@ fn handle_text(s: &AppState, c: &Arc<Client>, t: &str, rtts: &mut std::collectio
                 num::<u32>(&mut it),
                 *s.hub.resize_max.lock(),
             ) {
-                let want = crate::screen::fit(w, h, max);
-                let current = (
-                    s.hub.width.load(Ordering::Relaxed),
-                    s.hub.height.load(Ordering::Relaxed),
-                );
-                *s.hub.resize_req.lock() = (want != current).then_some(want);
+                *s.hub.resize_req.lock() = Some(crate::screen::fit(w, h, max));
                 s.hub.wake();
             }
         }
@@ -2028,6 +2023,69 @@ mod tests {
             mic_rx.try_iter().count(),
             resized,
         )
+    }
+
+    mod resize {
+        use super::*;
+        use crate::video::resize_due;
+
+        const OLD: (u32, u32) = (1280, 800);
+        const NEW: (u32, u32) = (1600, 900);
+
+        fn publish(hub: &Hub, (w, h): (u32, u32)) {
+            hub.width.store(w, Ordering::Relaxed);
+            hub.height.store(h, Ordering::Relaxed);
+        }
+
+        fn viewers() -> (AppState, Arc<Client>, Arc<Client>) {
+            let hub = Hub::new();
+            publish(&hub, OLD);
+            (app(&hub, false, None), connected(&hub).0, connected(&hub).0)
+        }
+
+        // without a display's list of modes, macOS and Windows use the maximum
+        fn ask(s: &AppState, c: &Arc<Client>, (w, h): (u32, u32)) {
+            *s.hub.resize_max.lock() = Some((w, h));
+            handle_text(s, c, &format!("sz,{w},{h}"), &mut Default::default());
+        }
+
+        #[test]
+        fn a_request_for_the_old_size_during_a_restart_is_kept() {
+            let (s, a, b) = viewers();
+            ask(&s, &a, NEW);
+            assert_eq!(s.hub.resize_req.lock().take(), Some(NEW));
+            ask(&s, &b, OLD);
+            publish(&s.hub, NEW);
+            assert!(resize_due(&s.hub));
+            assert_eq!(s.hub.resize_req.lock().take(), Some(OLD));
+        }
+
+        #[test]
+        fn the_latest_request_counts_and_a_cancelled_one_restarts_nothing() {
+            let (s, a, b) = viewers();
+            ask(&s, &a, NEW);
+            assert!(resize_due(&s.hub));
+            ask(&s, &b, OLD);
+            assert!(!resize_due(&s.hub));
+        }
+
+        #[test]
+        fn a_request_that_is_met_does_not_come_back() {
+            let (s, a, _) = viewers();
+            ask(&s, &a, NEW);
+            publish(&s.hub, NEW);
+            assert!(!resize_due(&s.hub));
+            publish(&s.hub, OLD);
+            assert!(!resize_due(&s.hub));
+        }
+
+        #[test]
+        fn a_request_outlives_the_viewer_that_made_it() {
+            let (s, a, _) = viewers();
+            ask(&s, &a, NEW);
+            s.hub.remove_client(a.id);
+            assert!(resize_due(&s.hub));
+        }
     }
 
     #[test]

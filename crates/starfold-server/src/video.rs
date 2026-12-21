@@ -2500,6 +2500,42 @@ fn snapshot(cap: &mut Capturer, _known: bool) -> Result<(Option<Vec<u8>>, bool),
     Ok((Some(cap.snapshot()?), false))
 }
 
+/// Whether a viewer wants another size than the running capture has. A request for the size it has
+/// is done; only the capture thread can tell, as a restart may be about to change that size.
+pub(crate) fn resize_due(hub: &Hub) -> bool {
+    let size = (
+        hub.width.load(Ordering::Relaxed),
+        hub.height.load(Ordering::Relaxed),
+    );
+    let mut req = hub.resize_req.lock();
+    *req = req.filter(|&want| want != size);
+    req.is_some()
+}
+
+trait CaptureEvents {
+    fn needs_rebuild(&self) -> bool;
+    fn pump(&mut self) -> Result<(), String>;
+}
+
+impl CaptureEvents for Capturer {
+    fn needs_rebuild(&self) -> bool {
+        Capturer::needs_rebuild(self)
+    }
+
+    fn pump(&mut self) -> Result<(), String> {
+        Capturer::pump(self)
+    }
+}
+
+// a display change still in pump's queue must not count as the size a viewer asked for
+fn pump_and_check_restart(cap: &mut impl CaptureEvents, hub: &Hub) -> Result<bool, String> {
+    if cap.needs_rebuild() {
+        return Ok(true);
+    }
+    cap.pump()?;
+    Ok(cap.needs_rebuild() || resize_due(hub))
+}
+
 fn capture_loop(
     cap: &mut Capturer,
     cfg: VideoConfig,
@@ -2515,15 +2551,11 @@ fn capture_loop(
     let debug_marker = crate::compat::is_set("STARFOLD_DEBUG_MARKER");
 
     loop {
-        if hub.resize_req.lock().is_some() || cap.needs_rebuild() {
-            return Ok(());
-        }
-        cap.pump()?;
-        if cap.needs_rebuild() {
+        hub.drain_wake();
+        if pump_and_check_restart(cap, &hub)? {
             return Ok(());
         }
         note_changes(cap, &hub);
-        hub.drain_wake();
         let snaps = std::mem::take(&mut *hub.snapshots.lock());
         if !snaps.is_empty() {
             // The whole current screen, whether or not anyone is watching. Damage
