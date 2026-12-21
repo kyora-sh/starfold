@@ -8,15 +8,15 @@
 #     the embeddable client's tarball (starfold-web-embed-<version>), the npm packages: the four that
 #     carry the default binary, the client and @starfold/server (starfold-npm-<version>), starfold-server's
 #     platform wheels (starfold-wheels-<version>; the Linux ones only with LINUX_WHEELS=1, the default)
-#     and x264's source (x264-source), each file with a .sha256. The release attaches exactly these.
+#     and sources (x264-source), each file with a .sha256. The release attaches exactly these.
 #   expected-files.sh archive <version> <flavour> <target>
 #     the archive file name of that flavour and target; fails for a target not listed here.
 #   expected-files.sh native <version>
 #     one line per target: <target> <npm package suffix> <archive> <npm tarball> <wheel>, the last
 #     three as <artifact directory>/<file>, the wheel "-" when LINUX_WHEELS=0 leaves it out. The
 #     archive is the default (MIT) flavour's, which is the only one the packages carry.
-#   expected-files.sh x264-source
-#     x264's source files from third_party/x264, and the vcpkg port tarball made from it.
+#   expected-files.sh x264-source <version>
+#     x264, libaom, Opus, libyuv, patches, vcpkg ports and vendored crates.
 set -euo pipefail
 targets=(x86_64-linux:tar.gz aarch64-linux:tar.gz aarch64-macos:tar.gz x86_64-windows:zip)
 # target, @starfold/server-<suffix>, the wheel's platform tag. The macOS tag carries the binary's
@@ -28,13 +28,21 @@ packages=(
 	"aarch64-macos darwin-arm64 macosx_11_0_arm64"
 	"x86_64-windows win32-x64 win_amd64"
 )
-x264_source=(
-	x264_0.164.3108+git31e19f9.orig.tar.gz
-	x264_0.164.3108+git31e19f9-1.debian.tar.xz
-	x264_0.164.3108+git31e19f9-1.dsc
-	x264-b35605ace3ddf7c1a5d67a2eb553f034aef41d55.tar.gz
-	vcpkg-2026.10.16-ports-x264.tar.gz
-)
+sources() {
+	local pin linked file
+	pin=$(git -C "$(dirname "$0")/../.." ls-tree HEAD crates/starfold-aom-sys/aom | awk '$1 == "160000" {print $3}')
+	[[ $pin =~ ^[0-9a-f]{40}$ ]] || fail "no libaom gitlink in HEAD"
+	x264_source=(
+		x264-b35605ace3ddf7c1a5d67a2eb553f034aef41d55.tar.gz
+		x264-starfold-r3222-patches.tar.gz
+		x264-starfold-r3222-vcpkg-port.tar.gz
+		"libaom-$pin.tar.gz"
+		starfold-aom-sys-patches.tar.gz
+		"starfold-$1-crates.tar.xz"
+	)
+	linked=$("$(dirname "$0")/linked-sources.sh" files)
+	while read -r file; do x264_source+=("$file"); done <<<"$linked"
+}
 fail() {
 	echo "expected-files.sh: $*" >&2
 	exit 1
@@ -54,13 +62,13 @@ native() {
 	local line target suffix tag name wheel
 	for line in "${packages[@]}"; do
 		read -r target suffix tag <<<"$line"
-		name=$(archive "$1" starfold "$target")
+		name=$(archive "$1" starfold "$target") || return 1
 		wheel=starfold-wheels-$1/starfold_server-$1-py3-none-$tag.whl
 		case $target in *-linux) [ "${LINUX_WHEELS:-1}" = 1 ] || wheel=- ;; esac
 		echo "$target $suffix starfold-$1-$target/$name starfold-npm-$1/starfold-server-$suffix-$1.tgz $wheel"
 	done
 }
-case ${1:?usage: expected-files.sh <version> <flavour...> | archive <version> <flavour> <target> | native <version> | x264-source} in
+case ${1:?usage: expected-files.sh <version> <flavour...> | archive <version> <flavour> <target> | native <version> | x264-source <version>} in
 archive)
 	[ $# = 4 ] || fail "usage: expected-files.sh archive <version> <flavour> <target>"
 	archive "$2" "$3" "$4"
@@ -70,6 +78,7 @@ native)
 	native "$2"
 	;;
 x264-source)
+	sources "${2:?missing version}"
 	printf '%s\n' "${x264_source[@]}"
 	;;
 *)
@@ -89,6 +98,7 @@ x264-source)
 	done
 	echo "starfold-web-embed-$version/starfold-web-embed-$version.tgz"
 	echo "starfold-web-embed-$version/starfold-web-embed-$version.tgz.sha256"
+	native_files=$(native "$version")
 	while read -r _ _ _ tgz wheel; do
 		echo "$tgz"
 		echo "$tgz.sha256"
@@ -96,11 +106,12 @@ x264-source)
 			echo "$wheel"
 			echo "$wheel.sha256"
 		fi
-	done < <(native "$version")
+	done <<<"$native_files"
 	for f in "starfold-$version.tgz" "starfold-server-$version.tgz"; do
 		echo "starfold-npm-$version/$f"
 		echo "starfold-npm-$version/$f.sha256"
 	done
+	sources "$version"
 	for f in "${x264_source[@]}"; do
 		echo "x264-source/$f"
 		echo "x264-source/$f.sha256"

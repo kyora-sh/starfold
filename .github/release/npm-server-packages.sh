@@ -50,6 +50,7 @@ pack() {
 }
 
 # The targets, packages and archives from expected-files.sh; os, cpu and libc from the package's name.
+native=$("$here/expected-files.sh" native "$version")
 optional=()
 while read -r target suffix archive tgz _ <&3; do
 	IFS=- read -r os cpu libc <<<"$suffix"
@@ -118,7 +119,7 @@ EOF
 		fail "$tgz: package.json has a bin or scripts entry"
 	echo "$(basename "$tgz") $(stat -c %s "$tgz") bytes; bin/$binary sha256 $got"
 	optional+=("$pkg")
-done 3< <("$here/expected-files.sh" native "$version")
+done 3<<<"$native"
 [ ${#optional[@]} = 4 ] || fail "expected-files.sh native named ${#optional[@]} packages, not 4"
 
 # stage <package dir> <what to copy...>: the built package staged with what its package.json "files"

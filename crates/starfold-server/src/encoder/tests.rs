@@ -8,6 +8,8 @@ mod arms;
 mod av1;
 #[cfg(feature = "libaom")]
 mod scroll;
+#[cfg(feature = "x264")]
+mod x264_streams;
 
 /// The software encoders built here, which every contract test below runs on.
 fn backends() -> Vec<Backend> {

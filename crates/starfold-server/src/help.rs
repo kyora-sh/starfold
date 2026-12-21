@@ -488,7 +488,7 @@ mod tests {
         let line = version_line("1.2.3");
         assert!(line.starts_with("starfold 1.2.3 (encoders: "));
         if cfg!(any(feature = "x264", feature = "x265")) {
-            assert!(line.ends_with("; licence: GPL-2.0-or-later)"), "{line}");
+            assert!(line.ends_with("; licence: GPL-3.0-or-later)"), "{line}");
         } else {
             assert!(line.ends_with("; licence: MIT)"), "{line}");
         }

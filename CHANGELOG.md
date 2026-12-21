@@ -7,6 +7,14 @@
 - Downloading a folder with files over 4 GiB gives a zip that unzip, 7-Zip and Python can read. Before, they refused it
 - With `--enable-resize`, two browser windows of different sizes no longer resize the desktop back and forth. A resize sent just before a disconnect can no longer reach the next connection
 - With `--enable-resize`, the server no longer drops a request for the size the desktop had when a restart of the capture began
+- The Python client's source archive on PyPI uses POSIX (pax) tar headers. PyPI is going to require them and warned about 0.5.0's GNU-style ones
+
+### Features
+
+- The combined x264 build is now labelled GPL-3.0-or-later. x264 stays GPL-2.0-or-later. starfold's source and default build stay MIT
+- Releases now attach libaom, its patches and the locked Rust crates, adding about 35 MB per release
+- The x264 builds use less CPU when little of the screen changes. On a 4 vCPU Linux VM, typing and small windows took 19 to 39 % less encode time and CPU. Scrolling, video and games were unchanged within the noise
+- Linux x264 builds move from x264 r3108 to r3222 and no longer need `libx264-164`
 
 ## 0.5.0
 

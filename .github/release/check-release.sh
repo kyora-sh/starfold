@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# check-release.sh <tag> <dist dir> <staged x264 source dir> <flavour...>: everything checked before
+# check-release.sh <tag> <dist dir> <staged source dir> <flavour...>: everything checked before
 # a release is created. With --downloads-only in place of the staged directory, it stops after the
-# versions and the downloaded set: run that before staging x264's source. <dist dir> holds the downloaded workflow artifacts, one directory each
-# (never merged); x264's source is staged elsewhere (stage-x264-source.sh) and joins only after
+# versions and the downloaded set: run that before staging the sources. <dist dir> holds the downloaded workflow artifacts, one directory each
+# (never merged); the sources are staged elsewhere (stage-x264-source.sh) and join only after
 # the downloaded set has passed. Fails unless:
 #   - Cargo.toml's version (tomllib) names the tag, v<version>, both pyproject.toml files and both
 #     package.json files (packages/starfold, packages/server) declare it, and the server packages pin
@@ -20,12 +20,12 @@
 #     requires exactly starfold==<version> under its client extra;
 #   - the starfold npm tarball is the client alone (no bin, dependencies or optionalDependencies), and
 #     @starfold/server's depends on exactly starfold@<version> and the four server packages at it;
-#   - the x264 source files match third_party/x264's SHA256SUMS;
+#   - the sources match a fresh staging;
 #   - the tag has no GitHub release yet (GH, default gh, is asked; RELEASE_LOOKUP=0, for a dry run
 #     that builds a version already released, skips this one). With RELEASE_RESUME=1 (a re-run of
 #     the release job) an existing release passes, and publish.sh completes and verifies it.
 set -euo pipefail
-tag=${1:?usage: check-release.sh <tag> <dist dir> <staged x264 source dir> <flavour...>}
+tag=${1:?usage: check-release.sh <tag> <dist dir> <staged source dir> <flavour...>}
 dist=$2 staged=$3
 shift 3
 here=$(cd "$(dirname "$0")" && pwd)
@@ -67,10 +67,10 @@ if [ "$staged" = --downloads-only ]; then
 	exit 0
 fi
 [ "$(links "$staged")" = 0 ] || fail "$staged holds a symbolic link"
-same "the staged x264 source in $staged" "$(grep '^x264-source/' <<<"$expected" | sed 's|^x264-source/||')" "$(listing "$staged")"
+same "the staged source in $staged" "$(grep '^x264-source/' <<<"$expected" | sed 's|^x264-source/||')" "$(listing "$staged")"
 mkdir "$dist/x264-source"
 cp -p "$staged"/* "$dist/x264-source/"
-same "$dist with x264's source joined" "$expected" "$(listing "$dist")"
+same "$dist with the sources joined" "$expected" "$(listing "$dist")"
 
 while IFS= read -r s; do
 	case $s in *.sha256) ;; *) continue ;; esac
@@ -114,6 +114,7 @@ sys.stdout.buffer.write(data)
 ' "$1" "$2"
 }
 sum() { sha256sum | cut -d' ' -f1; }
+native=$("$here/expected-files.sh" native "$v")
 servers=()
 while read -r target suffix archive tgz wheel <&3; do
 	case $target in *-windows) binary=starfold.exe ;; *) binary=starfold ;; esac
@@ -138,7 +139,7 @@ sys.exit(got != [sys.argv[1]])
 	fi
 	echo "$target: $binary $want in $archive, $tgz, $wheel"
 	servers+=("@starfold/server-$suffix")
-done 3< <("$here/expected-files.sh" native "$v")
+done 3<<<"$native"
 sdk=starfold-npm-$v/starfold-$v.tgz
 versions check package-json "$dist/$sdk" "$v" || fail "$sdk: package.json version isn't $v"
 member "$dist/$sdk" package/package.json | python3 -I -c '
@@ -160,12 +161,15 @@ if name != "@starfold/server" or deps != {"starfold": version} or optional != wa
     sys.exit(f"{name}: dependencies {deps}, optionalDependencies {optional}; expected {{starfold: {version}}}, {want}")
 ' "$v" "${servers[@]}" || fail "$wrapper doesn't pin starfold and the four server packages at $v"
 
-while read -r sum name; do
-	case $name in vcpkg-*) continue ;; esac
-	[ -f "$dist/x264-source/$name" ] || continue
-	[ "$sum" = "$(sha256sum "$dist/x264-source/$name" | cut -d' ' -f1)" ] ||
-		fail "x264-source/$name doesn't match third_party/x264/SHA256SUMS"
-done <"$root/third_party/x264/SHA256SUMS"
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+mkdir "$work/port"
+tar -xzf "$dist/x264-source"/*-vcpkg-port.tar.gz -C "$work/port"
+[ "$(links "$work/port")" = 0 ] || fail "x264 port holds a symbolic link"
+"$root/third_party/x264/build.sh" --vcpkg-port "$work/expected/vcpkg-port"
+diff -qr "$work/expected" "$work/port" || fail "archive differs from the generated vcpkg port"
+"$here/stage-x264-source.sh" "$work/x264-source"
+diff -qr "$work/x264-source" "$dist/x264-source" || fail "sources differ from a fresh staging"
 
 if [ "${RELEASE_LOOKUP:-1}" = 1 ]; then
 	"$here/release-lookup.sh" "$tag"

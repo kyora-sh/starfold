@@ -1,8 +1,8 @@
 diff --git a/configure b/configure
-index 6f95e23..30924ba 100755
+index 3880bdeb..3b85a771 100755
 --- a/configure
 +++ b/configure
-@@ -1565,7 +1565,8 @@ fi
+@@ -1642,7 +1642,8 @@ fi
  
  if [ "$cli" = "yes" ]; then
      echo 'default: cli' >> config.mak

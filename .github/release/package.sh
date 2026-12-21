@@ -7,7 +7,7 @@
 # The archive holds the binary, LICENSE, THIRD_PARTY.md, README.md, and licenses/ with the files
 # notices.list names for it plus the given licence files and directories (the Rust crates', Rust's
 # standard library's and the statically linked native libraries'). An x264 archive (starfold-x264-*)
-# also gets COPYING (GPL-2.0, from x264's source in third_party/x264) and X264-SOURCE.txt.
+# also gets COPYING (GPL-3.0), licenses/x264-COPYING.txt and SOURCE.txt.
 #
 # The archive must hold every notice its platform and flavour need (the list below and
 # notices.list); a missing one fails, as does a file THIRD_PARTY.md links that notices.list lacks.
@@ -71,19 +71,69 @@ for f in Apache-2.0 BSD-2-Clause CC-BY-SA-4.0 GCC-exception-3.1 GPL-2.0-only GPL
 	required+=("licenses/rust-std/$f.txt")
 done
 if [ $x264 = 1 ]; then
-	src=$(echo "$root"/third_party/x264/x264_*.orig.tar.gz)
-	tar -xOzf "$src" "$(tar -tzf "$src" | grep -m1 '^[^/]*/COPYING$')" >"$dir/COPYING"
-	grep -q 'GNU GENERAL PUBLIC LICENSE' "$dir/COPYING" && grep -q 'Version 2, June 1991' "$dir/COPYING" ||
+	src='x264-b35605ace3ddf7c1a5d67a2eb553f034aef41d55'
+	cp "$root/third_party/GPL-3.0.txt" "$dir/COPYING"
+	grep -q 'GNU GENERAL PUBLIC LICENSE' "$dir/COPYING" && grep -q 'Version 3, 29 June 2007' "$dir/COPYING" &&
+		grep -q 'END OF TERMS AND CONDITIONS' "$dir/COPYING" ||
+		fail "COPYING isn't the GPL-3.0"
+	x264_copying=$dir/licenses/x264-COPYING.txt
+	tar -xOzf "$root/third_party/x264/$src.tar.gz" "$src/COPYING" >"$x264_copying"
+	grep -q 'GNU GENERAL PUBLIC LICENSE' "$x264_copying" && grep -q 'Version 2, June 1991' "$x264_copying" &&
+		grep -q 'END OF TERMS AND CONDITIONS' "$x264_copying" ||
 		fail "x264's COPYING isn't the GPL-2.0"
-	cat >"$dir/X264-SOURCE.txt" <<EOF
-This binary links x264 (GPL-2.0-or-later), so it is distributed under GPL-2.0-or-later as a
-combined work (COPYING); starfold's own source stays MIT (LICENSE).
+	tar -xOzf "$root/third_party/x264/$src.tar.gz" "$src/x264.h" |
+		sed -n '4s/^ \* //p' >"$dir/licenses/x264-copyright.txt"
+	tar -xOzf "$root/third_party/x264/$src.tar.gz" "$src/common/x86/x86inc.asm" |
+		sed -En '4,21s/^;\* ?//p' >"$dir/licenses/x264-LICENSE-x86inc.txt"
+	required+=(licenses/x264-copyright.txt licenses/x264-LICENSE-x86inc.txt)
+	commit=$(git -C "$root" rev-parse HEAD)
+	aom=$(grep '^x264-source/libaom-.*\.tar\.gz$' <<<"$expected")
+	opus=$(grep '^x264-source/opus-[0-9.]*\.tar\.gz$' <<<"$expected")
+	win_opus=$(grep '^x264-source/opus-.*-vcpkg\.tar\.gz$' <<<"$expected")
+	libyuv=$(grep '^x264-source/libyuv-.*\.tar\.gz$' <<<"$expected")
+	ports=$(grep '^x264-source/vcpkg-ports-.*\.tar\.gz$' <<<"$expected")
+	cat >"$dir/SOURCE.txt" <<EOF
+This binary is GPL-3.0-or-later as a combined work (COPYING).
+starfold's own source and the default build are MIT (LICENSE).
+See THIRD_PARTY.md for the other components.
 
-The exact source of the x264 it links is attached to the same GitHub release,
-https://github.com/kyora-sh/starfold/releases/tag/v${version}, and kept in the repository's
-third_party/x264 (licenses/x264-source-README.md says which file each platform's build uses).
+Built from https://github.com/kyora-sh/starfold/tree/$commit
+For published builds, the attachments are on release v${version}.
+
+Unpack a fresh archive of that commit. Do not use a git clone.
+Put the attachments and their .sha256 files beside the unpacked directory.
+Check them there with sha256sum -c *.sha256 (macOS: shasum -a 256 -c *.sha256).
+
+Native Linux build
+Install Rust and the native dependencies in README.md. From the archive root,
+restore libaom and unpack its patches and the locked Rust crates.
+  mkdir -p crates/starfold-aom-sys/aom
+  tar -xzf ../${aom#*/} -C crates/starfold-aom-sys/aom
+  tar -xzf ../starfold-aom-sys-patches.tar.gz -C crates/starfold-aom-sys
+  (cd crates/starfold-aom-sys && sha256sum -c SHA256SUMS)
+  tar -xJf ../starfold-${version}-crates.tar.xz
+The build applies the patches to a copy of libaom.
+
+This binary statically links modified x264 r3222 (GPL-2.0-or-later,
+licenses/x264-COPYING.txt). Build x264 and then starfold offline.
+  mkdir x264
+  cp ../$src.tar.gz x264/
+  tar -xzf ../x264-starfold-r3222-patches.tar.gz -C x264
+  STARFOLD_X264_LIB=\$(x264/build.sh x264/out)
+  export STARFOLD_X264_LIB
+  cargo build --release --features x264 --locked --offline
+
+.github/workflows/release.yml at that commit has the exact commands.
+macOS: aarch64-apple-darwin, OPUS_STATIC=1, PKG_CONFIG_LIBDIR=\$(brew --prefix opus)/lib/pkgconfig
+  Statically linked Opus (BSD-3-Clause) from Homebrew's ${opus#*/}.
+Linux aarch64 (cross-built): aarch64-unknown-linux-gnu, --host aarch64-linux-gnu for x264, CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc, CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc, CXX_aarch64_unknown_linux_gnu=aarch64-linux-gnu-g++, PKG_CONFIG_ALLOW_CROSS=1, PKG_CONFIG_LIBDIR=/usr/lib/aarch64-linux-gnu/pkgconfig:/usr/share/pkgconfig
+Windows: x86_64-pc-windows-gnu, VCPKGRS_TRIPLET=x64-mingw-static, vcpkg 2026.10.16 with the x264 overlay (x264-starfold-r3222-vcpkg-port.tar.gz, --triplet x64-mingw-static)
+  Statically linked Opus (${win_opus#*/}) and libyuv
+  (${libyuv#*/}), both BSD-3-Clause.
+  ${ports#*/} contains the patches vcpkg applies to both.
+For building x264 offline with vcpkg see licenses/x264-source-README.md.
 EOF
-	required+=(COPYING X264-SOURCE.txt)
+	required+=(COPYING licenses/x264-COPYING.txt SOURCE.txt)
 fi
 case $platform in
 linux) required+=(licenses/glibc-copyright.txt licenses/LGPL-2.1.txt licenses/GCC-runtime-copyright.txt licenses/GPL-3.0.txt) ;;

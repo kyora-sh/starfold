@@ -9,7 +9,7 @@
 - **Geist** (SIL Open Font License 1.1, The Geist Project Authors,
   [vercel/geist-font](https://github.com/vercel/geist-font)): the lettering in `assets/` uses its outlines.
 - **x264** (GPL-2.0-or-later), linked only by a build with the `x264` feature. A binary built with
-  x264 is distributed under GPL-2.0-or-later as a combined work; starfold's own source stays MIT. Each
+  x264 is distributed under GPL-3.0-or-later as a combined work; starfold's own source stays MIT. Each
   release attaches the exact x264 source of its Linux, macOS and Windows x264 builds, kept in
   [third_party/x264](third_party/x264/README.md).
 - **libaom** (BSD-2-Clause, Copyright Alliance for Open Media, with the Alliance for Open Media
@@ -55,7 +55,7 @@
   BSD-2-Clause, `COPYING-dav1d`; wasi-libc, MIT with parts under BSD-2-Clause and CC0,
   `COPYING-wasi-libc`) and the Inter font (OFL-1.1, `inter-LICENSE.txt`). Built with its default
   features it links libaom from `starfold-aom-sys`; `--features x264` makes the binary
-  GPL-2.0-or-later as below.
+  GPL-3.0-or-later as below.
 - **`starfold-aom-sys` on crates.io**, `MIT AND BSD-2-Clause AND BSD-3-Clause AND ISC`: its
   bindings and build script (MIT, `LICENSE`) and libaom's source (BSD-2-Clause and the Alliance for
   Open Media Patent License 1.0, `aom/LICENSE`, `aom/PATENTS`), unmodified in `aom/` and changed as
@@ -90,7 +90,7 @@
 
 Each release has exactly two flavours of the binary for each platform. The archive's root holds
 the binary, `LICENSE` (starfold's MIT licence), this file and `README.md`, and in an x264 archive
-`COPYING` and `X264-SOURCE.txt`; `licenses/` holds every other text named here.
+`COPYING` and `SOURCE.txt`; `licenses/` holds every other text named here.
 
 - **Default** (`starfold-<version>-<platform>`), distributed under MIT: starfold (MIT); libaom
   (BSD-2-Clause and the Alliance for Open Media Patent License 1.0) with fastfeat (BSD-3-Clause),
@@ -106,7 +106,17 @@ the binary, `LICENSE` (starfold's MIT licence), this file and `README.md`, and i
   `licenses/GCC-runtime-copyright.txt`), and what is transcribed from
   the Intel libvpl API headers (MIT). On Linux, libyuv, Opus and
   PulseAudio's client library are the system's shared libraries and are not part of the binary.
-- **x264** (`starfold-x264-<version>-<platform>`), distributed under GPL-2.0-or-later as a combined
-  work: all of the above plus x264 (GPL-2.0-or-later; `COPYING`, and `X264-SOURCE.txt` for where
-  its source is). On Linux x264 is the system's shared library, `libx264.so.164`; on macOS and
-  Windows it is linked in.
+- **x264** (`starfold-x264-<version>-<platform>`), distributed under GPL-3.0-or-later as a combined
+  work: all of the above plus x264 (GPL-2.0-or-later, `licenses/x264-COPYING.txt`).
+  `COPYING` is GPL-3.0. `SOURCE.txt` explains how to rebuild. The release statically links
+  x264 r3222 modified to avoid work on unchanged macroblocks.
+
+Both flavours statically link Opus on macOS and Windows and libyuv on Windows.
+The release attaches Homebrew's Opus source and vcpkg's Opus and libyuv sources,
+ports and patches.
+
+The binary includes Apache-2.0-only code in `gethostname` (Linux only), `sync_wrapper` and `ring`
+(Apache-2.0 AND ISC, with code from BoringSSL under Apache-2.0).
+The [FSF](https://www.gnu.org/licenses/quick-guide-gplv3.html) considers Apache-2.0 compatible
+with GPLv3 but not GPLv2. x264 allows any later version, so we use GPL-3.0-or-later for the
+combined work. This is the maintainers' reading and isn't legal advice.

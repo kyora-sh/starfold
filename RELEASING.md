@@ -23,7 +23,7 @@ base install requires nothing). The clients carry no
 binary and no `starfold` command. `starfold-server`'s pure wheel, which its platform wheels are
 made from, is attached to the GitHub release but never published.
 
-The x264 (GPL-2.0-or-later) flavour is a GitHub release download only. Each registry job uses
+The x264 (GPL-3.0-or-later) flavour is a GitHub release download only. Each registry job uses
 trusted publishing: the registry trusts this repository's `release.yml` and swaps the job's GitHub
 OIDC token for a short-lived one. The one stored token is crates.io's bootstrap token for the first
 release (below), an environment secret that is deleted once that release is out. The publishing

@@ -5,7 +5,6 @@
   versions.py pin <kind> <path> <name>        prints the exact version <path> requires of <name>
   versions.py check-pin <kind> <path> <name> <expected>
                                               fails unless that pin is exactly <expected>
-  versions.py dsc-sha256 <.dsc>               prints the .dsc's Checksums-Sha256 lines (sha256 size name)
 
 Kinds:
   cargo <Cargo.toml>          [package] version
@@ -14,7 +13,6 @@ Kinds:
   package-json-file <file>    a package.json's top-level "version"
   wheel <.whl>                the first Version header of the .dist-info/METADATA
   sdist <.tar.gz>             the first Version header of <name>-<version>/PKG-INFO
-  dsc <.dsc>                  the Version field of the source package's paragraph
 
 Pins, the dependency on <name> as exactly one version (`<name>==<version>` under the client extra, or a
 bare version in a package.json; a range, a pin outside the client extra, a second requirement on <name>
@@ -59,13 +57,6 @@ def one(names, where):
     return names[0]
 
 
-def dsc_paragraph(path):
-    lines = open(path, encoding="utf-8").read().splitlines()
-    if lines and lines[0].startswith("-----BEGIN PGP SIGNED MESSAGE-----"):
-        lines = lines[lines.index("") + 1 :]
-    return lines[: lines.index("")] if "" in lines else lines
-
-
 def package_json(kind, path):
     if kind == "package-json":
         with tarfile.open(path) as t:
@@ -98,8 +89,6 @@ def read(kind, path):
         with tarfile.open(path) as t:
             name = one([n for n in t.getnames() if n.count("/") == 1 and n.endswith("/PKG-INFO")], path)
             return header_version(t.extractfile(name).read().decode(), f"{path}:{name}")
-    if kind == "dsc":
-        return header_version("\n".join(dsc_paragraph(path)) + "\n", path)
     fail(f"unknown kind {kind}")
 
 
@@ -162,28 +151,6 @@ def pin(kind, path, dep):
     return v
 
 
-def dsc_sha256(path):
-    """The Checksums-Sha256 rows, which must name exactly the files the Files field lists, once each."""
-    rows, fields, field = {"checksums-sha256": [], "files": []}, {}, None
-    for line in dsc_paragraph(path):
-        if line[:1] in (" ", "\t"):
-            if field in rows and line.strip():
-                rows[field].append(line.split())
-        else:
-            field = line.split(":", 1)[0].strip().lower()
-            fields[field] = fields.get(field, 0) + 1
-    lines = rows["checksums-sha256"]
-    if not lines or any(len(parts) != 3 or not re.fullmatch(r"[0-9a-f]{64}", parts[0]) for parts in lines):
-        fail(f"{path}: no well-formed Checksums-Sha256 field")
-    if fields.get("checksums-sha256") != 1 or fields.get("files") != 1:
-        fail(f"{path}: Checksums-Sha256 and Files must each appear once")
-    named = [parts[2] for parts in lines]
-    files = [parts[-1] for parts in rows["files"]]
-    if len(set(named)) != len(named) or sorted(named) != sorted(files):
-        fail(f"{path}: Checksums-Sha256 names {sorted(named)}, Files lists {sorted(files)}")
-    return lines
-
-
 if __name__ == "__main__":
     args = sys.argv[1:]
     if len(args) == 4 and args[0] == "check":
@@ -196,9 +163,6 @@ if __name__ == "__main__":
             fail(f"{args[2]}: {args[1]} pins {args[3]} at {got!r}, expected {args[4]!r}")
     elif len(args) == 4 and args[0] == "pin":
         print(pin(args[1], args[2], args[3]))
-    elif len(args) == 2 and args[0] == "dsc-sha256":
-        for sha256, size, name in dsc_sha256(args[1]):
-            print(sha256, size, name)
     elif len(args) == 2:
         print(version(args[0], args[1]))
     else:

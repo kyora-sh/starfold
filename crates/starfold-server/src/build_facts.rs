@@ -28,7 +28,7 @@ pub struct Encoder {
     /// Reads `--crf` and `--paintover-crf` only with an uncapped bitrate (`--max-kbps 0`), as
     /// its constant QP; a capped one runs CBR and ignores them.
     pub uncapped_only: bool,
-    /// GPL: a binary that links it is GPL-2.0-or-later as a combined work.
+    /// GPL: a binary that links it is GPL-3.0-or-later as a combined work.
     pub gpl: bool,
 }
 
@@ -257,11 +257,11 @@ pub fn readers(flag: &str) -> Vec<(&'static str, &'static str)> {
         .collect()
 }
 
-/// The licence of this binary: linking a GPL encoder makes it GPL-2.0-or-later as a combined
+/// The licence of this binary: linking a GPL encoder makes it GPL-3.0-or-later as a combined
 /// work; otherwise it stays under starfold's MIT licence.
 pub fn licence() -> &'static str {
     if built().any(|e| e.gpl) {
-        "GPL-2.0-or-later"
+        "GPL-3.0-or-later"
     } else {
         "MIT"
     }
@@ -316,7 +316,7 @@ mod tests {
         assert!(base_encoders().contains(&software_base()));
         assert_eq!(software_h264(), base_encoders().contains(&"x264"));
         assert_eq!(
-            licence() == "GPL-2.0-or-later",
+            licence() == "GPL-3.0-or-later",
             cfg!(any(feature = "x264", feature = "x265"))
         );
         for arm in bench_arms() {

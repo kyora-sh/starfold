@@ -1,0 +1,92 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Elia <83713217+eliahilse@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 11:08:00 +0100
+Subject: [PATCH 8/8] Mark the files modified by starfold
+
+Record the changes and their dates in each modified source file.
+---
+ common/common.h   | 4 ++++
+ common/frame.c    | 4 ++++
+ common/frame.h    | 4 ++++
+ common/mc.c       | 4 ++++
+ encoder/encoder.c | 4 ++++
+ 5 files changed, 20 insertions(+)
+
+diff --git a/common/common.h b/common/common.h
+index 429c33b..c5ba7ff 100644
+--- a/common/common.h
++++ b/common/common.h
+@@ -1,6 +1,10 @@
+ /*****************************************************************************
+  * common.h: misc common functions
+  *****************************************************************************
++ * modified by the starfold project (https://github.com/kyora-sh/starfold)
++ * and contributors, 2026-11-04:
++ * unchanged macroblocks are skipped; see its third_party/x264/patches
++ *
+  * Copyright (C) 2003-2025 x264 project
+  *
+  * Authors: Laurent Aimar <fenrir@via.ecp.fr>
+diff --git a/common/frame.c b/common/frame.c
+index 438886b..17a403a 100644
+--- a/common/frame.c
++++ b/common/frame.c
+@@ -1,6 +1,10 @@
+ /*****************************************************************************
+  * frame.c: frame handling
+  *****************************************************************************
++ * modified by the starfold project (https://github.com/kyora-sh/starfold)
++ * and contributors, 2026-11-04, 2026-11-05, 2026-11-19, 2026-12-21:
++ * unchanged macroblocks are skipped; see its third_party/x264/patches
++ *
+  * Copyright (C) 2003-2025 x264 project
+  *
+  * Authors: Laurent Aimar <fenrir@via.ecp.fr>
+diff --git a/common/frame.h b/common/frame.h
+index 380d17d..c70dcd0 100644
+--- a/common/frame.h
++++ b/common/frame.h
+@@ -1,6 +1,10 @@
+ /*****************************************************************************
+  * frame.h: frame handling
+  *****************************************************************************
++ * modified by the starfold project (https://github.com/kyora-sh/starfold)
++ * and contributors, 2026-11-04:
++ * unchanged macroblocks are skipped; see its third_party/x264/patches
++ *
+  * Copyright (C) 2003-2025 x264 project
+  *
+  * Authors: Laurent Aimar <fenrir@via.ecp.fr>
+diff --git a/common/mc.c b/common/mc.c
+index 1097d8d..bafd1fe 100644
+--- a/common/mc.c
++++ b/common/mc.c
+@@ -1,6 +1,10 @@
+ /*****************************************************************************
+  * mc.c: motion compensation
+  *****************************************************************************
++ * modified by the starfold project (https://github.com/kyora-sh/starfold)
++ * and contributors, 2026-11-04:
++ * unchanged macroblocks are skipped; see its third_party/x264/patches
++ *
+  * Copyright (C) 2003-2025 x264 project
+  *
+  * Authors: Laurent Aimar <fenrir@via.ecp.fr>
+diff --git a/encoder/encoder.c b/encoder/encoder.c
+index 8a9a8de..1ad7779 100644
+--- a/encoder/encoder.c
++++ b/encoder/encoder.c
+@@ -1,6 +1,10 @@
+ /*****************************************************************************
+  * encoder.c: top-level encoder functions
+  *****************************************************************************
++ * modified by the starfold project (https://github.com/kyora-sh/starfold)
++ * and contributors, 2026-11-04, 2026-11-19, 2026-12-21:
++ * unchanged macroblocks are skipped; see its third_party/x264/patches
++ *
+  * Copyright (C) 2003-2025 x264 project
+  *
+  * Authors: Laurent Aimar <fenrir@via.ecp.fr>
+-- 
+2.39.5
+
