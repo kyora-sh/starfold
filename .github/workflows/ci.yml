@@ -26,13 +26,13 @@ jobs:
     runs-on: kyora-8x16
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - run: cat .github/pins.env >> "$GITHUB_ENV"
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: ${{ env.BUN_VERSION }}
       # The proxy test runs startServer under Node with NODE_USE_ENV_PROXY=1 (22.21 or newer).
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: ${{ env.NODE_VERSION }}
       - run: bun install --frozen-lockfile
@@ -56,7 +56,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/embed"
           bash packages/web/embed/pack.sh "$SHA" "$RUNNER_TEMP/embed"
           tar -tzf "$RUNNER_TEMP/embed/starfold-web-embed-$SHA.tgz"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: starfold-web-embed-${{ github.sha }}
           path: ${{ runner.temp }}/embed/starfold-web-embed-*.tgz
@@ -73,7 +73,7 @@ jobs:
       run:
         working-directory: python/starfold
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - run: cat .github/pins.env >> "$GITHUB_ENV"
         working-directory: .
       - uses: astral-sh/setup-uv@v7
@@ -137,7 +137,7 @@ jobs:
     runs-on: kyora-2x4
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - run: cat .github/pins.env >> "$GITHUB_ENV"
       - uses: dtolnay/rust-toolchain@master
         with:
@@ -157,7 +157,7 @@ jobs:
     runs-on: kyora-8x16
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - run: cat .github/pins.env >> "$GITHUB_ENV"
       - uses: dtolnay/rust-toolchain@master
         with:
@@ -170,7 +170,7 @@ jobs:
     runs-on: kyora-8x16
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           submodules: true
       - run: cat .github/pins.env >> "$GITHUB_ENV"
@@ -186,7 +186,7 @@ jobs:
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
           components: clippy, rustfmt
-      - uses: actions/cache@v4
+      - uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
@@ -210,7 +210,7 @@ jobs:
     runs-on: kyora-8x16
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           submodules: true
       - run: cat .github/pins.env >> "$GITHUB_ENV"
@@ -227,7 +227,7 @@ jobs:
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
           components: clippy
-      - uses: actions/cache@v4
+      - uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
@@ -267,7 +267,7 @@ jobs:
     runs-on: kyora-8x16
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           submodules: true
       - run: cat .github/pins.env >> "$GITHUB_ENV"
@@ -279,7 +279,7 @@ jobs:
           deps() { aptq 180 update && aptq 720 install -y libclang-dev libyuv-dev libopus-dev libpulse-dev libxcb1-dev esbuild build-essential cmake nasm yasm perl pkg-config libx265-dev xvfb bindfs; }
           deps || { echo "::warning::package install failed or stalled; repairing and retrying once"; sudo timeout -k 10 180 env DEBIAN_FRONTEND=noninteractive dpkg --configure -a || true; deps; }
       - id: svt-av1
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/arm-libs
           key: arm-libs-svt-av1-${{ runner.os }}-${{ hashFiles('bench/arms/libs.sh') }}
@@ -291,7 +291,7 @@ jobs:
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
           components: clippy
-      - uses: actions/cache@v4
+      - uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
@@ -340,7 +340,7 @@ jobs:
     runs-on: kyora-8x16
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           submodules: true
       - run: cat .github/pins.env >> "$GITHUB_ENV"
@@ -360,7 +360,7 @@ jobs:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
           targets: aarch64-unknown-linux-gnu, x86_64-pc-windows-gnu
           components: clippy
-      - uses: actions/cache@v4
+      - uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
@@ -419,7 +419,7 @@ jobs:
     runs-on: kyora-8x16
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           submodules: true
       - run: cat .github/pins.env >> "$GITHUB_ENV"
@@ -435,7 +435,7 @@ jobs:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
           targets: x86_64-unknown-linux-musl
           components: clippy
-      - uses: actions/cache@v4
+      - uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
@@ -460,7 +460,7 @@ jobs:
       VCPKGRS_TRIPLET: x64-mingw-static
       VCPKG_BINARY_SOURCES: clear;files,${{ github.workspace }}/.vcpkg-cache,readwrite
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           submodules: true
       - run: cat .github/pins.env >> "$GITHUB_ENV"
@@ -469,11 +469,11 @@ jobs:
           aptq() { local limit=$1; shift; sudo timeout -k 10 "$limit" env DEBIAN_FRONTEND=noninteractive apt-get -q -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 "$@"; }
           deps() { aptq 180 update && aptq 720 install -y mingw-w64 nasm cmake ninja-build perl pkg-config libclang-dev esbuild zip unzip; }
           deps || { echo "::warning::package install failed or stalled; repairing and retrying once"; sudo timeout -k 10 180 env DEBIAN_FRONTEND=noninteractive dpkg --configure -a || true; deps; }
-      - uses: actions/cache@v4
+      - uses: actions/cache@v6
         with:
           path: .vcpkg-cache
           key: vcpkg-x64-mingw-static-${{ env.VCPKG_BASELINE }}-x264-libyuv-opus-${{ hashFiles('third_party/x264/**') }}
-      - uses: actions/cache@v4
+      - uses: actions/cache@v6
         with:
           path: .vcpkg-downloads
           key: vcpkg-downloads-${{ env.VCPKG_BASELINE }}-v1
@@ -491,7 +491,7 @@ jobs:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
           targets: x86_64-pc-windows-gnu
           components: clippy
-      - uses: actions/cache@v4
+      - uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
@@ -515,7 +515,7 @@ jobs:
     runs-on: kyora-macos
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           submodules: true
       - run: cat .github/pins.env >> "$GITHUB_ENV"
@@ -538,7 +538,7 @@ jobs:
           } >> "$GITHUB_ENV"
           printf '%s\n' "$prefix/bin" "$prefix/sbin" >> "$GITHUB_PATH"
       - run: brew install opus pkgconf esbuild cmake nasm
-      - uses: actions/cache@v4
+      - uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
@@ -597,7 +597,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
           persist-credentials: false
@@ -636,7 +636,7 @@ jobs:
           copy dav1d.wasm 5000000
           copy COPYING-dav1d 65536
       - if: steps.paths.outputs.run == 'true'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: dav1d-build
           path: |
@@ -662,7 +662,7 @@ jobs:
       run:
         working-directory: docs
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
       - run: cat .github/pins.env >> "$GITHUB_ENV"
@@ -685,7 +685,7 @@ jobs:
         with:
           bun-version: ${{ env.BUN_VERSION }}
       - if: steps.paths.outputs.run == 'true'
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: ${{ env.NODE_VERSION }}
       - if: steps.paths.outputs.run == 'true'
