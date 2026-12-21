@@ -133,16 +133,17 @@ fn fill_uses_each_panes_own_scroll() {
 }
 
 #[test]
-fn small_changes_and_too_few_votes() {
+fn small_changes_few_votes_and_small_parts_of_the_change() {
     let old = picture(384, 192);
     for (w, h) in [(0, 0), (32, 32), (384, 32), (112, 128)] {
         assert!(hints(&old, &shift(&old, 37, w, h)).is_none());
     }
-    for height in [23, 24] {
+    for (height, changed, found) in [(23, 96, false), (24, 96, true), (24, 192, false)] {
         let mut next = old.clone();
         next.video(1);
         next.y[..height * 384].copy_from_slice(&old.y[37 * 384..(37 + height) * 384]);
-        assert_eq!(hints(&old, &next).is_some(), height == 24);
+        next.y[changed * 384..].copy_from_slice(&old.y[changed * 384..]);
+        assert_eq!(hints(&old, &next).is_some(), found, "{height} of {changed}");
     }
 }
 

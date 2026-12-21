@@ -282,8 +282,8 @@ impl Scroll {
         dominant
     }
 
-    // A scroll read from less than a quarter of the change says nothing about the rest of it.
-    fn fills(&self) -> bool {
+    // Matches in less than a quarter of the change are chance, as when one text replaces another.
+    fn scrolled(&self) -> bool {
         let read = |s: &Strip| s.picks.iter().filter(|p| p.dy != 0).count();
         let changed: usize = self.strips.iter().map(|s| s.changed).sum();
         4 * self.strips.iter().map(read).sum::<usize>() >= changed
@@ -315,7 +315,9 @@ impl Scroll {
             strip.ties(left.last(), right.first());
         }
         let dominant = self.dominants()?;
-        let fill = self.fills();
+        if !self.scrolled() {
+            return None;
+        }
         self.hints.fill(0);
         for (b, hints) in self.hints.chunks_exact_mut(cols).enumerate() {
             let y = b * 16;
@@ -354,7 +356,7 @@ impl Scroll {
                 }
             }
             for (c, hint) in hints.iter_mut().enumerate() {
-                if !fill || *hint != 0 || !changed(c) {
+                if *hint != 0 || !changed(c) {
                     continue;
                 }
                 let i = (c / (PITCH / 16)).min(self.strips.len() - 1);
