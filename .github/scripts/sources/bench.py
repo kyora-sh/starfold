@@ -11,7 +11,7 @@ for name, repo in [("libvpx", "webmproject/libvpx"), ("SVT-AV1", "AOMediaCodec/S
     new, sha = u.latest(url, "v")
     if u.number(new) <= u.number(old):
         continue
-    u.change(name, old, new, u.compare(repo, "v" + old, "v" + new))
+    u.change(name, old, new, u.compare(repo, before, sha))
     u.replace(libs, f"{url} v{old} {before}", f"{url} v{new} {sha}")
 
 if u.body:

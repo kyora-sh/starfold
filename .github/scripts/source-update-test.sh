@@ -282,6 +282,8 @@ chmod +x .github/scripts/source-update.sh
 SOURCE=opus TOKEN=test-token step "Prepare update" >log
 grep -Eq '^::stop-commands::[0-9a-f]{32}$' log
 [ "$(sed 1d log)" = "::error::prepare" ] || fail "prepare commands"
+sed -n '/name: Audit Bun/,/name: Prepare/p' "$workflow" | grep -A1 'run: |' | grep -q 'stop-commands' || fail "audit commands"
+if grep -q 'git diff --exit-code' "$here/../workflows/ci.yml"; then fail "dav1d diff output"; fi
 (
 	mkdir -p "$root/workflow/packages/web"
 	cp -R packages/web/dav1d "$root/workflow/packages/web/"
@@ -322,7 +324,7 @@ SH
 	bad='' step "Build dav1d" "$ci" >log
 	stop=$(sed -n '1s/^::stop-commands:://p' log)
 	[[ $stop =~ ^[0-9a-f]{32}$ ]] || fail "dav1d stop"
-	printf '::stop-commands::%s\n::error::upstream\n::%s::\n' "$stop" "$stop" | cmp - log
+	printf '::stop-commands::%s\n::error::upstream' "$stop" | cmp - log
 	[ "$(grep -c test checks)" = 4 ] && [ "$(grep -c head checks)" = 2 ] || fail "checks as nobody"
 	for bad in link directory failed dav1d.wasm COPYING-dav1d; do
 		if bad=$bad step "Build dav1d" "$ci" >log 2>&1; then fail "dav1d $bad"; fi
@@ -806,9 +808,10 @@ grep -q 'options: .*bench' "$workflow" || fail "bench option"
 libs=bench/arms/libs.sh
 grep -qx 'chore: benchmark libraries' "$out/title"
 for repo in "${repos[@]}"; do
-	tag=$(awk -v url="https://github.com/$repo.git" '$2 == url { print $3 }' "$root/seed/$libs")
-	has "fetch https://github.com/$repo.git v98.10.0 $(git -C "$root/${repo##*/}" rev-parse HEAD)" "$diff"
-	has "https://github.com/$repo/compare/$tag...v98.10.0" "$out/body"
+	before=$(awk -v url="https://github.com/$repo.git" '$2 == url { print $4 }' "$root/seed/$libs")
+	after=$(git -C "$root/${repo##*/}" rev-parse HEAD)
+	has "fetch https://github.com/$repo.git v98.10.0 $after" "$diff"
+	has "https://github.com/$repo/compare/$before...$after" "$out/body"
 done
 open_pr bench
 for edit in 's/v98.10.0/v98.10.0-rc1/' 's/v98.10.0 /v98.10.0 f/' 's/v98.10.0 ./v98.10.0 z/' \

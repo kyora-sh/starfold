@@ -49,6 +49,7 @@ jobs:
       - name: Audit Bun dependencies
         if: matrix.source == 'audit'
         run: |
+          echo "::stop-commands::$(openssl rand -hex 16)"
           status=0
           bun audit --audit-level=high || status=1
           (cd docs && bun audit --audit-level=high) || status=1

@@ -151,7 +151,7 @@ def validate():
             versions.append(f"{lib}={new}")
             if old != new:
                 increase(old, new)
-                change(name, old, new, compare(repo, old, new, "v"))
+                change(name, old, new, compare(repo, before, sha))
                 text = text.replace(f"{url} v{old} {before}", f"{url} v{new} {sha}")
         expect(libs, text)
         version = ",".join(versions)

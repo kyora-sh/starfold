@@ -621,12 +621,10 @@ jobs:
           work=$(mktemp -d /tmp/dav1d.XXXXXXXX)
           cp packages/web/dav1d/{build.sh,shim.c} "$work/"
           sudo chown nobody "$work"
-          stop=$(openssl rand -hex 16)
-          echo "::stop-commands::$stop"
+          echo "::stop-commands::$(openssl rand -hex 16)"
           status=0
           sudo -u nobody env HOME="$work" "$work/build.sh" "$work/build" || status=$?
           sudo pkill -KILL -u nobody || true
-          printf '\n::%s::\n' "$stop"
           if [ "$status" != 0 ]; then exit "$status"; fi
           copy() {
             local src="$work/$1" dst="packages/web/dav1d/$1"
@@ -648,7 +646,7 @@ jobs:
       - if: steps.paths.outputs.run == 'true'
         run: |
           git ls-files --error-unmatch packages/web/dav1d/dav1d.wasm packages/web/dav1d/COPYING-dav1d
-          git diff --exit-code -- packages/web/dav1d || {
+          git diff --quiet -- packages/web/dav1d || {
             echo "::error::Commit dav1d.wasm and COPYING-dav1d from the dav1d-build artifact."
             exit 1
           }
