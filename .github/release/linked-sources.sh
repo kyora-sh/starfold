@@ -53,8 +53,8 @@ if not linked or not re.fullmatch(re.escape(stable) + r"(_[0-9]+)?", linked):
 windows)
 	root=${2:?missing vcpkg root}
 	check "vcpkg HEAD" "$(git -C "$root" rev-parse --verify HEAD)" "$vcpkg"
-	check "Opus SHA512" "$(awk '$1 == "SHA512" {print $2}' "$root/ports/opus/portfile.cmake")" "$sha512"
-	check "libyuv REF" "$(awk '$1 == "REF" {print $2}' "$root/ports/libyuv/portfile.cmake")" "$libyuv"
+	check "Opus SHA512" "$(tr -d '\r' <"$root/ports/opus/portfile.cmake" | awk '$1 == "SHA512" {print $2}')" "$sha512"
+	check "libyuv REF" "$(tr -d '\r' <"$root/ports/libyuv/portfile.cmake" | awk '$1 == "REF" {print $2}')" "$libyuv"
 	;;
 *) fail "usage: linked-sources.sh files | macos | windows <vcpkg root>" ;;
 esac
