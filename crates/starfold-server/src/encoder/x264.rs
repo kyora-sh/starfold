@@ -80,9 +80,10 @@ unsafe impl Send for X264 {}
 impl X264 {
     pub fn new(cfg: &EncoderConfig) -> Result<Self, EncodeError> {
         #[cfg(x264_kept_refs)]
-        return Self::open(cfg, kept::enabled());
+        let stored = kept::enabled();
         #[cfg(not(x264_kept_refs))]
-        Self::open(cfg, false)
+        let stored = false;
+        Self::open(cfg, stored)
     }
 
     pub(super) fn open(cfg: &EncoderConfig, stored: bool) -> Result<Self, EncodeError> {
