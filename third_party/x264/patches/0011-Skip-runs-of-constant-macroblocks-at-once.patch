@@ -1,0 +1,182 @@
+From 3daa50f79017da14ee5ec32e6695eafa1c66987e Mon Sep 17 00:00:00 2001
+From: Elia <83713217+eliahilse@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 07:05:00 +0100
+Subject: [PATCH 11/11] Skip runs of constant macroblocks at once
+
+After one macroblock coded by macroblock_skip_constant, the following ones it
+would also take are copied, stored and counted together. The last of a run, a
+row and a slice stay with it, for the state the next macroblock loads.
+Only 4:2:0 without adaptive quantization or a slice size limit. The stream is
+unchanged.
+---
+ encoder/encoder.c     | 82 ++++++++++++++++++++++++++++++++++++++++++-
+ encoder/ratecontrol.c | 10 ++++++
+ encoder/ratecontrol.h |  6 ++++
+ 3 files changed, 97 insertions(+), 1 deletion(-)
+
+diff --git a/encoder/encoder.c b/encoder/encoder.c
+index 1ad7779..5d15cd1 100644
+--- a/encoder/encoder.c
++++ b/encoder/encoder.c
+@@ -2,7 +2,7 @@
+  * encoder.c: top-level encoder functions
+  *****************************************************************************
+  * modified by the starfold project (https://github.com/kyora-sh/starfold)
+- * and contributors, 2026-11-04, 2026-11-19, 2026-12-21:
++ * and contributors, 2026-11-04, 2026-11-19, 2026-12-21, 2026-12-22:
+  * unchanged macroblocks are skipped; see its third_party/x264/patches
+  *
+  * Copyright (C) 2003-2025 x264 project
+@@ -2856,6 +2856,79 @@ static int macroblock_skip_constant( x264_t *h, int mb_x, int mb_y )
+     return 1;
+ }
+ 
++/* Code the macroblocks from mb_x on as macroblock_skip_constant codes each, all but the last
++ * one it would take: that one, and a row's or a slice's last, are left to it, for the state the
++ * next macroblock loads. The one before mb_x was taken by it, so every P_SKIP vector is zero.
++ * Returns how many were coded. */
++static int macroblock_skip_constant_run( x264_t *h, int mb_x, int mb_y )
++{
++    const int row = mb_y * h->mb.i_mb_stride;
++    const int mb_xy = row + mb_x;
++    const uint8_t *info = h->fdec->mb_info;
++    const uint8_t *ref_qp = h->fref[0][0]->effective_qp;
++    const int qp = x264_ratecontrol_mb_qp( h );
++    const int max_qp = X264_MIN( qp, QP_MAX_SPEC );
++    const int end = X264_MIN( row + h->mb.i_mb_width - 1, h->sh.i_last_mb );
++    int last = mb_xy;
++    while( last < end && (info[last] & X264_MBINFO_CONSTANT) && ref_qp[last] <= max_qp )
++        last++;
++    const int count = last - mb_xy - 1;
++    if( count <= 0 )
++        return 0;
++
++    memset( &h->fdec->effective_qp[mb_xy], qp, count );
++    const int bytes = 16 * count * SIZEOF_PIXEL;
++    for( int p = 0; p < 2; p++ )
++    {
++        const int height = p ? 8 : 16;
++        const intptr_t stride = h->fdec->i_stride[p];
++        const intptr_t off = 16 * mb_x + height * mb_y * stride;
++        pixel *dst = &h->fdec->plane[p][off];
++        const pixel *src = &h->fref[0][0]->plane[p][off];
++        for( int y = 0; y < height; y++, dst += stride, src += stride )
++            memcpy( dst, src, bytes );
++        pixel *border = &h->intra_border_backup[mb_y&1][p][mb_x*16];
++        dst -= stride;
++        if( !p )
++            memcpy( border, dst, bytes );
++        else
++            for( int i = 0; i < count; i++, border += 16, dst += 16 )
++                for( int j = 0; j < 8; j++ )
++                {
++                    border[j] = dst[2*j];
++                    border[j+8] = dst[2*j+1];
++                }
++    }
++
++    const int s8x8 = h->mb.i_b8_stride;
++    const int s4x4 = h->mb.i_b4_stride;
++    const int b8_xy = 2*(mb_y * s8x8 + mb_x);
++    const int b4_xy = 4*(mb_y * s4x4 + mb_x);
++    const uint64_t pred = h->param.b_constrained_intra
++        ? (uint8_t)(-1) * 0x0101010101010101ULL : I_PRED_4x4_DC * 0x0101010101010101ULL;
++    h->mb.i_qp = h->mb.i_last_qp;
++    memset( &h->mb.type[mb_xy], P_SKIP, count );
++    memset( &h->mb.partition[mb_xy], D_16x16, count );
++    memset( &h->mb.qp[mb_xy], h->mb.i_qp, count );
++    for( int i = 0; i < count; i++ )
++    {
++        h->mb.slice_table[mb_xy+i] = h->sh.i_first_mb;
++        M64( h->mb.intra4x4_pred_mode[mb_xy+i] ) = pred;
++    }
++    memset( h->mb.non_zero_count[mb_xy], 0, count * sizeof(h->mb.non_zero_count[0]) );
++    memset( &h->mb.cbp[mb_xy], 0, count * sizeof(h->mb.cbp[0]) );
++    memset( &h->mb.mb_transform_size[mb_xy], 0, count );
++    memset( &h->mb.ref[0][b8_xy], 0, 2 * count );
++    memset( &h->mb.ref[0][b8_xy + s8x8], 0, 2 * count );
++    for( int j = 0; j < 4; j++ )
++        memset( &h->mb.mv[0][b4_xy + j*s4x4], 0, 16 * count );
++    for( int i = 0; i < h->i_ref[0]; i++ )
++        memset( &h->mb.mvr[0][i][mb_xy], 0, count * sizeof(h->mb.mvr[0][i][0]) );
++    x264_ratecontrol_mb_skips( h, count );
++    h->stat.frame.i_mb_count[P_SKIP] += count;
++    return count;
++}
++
+ static intptr_t slice_write( x264_t *h )
+ {
+     int i_skip;
+@@ -2884,6 +2957,7 @@ static intptr_t slice_write( x264_t *h )
+     x264_bs_bak_t bs_bak[4];
+     b_deblock &= b_hpel || h->param.b_full_recon || h->param.psz_dump_yuv;
+     b_skip_constant &= !b_deblock;
++    int b_skip_runs = b_skip_constant && CHROMA_FORMAT == CHROMA_420 && !h->param.rc.i_aq_mode && !slice_max_size;
+     bs_realign( &h->out.bs );
+ 
+     /* Slice */
+@@ -2983,6 +3057,12 @@ static intptr_t slice_write( x264_t *h )
+                 i_mb_y++;
+                 i_mb_x = 0;
+             }
++            else if( b_skip_runs )
++            {
++                int count = macroblock_skip_constant_run( h, i_mb_x, i_mb_y );
++                i_mb_x += count;
++                i_skip += count;
++            }
+             continue;
+         }
+ 
+diff --git a/encoder/ratecontrol.c b/encoder/ratecontrol.c
+index a42305c..30731ea 100644
+--- a/encoder/ratecontrol.c
++++ b/encoder/ratecontrol.c
+@@ -1,6 +1,10 @@
+ /*****************************************************************************
+  * ratecontrol.c: ratecontrol
+  *****************************************************************************
++ * modified by the starfold project (https://github.com/kyora-sh/starfold)
++ * and contributors, 2026-12-22:
++ * runs of unchanged macroblocks are counted at once; see its third_party/x264/patches
++ *
+  * Copyright (C) 2005-2025 x264 project
+  *
+  * Authors: Loren Merritt <lorenm@u.washington.edu>
+@@ -1751,6 +1755,12 @@ int x264_ratecontrol_qp( x264_t *h )
+     return x264_clip3( h->rc->qpm + 0.5f, h->param.rc.i_qp_min, h->param.rc.i_qp_max );
+ }
+ 
++/* count macroblocks without bits at h->mb.i_qp, none of them a row's last. */
++void x264_ratecontrol_mb_skips( x264_t *h, int count )
++{
++    h->rc->qpa_aq += count * h->mb.i_qp;
++}
++
+ int x264_ratecontrol_mb_qp( x264_t *h )
+ {
+     x264_emms();
+diff --git a/encoder/ratecontrol.h b/encoder/ratecontrol.h
+index 2ff4fb4..03490b8 100644
+--- a/encoder/ratecontrol.h
++++ b/encoder/ratecontrol.h
+@@ -1,6 +1,10 @@
+ /*****************************************************************************
+  * ratecontrol.h: ratecontrol
+  *****************************************************************************
++ * modified by the starfold project (https://github.com/kyora-sh/starfold)
++ * and contributors, 2026-12-22:
++ * runs of unchanged macroblocks are counted at once; see its third_party/x264/patches
++ *
+  * Copyright (C) 2003-2025 x264 project
+  *
+  * Authors: Loren Merritt <lorenm@u.washington.edu>
+@@ -71,6 +75,8 @@ int  x264_ratecontrol_mb( x264_t *, int bits );
+ int  x264_ratecontrol_qp( x264_t * );
+ #define x264_ratecontrol_mb_qp x264_template(ratecontrol_mb_qp)
+ int  x264_ratecontrol_mb_qp( x264_t *h );
++#define x264_ratecontrol_mb_skips x264_template(ratecontrol_mb_skips)
++void x264_ratecontrol_mb_skips( x264_t *h, int count );
+ #define x264_ratecontrol_end x264_template(ratecontrol_end)
+ int  x264_ratecontrol_end( x264_t *, int bits, int *filler );
+ #define x264_ratecontrol_summary x264_template(ratecontrol_summary)
