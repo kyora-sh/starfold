@@ -83,12 +83,14 @@ updates:
         update-types: ['version-update:semver-major']
       - dependency-name: typescript
         update-types: ['version-update:semver-major']
-      # held at ui and core 16, mdx 14 (PR 173): in 17 the dynamic code block highlights
-      # through @pierre/highlights, which compiles Wasm per request and 500s in the Worker,
-      # and search snippets lose their highlight under raw table rows. lift once both are
-      # fixed upstream
+      # held at ui and core 16.6, mdx 14.2 (PRs 173, 183): in 17 the dynamic code block
+      # highlights through @pierre/highlights, which compiles Wasm per request and 500s in
+      # the Worker. the search engine swap (zbsearch) already came in minor 16.20: search
+      # snippets turn into raw table rows and lose their highlight. patches still come. lift
+      # once search is fixed upstream (compare /api/search for encoder, quic and password)
       - dependency-name: 'fumadocs-*'
-        update-types: ['version-update:semver-major']
+        update-types:
+          ['version-update:semver-major', 'version-update:semver-minor']
     groups:
       # ui, core and mdx majors only build together
       fumadocs:
