@@ -12,7 +12,7 @@ if cmp -s "$patched/lib/libx264.a" "$stock/lib/libx264.a"; then
 elif [ "$?" != 1 ]; then
 	fail "couldn't compare the x264 archives"
 fi
-expected=({1280x720,854x482}-{text,smallwin,scroll,video,corner}-{t1crf,t1vbv,t1tight,t4crf}.h264)
+expected=({1280x720,854x482}-{text,smallwin,scroll,video,corner,neighbour,reference,quantizer,reconfigure,key,nomap}-{t1crf,t1vbv,t1tight,t4crf}.h264)
 for dir in "$patched" "$stock"; do
 	want=$(realpath "$dir/lib/libx264.a")
 	got=$(cat "$dir/streams.linked")

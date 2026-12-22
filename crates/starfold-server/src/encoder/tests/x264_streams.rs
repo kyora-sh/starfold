@@ -2,6 +2,17 @@ use super::*;
 
 const FRAMES: usize = 60;
 
+// mostly still pictures, each with one thing that ends the reuse of an unchanged macroblock's
+// work: a neighbour, the reference, the quantizer, a reconfigure, a key picture, a missing map.
+const CAUSES: [&str; 6] = [
+    "neighbour",
+    "reference",
+    "quantizer",
+    "reconfigure",
+    "key",
+    "nomap",
+];
+
 // draw one frame and return its changed rectangle in pixels.
 fn step(scene: &str, p: &mut Picture, f: usize) -> (usize, usize, usize, usize) {
     let (w, h) = (p.w, p.h);
@@ -49,6 +60,18 @@ fn step(scene: &str, p: &mut Picture, f: usize) -> (usize, usize, usize, usize) 
             p.video(f);
             (0, 0, w, h)
         }
+        "reference" if f % 4 == 1 => {
+            p.texture(f as u32, 0, 0, w, h, f);
+            (0, 0, w, h)
+        }
+        "quantizer" if f % 6 > 2 => (0, 0, 0, 0),
+        cause if CAUSES.contains(&cause) => {
+            // one macroblock, at every column and row in turn, next to still ones.
+            let (x, y) = (f * 7 % w.div_ceil(16) * 16, f * 5 % h.div_ceil(16) * 16);
+            let (x1, y1) = ((x + 16).min(w), (y + 16).min(h));
+            p.texture(f as u32 + 7, x, y, x1, y1, 3);
+            (x, y, x1, y1)
+        }
         _ => unreachable!(),
     }
 }
@@ -58,8 +81,15 @@ fn stream(cfg: &EncoderConfig, scene: &str) -> Vec<u8> {
     let mut p = Picture::new(cfg.width as usize, cfg.height as usize);
     let stride = p.w.div_ceil(16);
     let mut bits = Vec::new();
+    let mixed = !CAUSES.contains(&scene);
     for f in 0..FRAMES + 8 {
-        if f == FRAMES / 2 && cfg.rate.max_kbps > 0 {
+        if scene == "reconfigure" && f % 7 == 6 {
+            let quality = [18.0, 32.0, 24.0][f / 7 % 3];
+            let kbps = cfg.rate.max_kbps / (1 + f as u32 / 7 % 2);
+            enc.set_rate(RateConfig::new(quality, kbps, cfg.fps))
+                .unwrap();
+        }
+        if mixed && f == FRAMES / 2 && cfg.rate.max_kbps > 0 {
             enc.set_rate(RateConfig::new(
                 cfg.rate.quality,
                 cfg.rate.max_kbps / 2,
@@ -74,13 +104,20 @@ fn stream(cfg: &EncoderConfig, scene: &str) -> Vec<u8> {
                 map[row * stride + x0 / 16..row * stride + x1.div_ceil(16)].fill(0);
             }
         }
-        let force_keyframe = f == 35;
+        let force_keyframe = mixed && f == 35 || scene == "key" && matches!(f % 9, 4 | 5);
+        let no_map = mixed && f % 20 == 19 || scene == "nomap" && f % 3 == 1;
+        let qp = match (scene, f % 6) {
+            ("quantizer", 3) if f < FRAMES => Some(20),
+            ("quantizer", 4) if f < FRAMES => Some(14),
+            _ if mixed && f >= FRAMES => Some((24 - (f - FRAMES) as u8 * 2).max(12)),
+            _ => None,
+        };
         let opts = EncodeOptions {
             pts_ms: f as i64 * 16,
             force_keyframe,
-            static_mbs: (f % 20 != 19).then_some(map.as_mut_slice()),
-            refine: (f >= FRAMES).then(|| Refine {
-                qp: (24 - (f - FRAMES) as u8 * 2).max(12),
+            static_mbs: (!no_map).then_some(map.as_mut_slice()),
+            refine: qp.map(|qp| Refine {
+                qp,
                 max_bytes: None,
             }),
         };
@@ -117,7 +154,10 @@ fn x264_streams() {
     let linked = std::fs::read(concat!(env!("OUT_DIR"), "/x264-linked")).unwrap();
     std::fs::write(out.with_added_extension("linked"), linked).unwrap();
     for (w, h) in [(1280, 720), (854, 482)] {
-        for scene in ["text", "smallwin", "scroll", "video", "corner"] {
+        for scene in ["text", "smallwin", "scroll", "video", "corner"]
+            .into_iter()
+            .chain(CAUSES)
+        {
             for (mode, threads, kbps) in [
                 ("t1crf", 1, 0),
                 ("t1vbv", 1, 30_000),
