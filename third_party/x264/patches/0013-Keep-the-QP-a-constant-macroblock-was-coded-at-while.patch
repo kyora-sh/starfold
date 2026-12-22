@@ -1,0 +1,209 @@
+From 462e757be7b3e2692b95d4656edd2371977af150 Mon Sep 17 00:00:00 2001
+From: Elia <83713217+eliahilse@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 22:00:00 +0100
+Subject: [PATCH 13/13] Keep the QP a constant macroblock was coded at while it
+ is copied
+
+A copied macroblock took over the QP of the picture that copied it. As soon as
+the picture QP dropped again, it was coded again, often at a higher QP than its
+pixels already had. With analyse.b_mb_info_true_qp it keeps its own QP and is
+coded again only at a lower one. A picture at a forced QP still codes every
+constant macroblock again, unless the previous picture was as fine: that is what
+sharpens a still screen.
+It is off without mb_info, and with deblocking, AQ, QP-RD, weighted P prediction,
+intra refresh and frame threads, where a copied macroblock's pixels or QP can
+differ from what its label says.
+Without b_mb_info_true_qp the stream is unchanged.
+---
+ encoder/analyse.c     |  9 ++++++---
+ encoder/encoder.c     | 23 +++++++++++++++++++----
+ encoder/ratecontrol.c | 14 +++++++++++++-
+ encoder/ratecontrol.h |  5 ++++-
+ x264.h                |  4 +++-
+ 5 files changed, 45 insertions(+), 10 deletions(-)
+
+diff --git a/encoder/analyse.c b/encoder/analyse.c
+index 9b0dcac..682df5a 100644
+--- a/encoder/analyse.c
++++ b/encoder/analyse.c
+@@ -4,7 +4,8 @@
+  * modified by the starfold project (https://github.com/kyora-sh/starfold)
+  * and contributors, 2026-12-21, 2026-12-22:
+  * optional vertical scroll hints; the caller can choose which
+- * references to retain; see its third_party/x264/patches
++ * references to retain; constant macroblocks can keep the QP they
++ * were coded at; see its third_party/x264/patches
+  *
+  * Copyright (C) 2003-2025 x264 project
+  *
+@@ -3098,7 +3099,7 @@ intra_analysis:
+             if( h->fdec->mb_info && (h->fdec->mb_info[h->mb.i_mb_xy]&X264_MBINFO_CONSTANT) )
+             {
+                 if( !SLICE_MBAFF && (h->fdec->i_frame - h->fref[0][0]->i_frame) == 1 && !h->sh.b_weighted_pred &&
+-                    h->fref[0][0]->effective_qp[h->mb.i_mb_xy] <= h->mb.i_qp )
++                    h->fref[0][0]->effective_qp[h->mb.i_mb_xy] <= x264_ratecontrol_constant_max_qp( h, h->mb.i_qp ) )
+                 {
+                     h->mb.i_partition = D_16x16;
+                     /* Use the P-SKIP MV if we can... */
+@@ -3106,8 +3107,10 @@ intra_analysis:
+                     {
+                         b_skip = 1;
+                         h->mb.i_type = P_SKIP;
++                        if( h->param.analyse.b_mb_info_true_qp )
++                            h->fdec->effective_qp[h->mb.i_mb_xy] = h->fref[0][0]->effective_qp[h->mb.i_mb_xy];
+                     }
+-                    /* Otherwise, just force a 16x16 block. */
++                    /* Otherwise, just force a 16x16 block, whose residual is coded at this QP. */
+                     else
+                     {
+                         h->mb.i_type = P_L0;
+diff --git a/encoder/encoder.c b/encoder/encoder.c
+index a386547..8670f37 100644
+--- a/encoder/encoder.c
++++ b/encoder/encoder.c
+@@ -1254,6 +1254,15 @@ static int validate_parameters( x264_t *h, int b_open )
+     if( h->param.analyse.i_subpel_refine >= 10 && (h->param.analyse.i_trellis != 2 || !h->param.rc.i_aq_mode) )
+         h->param.analyse.i_subpel_refine = 9;
+ 
++    /* A true QP needs a macroblock's pixels to stay as its own QP coded them: deblocking changes
++     * them from a neighbour, QP-RD and intra refresh pick the QP after analysis stored it, weights
++     * change a copy, and with AQ a picture has no single QP. Frame threads would read the previous
++     * picture's average before it is final. Without mb_info there is nowhere to keep it. */
++    if( !h->param.analyse.b_mb_info || h->i_thread_frames > 1 || h->param.b_deblocking_filter ||
++        h->param.rc.i_aq_mode || h->param.analyse.i_subpel_refine >= 10 ||
++        h->param.analyse.i_weighted_pred || h->param.b_intra_refresh )
++        h->param.analyse.b_mb_info_true_qp = 0;
++
+     if( b_open )
+     {
+         const x264_level_t *l = x264_levels;
+@@ -1409,6 +1418,7 @@ static int validate_parameters( x264_t *h, int b_open )
+     BOOLIFY( analyse.b_mixed_references );
+     BOOLIFY( analyse.b_fast_pskip );
+     BOOLIFY( analyse.b_dct_decimate );
++    BOOLIFY( analyse.b_mb_info_true_qp );
+     BOOLIFY( analyse.b_psy );
+     BOOLIFY( analyse.b_psnr );
+     BOOLIFY( analyse.b_ssim );
+@@ -2852,9 +2862,9 @@ static int macroblock_skip_constant( x264_t *h, int mb_x, int mb_y )
+         qp = abs(qp - h->mb.i_last_qp) == 1 ? h->mb.i_last_qp : qp;
+     /* The full path compares against the QP x264_mb_analyse_init_qp codes with, which an
+      * emergency QP above QP_MAX_SPEC only sets lambda from; it stores the QP it analysed at. */
+-    if( h->fref[0][0]->effective_qp[mb_xy] > X264_MIN( qp, QP_MAX_SPEC ) )
++    if( h->fref[0][0]->effective_qp[mb_xy] > x264_ratecontrol_constant_max_qp( h, qp ) )
+         return 0;
+-    h->fdec->effective_qp[mb_xy] = qp;
++    h->fdec->effective_qp[mb_xy] = h->param.analyse.b_mb_info_true_qp ? h->fref[0][0]->effective_qp[mb_xy] : qp;
+ 
+     for( int p = 0; p < (CHROMA444 ? 3 : 1); p++ )
+     {
+@@ -2923,7 +2933,7 @@ static int macroblock_skip_constant_run( x264_t *h, int mb_x, int mb_y )
+     const uint8_t *info = h->fdec->mb_info;
+     const uint8_t *ref_qp = h->fref[0][0]->effective_qp;
+     const int qp = x264_ratecontrol_mb_qp( h );
+-    const int max_qp = X264_MIN( qp, QP_MAX_SPEC );
++    const int max_qp = x264_ratecontrol_constant_max_qp( h, qp );
+     const int end = X264_MIN( row + h->mb.i_mb_width - 1, h->sh.i_last_mb );
+     int last = mb_xy;
+     while( last < end && (info[last] & X264_MBINFO_CONSTANT) && ref_qp[last] <= max_qp )
+@@ -2932,7 +2942,10 @@ static int macroblock_skip_constant_run( x264_t *h, int mb_x, int mb_y )
+     if( count <= 0 )
+         return 0;
+ 
+-    memset( &h->fdec->effective_qp[mb_xy], qp, count );
++    if( h->param.analyse.b_mb_info_true_qp )
++        memcpy( &h->fdec->effective_qp[mb_xy], &ref_qp[mb_xy], count );
++    else
++        memset( &h->fdec->effective_qp[mb_xy], qp, count );
+     const int bytes = 16 * count * SIZEOF_PIXEL;
+     for( int p = 0; p < 2; p++ )
+     {
+@@ -3168,6 +3181,8 @@ reencode:
+                     h->mb.b_skip_mc = 0;
+                     h->mb.b_overflow = 0;
+                     bitstream_restore( h, &bs_bak[BS_BAK_CAVLC_OVERFLOW], &i_skip, 0 );
++                    if( h->param.analyse.b_mb_info_true_qp )
++                        h->fdec->effective_qp[mb_xy] = h->mb.i_qp;
+                     goto reencode;
+                 }
+             }
+diff --git a/encoder/ratecontrol.c b/encoder/ratecontrol.c
+index 30731ea..d13d55c 100644
+--- a/encoder/ratecontrol.c
++++ b/encoder/ratecontrol.c
+@@ -3,7 +3,8 @@
+  *****************************************************************************
+  * modified by the starfold project (https://github.com/kyora-sh/starfold)
+  * and contributors, 2026-12-22:
+- * runs of unchanged macroblocks are counted at once; see its third_party/x264/patches
++ * runs of unchanged macroblocks are counted at once; the QP limit for
++ * copying them; see its third_party/x264/patches
+  *
+  * Copyright (C) 2005-2025 x264 project
+  *
+@@ -1761,6 +1762,17 @@ void x264_ratecontrol_mb_skips( x264_t *h, int count )
+     h->rc->qpa_aq += count * h->mb.i_qp;
+ }
+ 
++/* The highest QP a constant macroblock of the reference may have to be copied at qp.
++ * With b_mb_info_true_qp a picture at a forced QP is there to sharpen: it codes every one again,
++ * unless the previous picture was as fine already. */
++int x264_ratecontrol_constant_max_qp( x264_t *h, int qp )
++{
++    if( h->param.analyse.b_mb_info_true_qp && h->fenc->i_qpplus1 != X264_QP_AUTO &&
++        h->fref[0][0]->f_qp_avg_rc > h->fdec->i_qpplus1 - 1 )
++        return -1;
++    return X264_MIN( qp, QP_MAX_SPEC );
++}
++
+ int x264_ratecontrol_mb_qp( x264_t *h )
+ {
+     x264_emms();
+diff --git a/encoder/ratecontrol.h b/encoder/ratecontrol.h
+index 03490b8..9df7048 100644
+--- a/encoder/ratecontrol.h
++++ b/encoder/ratecontrol.h
+@@ -3,7 +3,8 @@
+  *****************************************************************************
+  * modified by the starfold project (https://github.com/kyora-sh/starfold)
+  * and contributors, 2026-12-22:
+- * runs of unchanged macroblocks are counted at once; see its third_party/x264/patches
++ * runs of unchanged macroblocks are counted at once; the QP limit for
++ * copying them; see its third_party/x264/patches
+  *
+  * Copyright (C) 2003-2025 x264 project
+  *
+@@ -73,6 +74,8 @@ void x264_ratecontrol_set_weights( x264_t *h, x264_frame_t *frm );
+ int  x264_ratecontrol_mb( x264_t *, int bits );
+ #define x264_ratecontrol_qp x264_template(ratecontrol_qp)
+ int  x264_ratecontrol_qp( x264_t * );
++#define x264_ratecontrol_constant_max_qp x264_template(ratecontrol_constant_max_qp)
++int  x264_ratecontrol_constant_max_qp( x264_t *h, int qp );
+ #define x264_ratecontrol_mb_qp x264_template(ratecontrol_mb_qp)
+ int  x264_ratecontrol_mb_qp( x264_t *h );
+ #define x264_ratecontrol_mb_skips x264_template(ratecontrol_mb_skips)
+diff --git a/x264.h b/x264.h
+index 9621bb9..a8389c1 100644
+--- a/x264.h
++++ b/x264.h
+@@ -4,7 +4,8 @@
+  * modified by the starfold project (https://github.com/kyora-sh/starfold)
+  * and contributors, 2026-12-21, 2026-12-22:
+  * optional vertical scroll hints; the caller can choose which
+- * references to retain; see its third_party/x264/patches
++ * references to retain; constant macroblocks can keep the QP they
++ * were coded at; see its third_party/x264/patches
+  *
+  * Copyright (C) 2003-2025 x264 project
+  *
+@@ -433,6 +434,7 @@ typedef struct x264_param_t
+         int          b_psy; /* Toggle all psy optimizations */
+ 
+         int          b_mb_info;            /* Use input mb_info data in x264_picture_t */
++        int          b_mb_info_true_qp; /* A constant macroblock keeps the QP it was coded at while it is copied, so it is coded again only at a lower one. Off without b_mb_info and with deblocking, AQ, QP-RD, weighted P prediction, intra refresh or frame threads. */
+         int          b_mb_info_update; /* Update the values in mb_info according to the results of encoding. */
+ 
+         /* the deadzone size that will be used in luma quantization */
+-- 
+2.39.5 (Apple Git-154)
+

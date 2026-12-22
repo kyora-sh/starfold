@@ -36,6 +36,7 @@ vcpkg_from_gitlab(
         0010-Reuse-the-low-resolution-analysis-of-unchanged-macro.patch
         0011-Skip-runs-of-constant-macroblocks-at-once.patch
         0012-Let-the-caller-choose-which-references-to-retain.patch
+        0013-Keep-the-QP-a-constant-macroblock-was-coded-at-while.patch
 )
 
 function(mark_modified path)

@@ -27,6 +27,7 @@ Its SHA-512 matches the pin in `vcpkg-port/portfile.cmake`. Patch headers give a
 | 0010 | Reuse the low-resolution analysis of macroblocks whose input and neighbours are unchanged. |
 | 0011 | Copy and count runs of constant macroblocks at once. |
 | 0012 | Let the caller choose which references to retain and offer one of them. |
+| 0013 | Keep the QP a constant macroblock was coded at while it is copied, behind a parameter; off without `b_mb_info` and with deblocking, AQ, QP-RD, weighted prediction, intra refresh or frame threads. |
 
 ## Build
 
