@@ -89,7 +89,7 @@ if names != [s for p in files for s in (p.name, str(p))]:
 PY
 	cat >README <<'EOF'
 Unpack in crates/starfold-aom-sys. build.rs copies aom/ and applies the
-patches to the copy in the order listed in patch.rs. Each hunk must match
+patch listed in patch.rs to the copy. Each hunk must match
 at the stated line, without fuzz. Do not patch aom/ yourself.
 EOF
 	printf '{"git":{"sha1":"%s"},"path_in_vcs":"crates/starfold-aom-sys"}\n' "$(git -C "$root" rev-parse HEAD)" >.cargo_vcs_info.json

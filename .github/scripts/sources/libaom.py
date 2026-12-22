@@ -4,16 +4,16 @@ import subprocess
 import sys
 
 import update as u
-from edits import header, header_note, libaom_files
+from edits import header, header_note, libaom_files, libaom_notices, libaom_pin, pin_note
 
 u.drop_token()
 url = "https://aomedia.googlesource.com/aom"
 crate = Path("crates/starfold-aom-sys")
 manifest = crate / "Cargo.toml"
-base, old = u.match(rf'^version = "({u.semver})\+libaom\.({u.semver})"$', manifest.read_text())
 before = u.run("git", "rev-parse", f"HEAD:{crate}/aom")
+base, old, release = libaom_pin(manifest.read_text(), before)
 new, sha = u.latest(url, "v")
-if u.number(new) <= u.number(old):
+if u.number(new) <= u.number(release):
     if old == new and before != sha:
         sys.exit("libaom tag moved")
     sys.exit()
@@ -26,6 +26,12 @@ if u.run("git", "rev-parse", "HEAD", cwd=tree) != sha:
     sys.exit("libaom tag moved during checkout")
 span = f"{before}..{sha}"
 u.change("libaom", old, new, f"{url}/+log/{span}")
+if old != release:
+    ancestor = subprocess.run(["git", "merge-base", "--is-ancestor", before, sha], cwd=tree)
+    if ancestor.returncode == 1:
+        u.body.append(pin_note)
+    else:
+        ancestor.check_returncode()
 u.scan(u.run("git", "log", "--format=%s", span, cwd=tree))
 headers = subprocess.check_output(["git", "diff", "-z", "--name-only", "--no-renames", span,
                                    "--", ":(glob)aom/*.h"], cwd=tree).decode().split("\0")[:-1]
@@ -33,8 +39,8 @@ for name in headers:
     u.check(header, name)
 u.body.append(header_note + "\n" + ("\n".join(headers) or "None"))
 
-for notice in sorted(Path("third_party/libaom").iterdir()):
-    path = notice.name
+for path in libaom_notices:
+    notice = Path("third_party/libaom", path)
     if path.startswith("LICENSE-"):
         path = f"third_party/{path.removeprefix('LICENSE-')}/LICENSE"
     entry = u.run("git", "ls-tree", sha, "--", path, cwd=tree)

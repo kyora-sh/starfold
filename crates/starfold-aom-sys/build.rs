@@ -1,14 +1,14 @@
 //! Builds libaom's AV1 encoder from the `aom` submodule: real-time only, no decoder, a
 //! static library, nothing taken from the system. Checks the source and its tools before
-//! cmake starts, then builds a copy with ten intra block copy and scroll hint patches from `patches/`.
+//! cmake starts, then builds a copy with the scroll hint patch from `patches/`.
 
 mod patch;
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-/// The libaom commit `aom` is pinned at: v3.15.3.
-const COMMIT: &str = "b141d9c45db236335351c8a4b2a14b3ade27c937";
+/// `aom` is pinned at v3.15.3-536-gd55148739f.
+const COMMIT: &str = "d55148739ff4b10542a3d4ec080170d5cf08caf8";
 const SUBMODULE: &str = "crates/starfold-aom-sys/aom";
 /// libaom's CMakeLists.txt: `cmake_minimum_required(VERSION 3.16)`.
 const CMAKE_MIN: (u32, u32) = (3, 16);
@@ -122,7 +122,7 @@ fn check_source(src: &Path) {
     };
     if head != COMMIT {
         fail(&format!(
-            "{SUBMODULE} is at {head}, but starfold builds libaom {COMMIT} (v3.15.3).\n{fix}"
+            "{SUBMODULE} is at {head}, but starfold builds libaom {COMMIT} (v3.15.3-536-gd55148739f).\n{fix}"
         ));
     }
     match git(src, &["status", "--porcelain", "--untracked-files=no"]) {

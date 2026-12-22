@@ -34,13 +34,13 @@ for repo in "${repos[@]}"; do
 	git -C "$lib" tag -a v98.10.0 -m release
 	git -C "$lib" tag v99.0.0-rc1
 done
-mkdir -p aom/aom/internal aom/third_party/{fastfeat,vector,x86inc}
+mkdir -p aom/aom/internal aom/third_party/{fastfeat,x86inc}
 echo old >aom/aom/internal/nested.h
 git -C aom add .
 git -C aom commit -qm nested
 aom=$(git -C aom rev-parse HEAD)
 x264=$(git -C x264 rev-parse HEAD)
-for notice in aom/{LICENSE,PATENTS} aom/third_party/{fastfeat,vector,x86inc}/LICENSE; do
+for notice in aom/{LICENSE,PATENTS} aom/third_party/{fastfeat,x86inc}/LICENSE; do
 	echo "new $notice" >"$notice"
 done
 echo old >aom/aom/new.h
@@ -63,6 +63,10 @@ cd "$root/seed"
 sys=crates/starfold-aom-sys
 old=$(sed -n 's/^const COMMIT: .*"\([a-f0-9]*\)";$/\1/p' "$sys/build.rs")
 sed -i.bak "s/$old/$aom/g" "$sys/build.rs" "$sys/src/lib.rs" README.md THIRD_PARTY.md
+sed -E -i.bak 's/((libaom\.|v)[0-9.]+)-[0-9]+-g[0-9a-f]+/\1/g' \
+	"$sys/Cargo.toml" Cargo.lock "$sys/build.rs" "$sys/src/lib.rs"
+sed -E -i.bak 's/upstream libaom main \(unreleased, after (v[0-9.]+)\)/libaom \1/; s/ starfold will move to the next release tag\.//' \
+	README.md THIRD_PARTY.md
 cat >"$sys/patches/test.patch" <<'PATCH'
 --- a/aom/new.h
 +++ b/aom/new.h
@@ -502,6 +506,9 @@ mv "$out/body.bak" "$out/body"
 git restore "$linked"
 
 prepared libaom
+git diff --cached --binary --no-renames HEAD -- . ":(exclude)$sys/aom" >"$diff"
+reject libaom "missing libaom gitlink"
+git diff --cached --binary --no-renames HEAD >"$diff"
 : >"$root/calls"
 open_pr libaom
 has --draft "$root/calls"
@@ -575,7 +582,7 @@ for notice in third_party/libaom/*; do
 done
 checkout shifted
 cp third_party/libaom/{LICENSE,PATENTS} "$root/aom/"
-for lib in fastfeat vector x86inc; do
+for lib in fastfeat x86inc; do
 	cp "third_party/libaom/LICENSE-$lib" "$root/aom/third_party/$lib/LICENSE"
 done
 echo extra >"$root/aom/aom/new.h"
@@ -593,12 +600,12 @@ has test.patch "$root/sent"
 [ "$(git -C "$root/origin" rev-parse "update/libaom:$sys/aom")" = "$(git -C "$root/aom" rev-parse HEAD)" ]
 echo "ok   prerelease ignored and shifted hunk rejected"
 checkout missing-notice
-git -C "$root/aom" rm -q third_party/vector/LICENSE
+git -C "$root/aom" rm -q third_party/x86inc/LICENSE
 git -C "$root/aom" commit -qm missing
 git -C "$root/aom" tag v98.1.2
 if "$here/source-update.sh" libaom >log 2>&1; then fail "missing notice"; fi
 grep -qx failed "$out/status" || fail "missing notice status"
-has "missing upstream notice third_party/vector/LICENSE" log
+has "missing upstream notice third_party/x86inc/LICENSE" log
 
 checkout header-url
 touch "$root/header"
@@ -612,9 +619,9 @@ for bad in symlink executable parent header; do
 		cd "$root/aom"
 		git checkout -q v98.1.0
 		case $bad in
-		symlink) rm LICENSE; ln -s PATENTS LICENSE ;;
+		symlink) rm third_party/x86inc/LICENSE; ln -s ../fastfeat/LICENSE third_party/x86inc/LICENSE ;;
 		executable) chmod +x LICENSE ;;
-		parent) git rm -qr third_party/vector; ln -s fastfeat third_party/vector ;;
+		parent) git rm -qr third_party/x86inc; ln -s fastfeat third_party/x86inc ;;
 		header) touch aom/bad-name.h ;;
 		esac
 		git add -A
@@ -623,11 +630,75 @@ for bad in symlink executable parent header; do
 	)
 	if "$here/source-update.sh" libaom >log 2>&1; then fail "libaom $bad"; fi
 	case $bad in
-	parent) has "missing upstream notice" log ;;
+	parent) has "missing upstream notice third_party/x86inc/LICENSE" log ;;
 	header) has "expected aom/" log ;;
 	*) has "expected 100644 blob" log ;;
 	esac
 done
+
+git -C "$root/aom" checkout -q v98.1.0
+git -C "$root/aom" tag v98.2.0
+git -C "$root/aom" commit -q --allow-empty -m pin
+pin=$(git -C "$root/aom" rev-parse HEAD)
+description=98.2.0-1-g${pin:0:10}
+pin_libaom() {
+	checkout "$1"
+	local version
+	version=$(sed -n 's/^version = ".*+libaom\.\([0-9.]*\)"$/\1/p' "$sys/Cargo.toml")
+	sed -i.bak "s/+libaom.$version/+libaom.$description/" "$sys/Cargo.toml" Cargo.lock
+	sed -i.bak "s/$aom/$pin/g; s/v$version/v$description/g; s/\"v$description\"/\"v98.2.0\"/" \
+		"$sys/build.rs" "$sys/src/lib.rs"
+	sed -i.bak "s/$aom/$pin/g; s/libaom v$version/upstream libaom main (unreleased, after v98.2.0)/; /$pin/s/$/ starfold will move to the next release tag./" \
+		README.md THIRD_PARTY.md
+	git update-index --cacheinfo "160000,$pin,$sys/aom"
+	git commit -qam pin
+}
+pin_libaom pinned
+"$here/source-update.sh" libaom
+grep -qx up-to-date "$out/status"
+git diff --exit-code HEAD
+pin_libaom moved
+git update-index --cacheinfo "160000,$aom,$sys/aom"
+git commit -qm moved
+if "$here/source-update.sh" libaom >log 2>&1; then fail "moved pin"; fi
+has "libaom pin moved" log
+for hash in "${pin:0:9}" "${pin}0"; do
+	description=98.2.0-1-g$hash pin_libaom "pin-${#hash}"
+	if "$here/source-update.sh" libaom >log 2>&1; then fail "pin length ${#hash}"; fi
+	has "expected one match" log
+done
+
+for release in 98.2.1 98.2.2 98.2.3; do
+	git -C "$root/origin" update-ref -d refs/heads/update/libaom
+	rm -f "$root/sent"
+	pin_libaom "pin-$release"
+	if [ "$release" = 98.2.3 ]; then git -C "$root/aom" checkout -q v98.2.0; fi
+	if [ "$release" != 98.2.1 ]; then git -C "$root/aom" commit -q --allow-empty -m release; fi
+	git -C "$root/aom" tag "v$release"
+	"$here/source-update.sh" libaom
+	grep -qx updated "$out/status"
+	has "libaom $description to $release" "$out/body"
+	has "/+log/$pin..$(git -C "$root/aom" rev-parse HEAD)" "$out/body"
+	for file in "$sys/Cargo.toml" Cargo.lock; do has "+libaom.$release\"" "$file"; done
+	if [ "$release" = 98.2.1 ]; then
+		if grep -Fq 'Subproject commit' "$diff"; then fail "tag on pin changed gitlink"; fi
+		has 'assert_eq!(version, "v98.2.0")' "$sys/src/lib.rs"
+		open_pr libaom "$PWD"
+		has "libaom $description to $release" "$root/sent"
+	else
+		has "assert_eq!(version, \"v$release\")" "$sys/src/lib.rs"
+	fi
+	for file in README.md THIRD_PARTY.md; do has "libaom v$release at commit" "$file"; done
+	note="does not contain the pinned commit"
+	if [ "$release" = 98.2.3 ]; then
+		has "$note" "$out/body"
+		open_pr libaom "$PWD"
+		has "$note" "$root/sent"
+	elif grep -Fq "$note" "$out/body"; then
+		fail "release contains pin"
+	fi
+done
+echo "ok   libaom commit pin and release ancestry"
 
 checkout unsafe-archive
 touch "$root/archive-error"

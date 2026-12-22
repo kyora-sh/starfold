@@ -125,7 +125,7 @@ for f in "$pkgdir"/*.crate; do
 		# MIT; libaom's BSD-2-Clause and patent licence; its third_party/ BSD-3-Clause and ISC.
 		for want in LICENSE aom/LICENSE aom/PATENTS aom/third_party/fastfeat/LICENSE \
 			aom/third_party/highway/LICENSE-BSD3 aom/third_party/libwebm/LICENSE.TXT \
-			aom/third_party/libyuv/LICENSE aom/third_party/vector/LICENSE aom/third_party/x86inc/LICENSE \
+			aom/third_party/libyuv/LICENSE aom/third_party/x86inc/LICENSE \
 			patch.rs $(cd crates/starfold-aom-sys && ls patches/*.patch); do
 			grep -qxF "$want" <<<"$files" || { echo "::error::$f lacks $want"; exit 1; }
 		done

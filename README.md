@@ -146,11 +146,12 @@ Rust, a C++ compiler, clang, pkg-config, libyuv, libopus, libpulse and esbuild;
 toolchain).
 
 The default software encoder is libaom (BSD-2-Clause), for AV1 (the `libaom` feature, on by
-default; `--encoder libaom`). It is built from source, libaom v3.15.3 at commit
-`b141d9c45db236335351c8a4b2a14b3ade27c937`, which is the git submodule
-`crates/starfold-aom-sys/aom`, and is linked statically, so no system libaom is used and the
-binary stays under MIT. That build also needs git, cmake 3.16 or newer, perl and, on x86_64, nasm
-(or yasm); the build stops before compiling and names any that are missing:
+default; `--encoder libaom`). It uses upstream libaom main (unreleased, after v3.15.3) at commit
+`d55148739ff4b10542a3d4ec080170d5cf08caf8`. starfold will move to the next release tag.
+The source is the git submodule `crates/starfold-aom-sys/aom`. The build links it statically,
+so no system libaom is used and the binary stays under MIT. That build also needs git, cmake 3.16
+or newer, perl and, on x86_64, nasm (or yasm). The build stops before compiling and names
+any that are missing:
 
 | System         | Install                                                                          |
 | -------------- | -------------------------------------------------------------------------------- |
@@ -159,11 +160,12 @@ binary stays under MIT. That build also needs git, cmake 3.16 or newer, perl and
 | macOS          | `brew install cmake nasm` (perl and libclang come with `xcode-select --install`) |
 
 Clone with the submodule (`git clone --recursive`, or `git submodule update --init` in an existing
-clone). The build copies that source and applies ten patches for intra block copy and scroll hints
-in `crates/starfold-aom-sys/patches`. It checks that the submodule is at that commit with no file
-changed, so it needs the submodule's git metadata. GitHub's "Download ZIP" and its automatic source
-archives contain neither. For releases after 0.5.0, follow `SOURCE.txt` in the x264 archive to build
-offline.
+clone). The build applies [one patch](crates/starfold-aom-sys/patches/0001-scroll-hints.patch)
+to a copy of that source. It lets the server pass scroll hints to libaom at control ID 1000.
+It also turns off `split_for_chroma_detail`, which splits blocks to preserve small coloured
+details. The build checks that the submodule is at that commit with no file changed, so it
+needs the submodule's git metadata. GitHub's "Download ZIP" and its automatic source archives
+contain neither. For releases after 0.5.0, follow `SOURCE.txt` in the x264 archive to build offline.
 
 H.264 in software is x264, an optional feature: `--features x264` adds it (`--encoder x264`) and
 makes it the base stream's encoder where there is no hardware H.264 one. It builds on x86_64
