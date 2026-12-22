@@ -647,8 +647,9 @@ mod scroll_streams {
         let page = text(w, h + 3 * dy);
         let stream = |lines: Option<usize>| {
             let mut enc = Aom::new(&config(Backend::Libaom, w as u32, h as u32, 0)).unwrap();
-            if let Some(lines) = lines {
-                enc.scroll_hints_sized(w, lines);
+            match lines {
+                Some(lines) => enc.scroll_hints_sized(w, lines),
+                None => enc.scroll_hints(false, false),
             }
             let mut p = Picture::new(w, h);
             let mut scrolls = Vec::new();
