@@ -24,6 +24,26 @@ struct PaBufferAttr {
 }
 type StreamCb = unsafe extern "C" fn(*mut c_void, usize, *mut c_void);
 type EventCb = unsafe extern "C" fn(*mut c_void, u32, u32, *mut c_void);
+type SinkInputCb = unsafe extern "C" fn(*mut c_void, *const PaSinkInputInfo, c_int, *mut c_void);
+/// The start of pa_sink_input_info, up to the last field read here.
+#[repr(C)]
+struct PaSinkInputInfo {
+    index: u32,
+    name: *const c_char,
+    owner_module: u32,
+    client: u32,
+    sink: u32,
+    sample_spec: PaSampleSpec,
+    channel_map: [u32; 33],
+    volume: [u32; 33],
+    buffer_usec: u64,
+    sink_usec: u64,
+    resample_method: *const c_char,
+    driver: *const c_char,
+    mute: c_int,
+    proplist: *mut c_void,
+    corked: c_int,
+}
 #[link(name = "pulse")]
 extern "C" {
     fn pa_mainloop_new() -> *mut c_void;
@@ -48,6 +68,11 @@ extern "C" {
         cb: *const c_void,
         data: *mut c_void,
     ) -> *mut c_void;
+    fn pa_context_get_sink_input_info_list(
+        c: *mut c_void,
+        cb: SinkInputCb,
+        data: *mut c_void,
+    ) -> *mut c_void;
     fn pa_context_disconnect(c: *mut c_void);
     fn pa_context_unref(c: *mut c_void);
     fn pa_stream_new(
@@ -63,6 +88,7 @@ extern "C" {
         flags: c_int,
     ) -> c_int;
     fn pa_stream_get_state(s: *mut c_void) -> c_int;
+    fn pa_stream_get_device_name(s: *mut c_void) -> *const c_char;
     fn pa_stream_peek(s: *mut c_void, data: *mut *const c_void, bytes: *mut usize) -> c_int;
     fn pa_stream_drop(s: *mut c_void) -> c_int;
     fn pa_stream_set_buffer_attr(
@@ -98,14 +124,13 @@ const FRAME: usize = 480;
 
 /// Reads this long carry the sound while something plays.
 const LIVE: usize = FRAME;
-/// Reads this long are enough to notice sound after silence; the viewer's jitter buffer
-/// holds more than one of them.
+/// Reads this long carry on while no program plays; one that starts is announced by an event.
 const IDLE: usize = 10 * FRAME;
 /// Silence for this long goes over to IDLE reads.
 const QUIET_FRAMES: u32 = 200;
 
-/// How long the reads should be: LIVE from the first sound, or from a program starting to
-/// play, until QUIET_FRAMES of silence.
+/// How long the reads should be: IDLE after QUIET_FRAMES of silence without a program that
+/// could end it unannounced, otherwise LIVE.
 #[derive(Default)]
 struct Pacing {
     silent: u32,
@@ -122,8 +147,8 @@ impl Pacing {
     fn wake(&mut self) {
         self.silent = 0;
     }
-    fn read(&self) -> usize {
-        if self.silent >= QUIET_FRAMES {
+    fn read(&self, playing: bool) -> usize {
+        if self.silent >= QUIET_FRAMES && !playing {
             IDLE
         } else {
             LIVE
@@ -148,9 +173,35 @@ fn buffers(read: usize) -> PaBufferAttr {
     }
 }
 
-unsafe extern "C" fn sink_input_event(_: *mut c_void, event: u32, _: u32, started: *mut c_void) {
+/// The programs with a playback stream, as PulseAudio's callbacks report them.
+struct Players {
+    changed: Cell<bool>,
+    started: Cell<bool>,
+    /// One was not paused in the list being received.
+    seen: Cell<bool>,
+    /// One was not paused in the last whole list, or there is no such list.
+    playing: Cell<bool>,
+}
+
+unsafe extern "C" fn sink_input_event(_: *mut c_void, event: u32, _: u32, players: *mut c_void) {
+    let players = &*(players as *const Players);
+    players.changed.set(true);
     if event & EVENT_TYPE != EVENT_REMOVE {
-        (*(started as *const Cell<bool>)).set(true);
+        players.started.set(true);
+    }
+}
+
+unsafe extern "C" fn sink_input_listed(
+    _: *mut c_void,
+    input: *const PaSinkInputInfo,
+    end: c_int,
+    players: *mut c_void,
+) {
+    let players = &*(players as *const Players);
+    if end != 0 {
+        players.playing.set(players.seen.take() || end < 0);
+    } else if (*input).corked == 0 {
+        players.seen.set(true);
     }
 }
 
@@ -159,8 +210,9 @@ struct Recording {
     main: *mut c_void,
     context: *mut c_void,
     stream: *mut c_void,
-    /// A program started or resumed playing since the last look.
-    started: Box<Cell<bool>>,
+    players: Box<Players>,
+    /// The device records what a sink plays, so only a program playing can end its silence.
+    monitor: bool,
     read: usize,
 }
 
@@ -178,7 +230,13 @@ impl Recording {
                 main,
                 context: pa_context_new(pa_mainloop_get_api(main), name.as_ptr()),
                 stream: std::ptr::null_mut(),
-                started: Box::new(Cell::new(false)),
+                players: Box::new(Players {
+                    changed: Cell::new(true),
+                    started: Cell::new(false),
+                    seen: Cell::new(false),
+                    playing: Cell::new(true),
+                }),
+                monitor: false,
                 read: LIVE,
             };
             if pa_context_connect(r.context, std::ptr::null(), 0, std::ptr::null()) < 0 {
@@ -197,8 +255,10 @@ impl Recording {
                 return Err(r.error());
             }
             r.until(STREAM_READY, |r| pa_stream_get_state(r.stream))?;
-            let started = &*r.started as *const Cell<bool> as *mut c_void;
-            pa_context_set_subscribe_callback(r.context, Some(sink_input_event), started);
+            let source = pa_stream_get_device_name(r.stream);
+            r.monitor =
+                !source.is_null() && CStr::from_ptr(source).to_bytes().ends_with(b".monitor");
+            pa_context_set_subscribe_callback(r.context, Some(sink_input_event), r.data());
             release(pa_context_subscribe(
                 r.context,
                 SUBSCRIBE_SINK_INPUTS,
@@ -207,6 +267,25 @@ impl Recording {
             ));
             Ok(r)
         }
+    }
+
+    fn data(&self) -> *mut c_void {
+        &*self.players as *const Players as *mut c_void
+    }
+
+    /// Whether a program may be playing; asks for a new list after each change.
+    fn playing(&self) -> bool {
+        if self.players.changed.take() {
+            self.players.playing.set(true);
+            unsafe {
+                release(pa_context_get_sink_input_info_list(
+                    self.context,
+                    sink_input_listed,
+                    self.data(),
+                ));
+            }
+        }
+        self.players.playing.get() || !self.monitor
     }
 
     fn error(&self) -> c_int {
@@ -372,10 +451,10 @@ pub fn spawn(device: String, bitrate: i32, hub: Arc<Hub>) {
                         }
                     }
                     pcm.drain(..whole);
-                    if rec.started.take() {
+                    if rec.players.started.take() {
                         pacing.wake();
                     }
-                    rec.set_read(pacing.read());
+                    rec.set_read(pacing.read(rec.playing()));
                 }
                 drop(rec);
                 log::info!("audio capture stopped");
@@ -394,9 +473,17 @@ mod tests {
         for _ in 1..QUIET_FRAMES {
             p.frame(true);
         }
-        assert_eq!(p.read(), LIVE);
+        assert_eq!(p.read(false), LIVE);
         p.frame(true);
-        assert_eq!(p.read(), IDLE);
+        assert_eq!(p.read(false), IDLE);
+    }
+
+    #[test]
+    fn reads_stay_short_while_a_silent_program_plays() {
+        let mut p = Pacing::default();
+        (0..QUIET_FRAMES).for_each(|_| p.frame(true));
+        assert_eq!(p.read(true), LIVE);
+        assert_eq!(p.read(false), IDLE);
     }
 
     #[test]
@@ -404,13 +491,13 @@ mod tests {
         for sound in [true, false] {
             let mut p = Pacing::default();
             (0..QUIET_FRAMES).for_each(|_| p.frame(true));
-            assert_eq!(p.read(), IDLE);
+            assert_eq!(p.read(false), IDLE);
             if sound {
                 p.frame(false);
             } else {
                 p.wake();
             }
-            assert_eq!(p.read(), LIVE);
+            assert_eq!(p.read(false), LIVE);
         }
     }
 }
