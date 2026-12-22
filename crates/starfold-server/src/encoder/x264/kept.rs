@@ -20,8 +20,6 @@ const HOLD_MULTIPLE: usize = 2;
 const OFFER_PERCENT: usize = 25;
 // Two pictures this close are the same screen: the newer replaces the older.
 const SAME_PERCENT: usize = 5;
-// So are two that differ by this much of the switch, as a window typed in since its last visit.
-const SAME_SWITCH_PERCENT: usize = 25;
 // One block in this many stands for the others, in a pattern that crosses every row and column.
 const SAMPLE: usize = 8;
 
@@ -37,6 +35,8 @@ struct Picture {
 pub(super) struct Kept {
     current: Picture,
     kept: Vec<Picture>,
+    /// The slot the working picture returned to, however much it has changed since.
+    from: Option<usize>,
     spare: Vec<Vec<u64>>,
     pending: Vec<u64>,
     recent: VecDeque<(i64, usize)>,
@@ -147,9 +147,10 @@ impl Kept {
                     .zip(&self.current.blocks)
                     .filter(|(a, b)| a != b)
                     .count();
-                d * 100 <= (blocks * SAME_PERCENT).max(n * SAME_SWITCH_PERCENT)
+                d * 100 <= blocks * SAME_PERCENT
             };
-            plan.hold = Some(match self.kept.iter().position(same) {
+            let older = self.from.filter(|&i| plan.offer != Some(i));
+            plan.hold = Some(match self.kept.iter().position(same).or(older) {
                 Some(i) => i,
                 None if self.kept.len() < KEPT => self.kept.len(),
                 // never the one on offer: this picture still reads it, but the next return wants it
@@ -179,13 +180,14 @@ impl Kept {
         self.coded += 1;
         if key {
             self.recent.clear();
+            self.from = None;
             self.spare.extend(self.kept.drain(..).map(|k| k.blocks));
         } else {
             if plan.changed > 0 {
                 self.recent.push_back((ms, plan.changed));
             }
-            if let Some(i) = plan.offer {
-                self.kept[i].used = self.coded;
+            if plan.offer.is_some() || plan.hold.is_some() {
+                self.from = plan.offer;
             }
             if let Some(i) = plan.hold {
                 let blocks = self.spare.pop().unwrap_or_default();
