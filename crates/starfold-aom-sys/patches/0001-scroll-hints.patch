@@ -24,17 +24,25 @@ commit, refresh this patch's context and keep both parts unless measurements say
 
 --- a/aom/aomcx.h
 +++ b/aom/aomcx.h
-@@ -1673,6 +1673,9 @@ enum aome_enc_control_id {
+@@ -1692,6 +1692,17 @@ enum aome_enc_control_id {
     */
-   AV1E_SET_MODE_REF_DELTA_ENABLED = 176,
+   AV1E_SET_CQ_QINDEX = 177,
 
-+  /*!\brief Set vertical motion hints for the next encode. Clear with NULL. */
-+  AV1E_SET_SCROLL_HINTS = 1000, /* starfold only, kept clear of upstream IDs */
++  /*!\brief Codec control function to set vertical motion hints for the next
++   * encode, const aom_scroll_hints_t* parameter.
++   *
++   * NULL clears the hints. Returns #AOM_CODEC_INVALID_PARAM and keeps the
++   * current hints if cols or lines is not positive.
++   *
++   * \note starfold only. The ID is above the maximum below to stay clear of
++   * upstream IDs.
++   */
++  AV1E_SET_SCROLL_HINTS = 1000,
 +
-   /*!\brief Codec control function to set constant / constrained quality index
-    * directly, unsigned int parameter.
-    *
-@@ -1755,6 +1758,15 @@ typedef struct aom_active_map {
+   // Any new encoder control IDs should be added above.
+   // Maximum allowed encoder control ID is 229.
+   // No encoder control ID should be added below.
+@@ -1755,6 +1766,15 @@ typedef struct aom_active_map {
    unsigned int cols; /**< number of cols */
  } aom_active_map_t;
 
@@ -50,7 +58,7 @@ commit, refresh this patch's context and keep both parts unless measurements say
  /*!\brief  aom image scaling mode
   *
   * This defines the data structure for image scaling mode
-@@ -2000,6 +2012,9 @@ AOM_CTRL_USE_TYPE(AOME_SET_ROI_MAP, aom_roi_map_t *)
+@@ -2000,6 +2020,9 @@ AOM_CTRL_USE_TYPE(AOME_SET_ROI_MAP, aom_roi_map_t *)
  AOM_CTRL_USE_TYPE(AOME_SET_ACTIVEMAP, aom_active_map_t *)
  #define AOM_CTRL_AOME_SET_ACTIVEMAP
 
@@ -62,7 +70,7 @@ commit, refresh this patch's context and keep both parts unless measurements say
 
 --- a/av1/av1_cx_iface.c
 +++ b/av1/av1_cx_iface.c
-@@ -4073,6 +4073,17 @@ static aom_codec_err_t ctrl_set_roi_map(aom_codec_alg_priv_t *ctx,
+@@ -4073,6 +4073,18 @@ static aom_codec_err_t ctrl_set_roi_map(aom_codec_alg_priv_t *ctx,
    return AOM_CODEC_INVALID_PARAM;
  }
 
@@ -70,6 +78,7 @@ commit, refresh this patch's context and keep both parts unless measurements say
 +                                             va_list args) {
 +  const aom_scroll_hints_t *map = CAST(AV1E_SET_SCROLL_HINTS, args);
 +  if (map) {
++    if (map->cols <= 0 || map->lines <= 0) return AOM_CODEC_INVALID_PARAM;
 +    ctx->ppi->cpi->scroll_hints = *map;
 +  } else {
 +    av1_zero(ctx->ppi->cpi->scroll_hints);
@@ -80,7 +89,7 @@ commit, refresh this patch's context and keep both parts unless measurements say
  static aom_codec_err_t ctrl_set_active_map(aom_codec_alg_priv_t *ctx,
                                             va_list args) {
    aom_active_map_t *const map = va_arg(args, aom_active_map_t *);
-@@ -5048,6 +5059,7 @@ static aom_codec_ctrl_fn_map_t encoder_ctrl_maps[] = {
+@@ -5048,6 +5060,7 @@ static aom_codec_ctrl_fn_map_t encoder_ctrl_maps[] = {
    { AV1_SET_REFERENCE, ctrl_set_reference },
    { AOME_SET_ROI_MAP, ctrl_set_roi_map },
    { AOME_SET_ACTIVEMAP, ctrl_set_active_map },

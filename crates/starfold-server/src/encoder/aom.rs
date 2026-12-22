@@ -362,6 +362,12 @@ impl Aom {
         }
     }
 
+    /// Hints for pictures of another size than the encoder's.
+    #[cfg(test)]
+    pub(super) fn scroll_hints_sized(&mut self, w: usize, h: usize) {
+        self.scroll = Scroll::new(w, h);
+    }
+
     #[cfg(test)]
     pub(crate) fn screens(&self) -> Option<[u64; SCREENS]> {
         self.kept.as_ref().map(|k| k.screens.hashes())
@@ -621,10 +627,15 @@ impl Aom {
         still: Option<&[u8]>,
         search: bool,
     ) -> Result<Vec<AccessUnit>, EncodeError> {
+        let (cols, lines) = (
+            p.width.div_ceil(16) as usize,
+            p.height.div_ceil(16) as usize,
+        );
         let rows = self
             .scroll
             .as_mut()
-            .and_then(|scroll| scroll.detect(p, still, search));
+            .and_then(|scroll| scroll.detect(p, still, search))
+            .filter(|rows| rows.len() == cols * lines);
         #[cfg(test)]
         {
             self.last_scroll = rows.and_then(|m| m.iter().copied().find(|&dy| dy != 0));
@@ -639,8 +650,8 @@ impl Aom {
         if let Some(rows) = rows {
             let map = ffi::aom_scroll_hints_t {
                 rows: rows.as_ptr(),
-                cols: p.width.div_ceil(16) as c_int,
-                lines: p.height.div_ceil(16) as c_int,
+                cols: cols as c_int,
+                lines: lines as c_int,
             };
             if control(&mut self.ctx, &map) != ffi::aom_codec_err_t_AOM_CODEC_OK {
                 return Err(self.error("scroll hints"));
