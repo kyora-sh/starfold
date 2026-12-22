@@ -18,6 +18,8 @@ const HOLD_MULTIPLE: usize = 2;
 const OFFER_PERCENT: usize = 25;
 // Two pictures this close are the same screen: the newer replaces the older.
 const SAME_PERCENT: usize = 5;
+// So are two that differ by this much of the switch, as a window typed in since its last visit.
+const SAME_SWITCH_PERCENT: usize = 25;
 // One block in this many stands for the others, in a pattern that crosses every row and column.
 const SAMPLE: usize = 8;
 
@@ -142,7 +144,7 @@ impl Kept {
                     .zip(&self.current.blocks)
                     .filter(|(a, b)| a != b)
                     .count();
-                d * 100 <= blocks * SAME_PERCENT
+                d * 100 <= (blocks * SAME_PERCENT).max(n * SAME_SWITCH_PERCENT)
             };
             plan.hold = Some(match self.kept.iter().position(same) {
                 Some(i) => i,
