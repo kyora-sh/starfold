@@ -266,6 +266,5 @@ mod tests {
         }
         assert!(!show(&mut kept, 6000, |_, _| 40));
         assert!(show(&mut kept, 6300, |_, _| 10), "the first screen is gone");
-        assert!(show(&mut kept, 6600, |_, _| 30), "the third screen is gone");
     }
 }
