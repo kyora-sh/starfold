@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'bun:test';
-import { FrameQueue, Percentiles } from '../src/assembly';
+import { FrameQueue, KeyRequests, Percentiles } from '../src/assembly';
 import { Bin, isCurrent, parseVideoHeader } from '../src/protocol';
+import { sleep } from './server';
 import { yuvToRgb } from '../src/dav1d/yuv';
 
 class Pic {
@@ -47,7 +48,44 @@ const encode = (kr: number, kb: number, full: boolean, rgb: number[]) => {
 		: [16 + 219 * y, 128 + 224 * cb, 128 + 224 * cr];
 };
 
+describe('keyframe requests', () => {
+	test('one asked for too early goes out later, once', async () => {
+		let sent = 0;
+		const k = new KeyRequests(() => sent++, 40);
+		k.ask();
+		expect(sent).toBe(1);
+		k.ask();
+		k.ask();
+		expect(sent).toBe(1);
+		await sleep(120);
+		expect(sent).toBe(2);
+	});
+
+	test('none goes out once the keyframe came', async () => {
+		let sent = 0;
+		const k = new KeyRequests(() => sent++, 40);
+		k.ask();
+		k.ask();
+		k.done();
+		await sleep(80);
+		expect(sent).toBe(1);
+	});
+});
+
 describe('frame assembly', () => {
+	test('a frame that begins after a later one is still presented before it', () => {
+		const { q, shown, flush } = queue();
+		q.open(0xffffffff, 2, 0);
+		q.add(0xffffffff, { i: 0, y: 0, pic: new Pic('later a') });
+		q.open(0xfffffffe, 1, 0);
+		q.add(0xfffffffe, { i: 1, y: 540, pic: new Pic('earlier b') });
+		q.open(0, 1, 0);
+		q.add(0, { i: 0, y: 0, pic: new Pic('last') });
+		q.add(0xffffffff, { i: 1, y: 540, pic: new Pic('later b') });
+		flush();
+		expect(shown.map(([id]) => id)).toEqual([0xfffffffe, 0xffffffff, 0]);
+	});
+
 	test('a frame is presented once every stripe decoded, in arrival order', () => {
 		const { q, shown, flush } = queue();
 		q.open(1, 2, 0);

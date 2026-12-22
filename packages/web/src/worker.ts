@@ -14,7 +14,7 @@
 // per socket for its video and audio on QUIC (quic.ts). Until the server's notice of the
 // switch the media stays on the socket and what QUIC brings is held; after a failed try, or
 // the notice that media is back on the socket, it stays there until the next socket.
-import { FrameQueue, Percentiles } from './assembly';
+import { FrameQueue, KeyRequests, Percentiles } from './assembly';
 import type { Part } from './assembly';
 import { avcCodec, familyOf, keyframeCodec } from './codecs';
 import type { Dav1d, Dav1dBundle, Picture, StripeDecoder } from './decoders';
@@ -151,7 +151,9 @@ let layout: Stripe[] = [];
 let width = 0;
 const stripes: StripeState[] = [];
 const frames = new FrameQueue<Picture>(MAX_PENDING);
-let kfRequested = 0;
+const keyframes = new KeyRequests(() =>
+	send(proto === 2 ? msg.keyframe(epoch) : cmd.keyframe)
+);
 const times = new Percentiles();
 const st = {
 	frames: 0,
@@ -508,6 +510,7 @@ function closeDecoders() {
 }
 
 function resetDecoder() {
+	keyframes.done();
 	frames.reset();
 	closeDecoders();
 }
@@ -518,15 +521,7 @@ function restart() {
 	const id = frames.cut();
 	closeDecoders();
 	if (id !== null) send(proto === 2 ? msg.ack(epoch, id) : cmd.ack(id));
-	requestKeyframe();
-}
-
-function requestKeyframe() {
-	const now = performance.now();
-	if (now - kfRequested > 500) {
-		kfRequested = now;
-		send(proto === 2 ? msg.keyframe(epoch) : cmd.keyframe);
-	}
+	keyframes.ask();
 }
 
 function stripeState(i: number): StripeState {
@@ -685,7 +680,7 @@ function onVideo(b: Uint8Array) {
 	if (sd.waitingKey && !h.key) {
 		frames.skip(h.frame);
 		st.dropped++;
-		requestKeyframe();
+		keyframes.ask();
 		flush();
 		return;
 	}
@@ -705,6 +700,7 @@ function onVideo(b: Uint8Array) {
 			}
 		}
 		sd.waitingKey = false;
+		if (!stripes.some((x) => x?.waitingKey)) keyframes.done();
 	}
 	const dec = sd.dec!;
 	if (dec.queued >= rate.maxQueued()) {

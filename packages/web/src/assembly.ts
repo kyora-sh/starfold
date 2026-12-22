@@ -51,7 +51,10 @@ export class FrameQueue<P extends Closable> {
 		if (this.frames.has(id)) return true;
 		if (this.order.length >= this.max) return false;
 		this.frames.set(id, { need: parts, got: [], t0: now });
-		this.order.push(id);
+		// Stripes on streams of their own overtake each other: a frame can begin after a later one.
+		let at = this.order.length;
+		while (at > 0 && ((this.order[at - 1] - id) | 0) > 0) at--;
+		this.order.splice(at, 0, id);
 		return true;
 	}
 
@@ -92,6 +95,37 @@ export class FrameQueue<P extends Closable> {
 		this.clear();
 		this.newest = null;
 		this.cutoff = null;
+	}
+}
+
+/** Asks for keyframes at most every `ms`. One asked for too early goes out once it may, unless
+ * the keyframe came first: on a still screen no later frame would bring the question up again. */
+export class KeyRequests {
+	private last = -Infinity;
+	private timer: ReturnType<typeof setTimeout> | undefined;
+
+	constructor(
+		private readonly send: () => void,
+		private readonly ms = 500
+	) {}
+
+	ask() {
+		const left = this.last + this.ms - performance.now();
+		if (left > 0) {
+			this.timer ??= setTimeout(() => {
+				this.timer = undefined;
+				this.ask();
+			}, left);
+			return;
+		}
+		this.done();
+		this.last = performance.now();
+		this.send();
+	}
+
+	done() {
+		clearTimeout(this.timer);
+		this.timer = undefined;
 	}
 }
 
