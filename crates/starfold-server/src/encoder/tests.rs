@@ -640,6 +640,39 @@ mod scroll_streams {
         }
     }
 
+    // libaom reads one hint per 16x16 cell of the picture, so a shorter map must not reach it.
+    #[test]
+    fn a_hint_map_of_another_size_is_not_passed() {
+        let (w, h, dy) = (640, 1080, 600);
+        let page = text(w, h + 3 * dy);
+        let stream = |lines: Option<usize>| {
+            let mut enc = Aom::new(&config(Backend::Libaom, w as u32, h as u32, 0)).unwrap();
+            if let Some(lines) = lines {
+                enc.scroll_hints_sized(w, lines);
+            }
+            let mut p = Picture::new(w, h);
+            let mut scrolls = Vec::new();
+            let mut out = Vec::new();
+            for f in 0..4 {
+                p.y.copy_from_slice(&page[f * dy * w..][..w * h]);
+                out.extend(
+                    encode_one(&mut enc, &p, f as i64 * 33, false)
+                        .remove(0)
+                        .data,
+                );
+                scrolls.push(enc.last_scroll);
+            }
+            (out, scrolls)
+        };
+        let (plain, _) = stream(None);
+        let (fits, scrolls) = stream(Some(h));
+        assert_eq!(scrolls, [None, Some(600), Some(600), Some(600)]);
+        assert!(fits != plain);
+        let (short, scrolls) = stream(Some(h - 16));
+        assert_eq!(scrolls, [None; 4]);
+        assert!(short == plain);
+    }
+
     #[test]
     fn wrong_hints_stay_within_five_percent() {
         let bytes = |hints| scroll(958, 540, 37, 2, hints, 8);

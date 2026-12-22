@@ -119,4 +119,73 @@ mod tests {
         assert_eq!(init(AOM_USAGE_REALTIME), aom_codec_err_t_AOM_CODEC_OK);
         assert_ne!(init(AOM_USAGE_GOOD_QUALITY), aom_codec_err_t_AOM_CODEC_OK);
     }
+
+    /// Two 64x64 pictures, the second after a scroll-hint call for each (cols, lines), which
+    /// returns what `expected` says.
+    fn encode(hints: &[(i32, i32)], expected: aom_codec_err_t) -> Vec<u8> {
+        unsafe {
+            let iface = aom_codec_av1_cx();
+            let mut cfg: aom_codec_enc_cfg_t = std::mem::zeroed();
+            let ok = aom_codec_err_t_AOM_CODEC_OK;
+            let r = aom_codec_enc_config_default(iface, &mut cfg, AOM_USAGE_REALTIME);
+            assert_eq!(r, ok);
+            cfg.g_w = 64;
+            cfg.g_h = 64;
+            cfg.g_lag_in_frames = 0;
+            let mut ctx: aom_codec_ctx_t = std::mem::zeroed();
+            let r = aom_codec_enc_init_ver(&mut ctx, iface, &cfg, 0, STARFOLD_AOM_ABI);
+            assert_eq!(r, ok);
+            let id = aome_enc_control_id_AV1E_SET_SCROLL_HINTS as _;
+            let rows = [0i16; 16];
+            let mut out = Vec::new();
+            for pts in 0..2 {
+                let mut data: Vec<u8> = (0..64 * 96).map(|i| (i * 7 + pts * 40) as u8).collect();
+                let mut img: aom_image_t = std::mem::zeroed();
+                let fmt = aom_img_fmt_AOM_IMG_FMT_I420;
+                assert!(!aom_img_wrap(&mut img, fmt, 64, 64, 1, data.as_mut_ptr()).is_null());
+                if pts == 1 {
+                    for &(cols, lines) in hints {
+                        let map = aom_scroll_hints_t {
+                            rows: rows.as_ptr(),
+                            cols,
+                            lines,
+                        };
+                        let r = aom_codec_control(&mut ctx, id, &map as *const aom_scroll_hints_t);
+                        assert_eq!(r, expected, "{cols}x{lines}");
+                    }
+                }
+                assert_eq!(aom_codec_encode(&mut ctx, &img, pts as _, 1, 0), ok);
+                let none = std::ptr::null::<aom_scroll_hints_t>();
+                assert_eq!(aom_codec_control(&mut ctx, id, none), ok);
+                let mut iter = std::ptr::null();
+                let before = out.len();
+                while let Some(p) = aom_codec_get_cx_data(&mut ctx, &mut iter).as_ref() {
+                    if p.kind == aom_codec_cx_pkt_kind_AOM_CODEC_CX_FRAME_PKT {
+                        let f = p.data.frame;
+                        out.extend_from_slice(std::slice::from_raw_parts(f.buf.cast(), f.sz));
+                    }
+                }
+                assert!(out.len() > before, "picture {pts}");
+            }
+            assert_eq!(aom_codec_destroy(&mut ctx), ok);
+            out
+        }
+    }
+
+    /// Hints without columns or lines are refused, and the encoder codes on as if never asked.
+    #[test]
+    fn refuses_empty_scroll_hints() {
+        let bad = [
+            (0, 4),
+            (4, 0),
+            (0, 0),
+            (-1, 4),
+            (4, -1),
+            (-4, -4),
+            (i32::MIN, 4),
+        ];
+        let plain = encode(&[], aom_codec_err_t_AOM_CODEC_OK);
+        assert!(encode(&bad, aom_codec_err_t_AOM_CODEC_INVALID_PARAM) == plain);
+        assert!(encode(&[(4, 4)], aom_codec_err_t_AOM_CODEC_OK) == plain);
+    }
 }
