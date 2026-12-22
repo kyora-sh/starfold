@@ -15,6 +15,7 @@ import {
 import { networkInterfaces, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { prepareXvfb } from '../../../bench/tests/xvfb.mjs';
 
 const dist = join(
 	dirname(fileURLToPath(import.meta.url)),
@@ -124,9 +125,8 @@ async function healthy(url) {
 
 const work = mkdtempSync(join(tmpdir(), 'starfold-server-it-'));
 
-// Xvfb picks a free display and writes its number, once it takes connections, to -displayfd: here
-// a file, read up to the newline. (Without /tmp/.X11-unix, a user's Xvfb listens on the abstract
-// socket only, so waiting for the socket file would never end.)
+prepareXvfb();
+// once ready, Xvfb writes the display number it picked to -displayfd, here a file.
 const displayFile = join(work, 'display');
 const xvfb = start('sh', [
 	'-c',

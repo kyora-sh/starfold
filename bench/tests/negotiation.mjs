@@ -7,6 +7,7 @@ import { createRequire } from 'module';
 import { spawn } from 'child_process';
 import fs from 'fs';
 import path from 'path';
+import { prepareXvfb } from './xvfb.mjs';
 const require = createRequire(process.env.PLAYWRIGHT_NODE_MODULES || process.cwd() + '/node_modules/');
 let pw;
 try {
@@ -39,6 +40,7 @@ const until = async (f, ms = 15000) => {
 // Each in its own process group, killed as a group at the end.
 const group = (cmd, args, opts) => spawn(cmd, args, { detached: true, ...opts });
 const procs = [];
+prepareXvfb();
 procs.push(group(process.env.XVFB || 'Xvfb', [DISPLAY, '-screen', '0', '2560x1600x24', '-dpi', '144', '-shmem', '-ac', '-nolisten', 'tcp'], { stdio: 'ignore' }));
 await sleep(1000);
 // Something always moving, so frames keep coming.

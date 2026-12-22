@@ -74,7 +74,7 @@ pub fn spawn(
     hub: Arc<Hub>,
     mode: ClipboardMode,
 ) -> Result<ClipboardHandle, String> {
-    let (conn, n) = RustConnection::connect(display.as_deref()).map_err(|e| e.to_string())?;
+    let (conn, n) = crate::x11::connect(display.as_deref())?;
     let root = conn.setup().roots[n].root;
     conn.xfixes_query_version(5, 0)
         .map_err(|e| e.to_string())?

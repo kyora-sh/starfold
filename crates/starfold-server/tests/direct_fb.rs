@@ -3,6 +3,8 @@
 //! another server's or another screen's, whatever the lock files say.
 #![cfg(target_os = "linux")]
 
+mod xvfb;
+
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -69,6 +71,7 @@ fn wait_for(what: &str, secs: u64, mut ok: impl FnMut() -> bool) {
 /// An Xvfb with a shared-memory framebuffer per screen (`screens` of 640x480), and each
 /// screen's segment id, in screen order.
 fn xvfb(n: u32, screens: usize, dir: &Path) -> (Proc, Vec<i32>) {
+    xvfb::prepare();
     let err = dir.join(format!("xvfb-{n}.err"));
     let mut args = vec![format!(":{n}"), "-shmem".into()];
     for s in 0..screens {

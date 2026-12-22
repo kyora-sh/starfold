@@ -20,7 +20,7 @@ from pathlib import Path
 import httpx
 import pytest
 import starfold
-from _xvfb import read_display
+from _xvfb import prepare_xvfb, read_display
 
 import starfold_server
 
@@ -37,6 +37,7 @@ ARGS = ["--audio-enabled=false"]
 
 @pytest.fixture
 def display(monkeypatch):
+    prepare_xvfb()
     r, w = os.pipe()
     xvfb = subprocess.Popen(
         ["Xvfb", "-displayfd", str(w), "-screen", "0", "1024x768x24", "-nolisten", "tcp"],

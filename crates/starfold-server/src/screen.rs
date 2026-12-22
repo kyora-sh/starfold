@@ -48,7 +48,7 @@ fn err(e: impl std::fmt::Display) -> String {
 
 impl Screen {
     pub fn open(display: Option<&str>) -> Result<Self, String> {
-        let (conn, n) = RustConnection::connect(display).map_err(err)?;
+        let (conn, n) = crate::x11::connect(display).map_err(err)?;
         let s = &conn.setup().roots[n];
         let (root, w, h) = (s.root, s.width_in_pixels as u32, s.height_in_pixels as u32);
         let mm_per_px = (

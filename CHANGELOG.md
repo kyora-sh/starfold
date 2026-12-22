@@ -20,6 +20,10 @@
 - `--scroll-hints` (off by default) tells libaom how far text has scrolled, so scrolling a page in AV1 takes fewer bytes: 16 to 39 % fewer in our recordings
 - With seven upstream libaom commits backported as patches, libaom codes AV1 key pictures (the first picture for a new viewer or after a resize or reconnect) 1.3 to 1.8 times sooner at 1080p with two threads. How ordinary pictures are coded is unchanged; with one thread whole streams stay byte-identical, with more a key picture differs by under 3 % in size
 
+### Changes
+
+- On Linux, starfold connects to a local X display only through its socket file `/tmp/.X11-unix/X<N>`, no longer the abstract socket (x11rb 0.14). An X server that can't write to `/tmp/.X11-unix`, for example in a container where that directory belongs to root with mode 755, listens on the abstract socket only. starfold then stops at start, says so and names the fix: mode 1777 on `/tmp/.X11-unix`, then restart the X server
+
 ## 0.5.0
 
 Video and audio travel on QUIC by default, beside the WebSocket: the server also listens on a UDP port (see below for moving it or turning it off). The browser client gains a 1:1 view and sharp pixels at exactly 2x, and the libaom encoder predicts from the picture you just left. It also fixes wrong pixels at the picture's edges from AV1 with two or more encoder threads, which 0.3.2, 0.4.0 and 0.4.1 have.

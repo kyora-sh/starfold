@@ -19,6 +19,7 @@ import os from 'os';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { probeUpgrade, startGateway } from './embed-gateway.mjs';
+import { prepareXvfb } from './xvfb.mjs';
 const require = createRequire(process.env.PLAYWRIGHT_NODE_MODULES || process.cwd() + '/node_modules/');
 let pw;
 try {
@@ -95,6 +96,7 @@ for (const [sig, code] of [
  * it exits first (an occupied display) or is not ready within 10 s.
  */
 function startXvfb() {
+	prepareXvfb();
 	const want = process.env.EMBED_DISPLAY;
 	// No -shmem: with -displayfd there is no lock file, so starfold could not tell this
 	// server's framebuffer segment from one an earlier Xvfb left behind.

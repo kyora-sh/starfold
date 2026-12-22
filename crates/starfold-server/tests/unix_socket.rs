@@ -6,6 +6,8 @@
 //! settings (see [`SYSTEM_FUSE`]) and runs only when that is asked for.
 #![cfg(target_os = "linux")]
 
+mod xvfb;
+
 use std::io::{Read, Write};
 use std::os::fd::FromRawFd;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -87,6 +89,7 @@ struct Display {
 
 impl Display {
     fn start() -> Display {
+        xvfb::prepare();
         let mut fds = [0; 2];
         assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
         let (r, w) = (fds[0], fds[1]);
