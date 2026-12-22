@@ -280,12 +280,11 @@ fn any_choice_of_references_decodes_across_frame_number_wraps() {
                 stream.extend_from_slice(data);
                 let plane = |i: usize, h: usize| {
                     let stride = out.img.i_stride[i] as usize;
-                    (0..h).flat_map(move |y| {
-                        std::slice::from_raw_parts(out.img.plane[i].add(y * stride), W)
-                    })
+                    let row = |y| std::slice::from_raw_parts(out.img.plane[i].add(y * stride), W);
+                    (0..h).map(row).collect::<Vec<_>>().concat()
                 };
-                let luma: Vec<u8> = plane(0, H).copied().collect();
-                let pairs: Vec<u8> = plane(1, H / 2).copied().collect();
+                let luma = plane(0, H);
+                let pairs = plane(1, H / 2);
                 let (u, v) = (pairs.iter().step_by(2), pairs.iter().skip(1).step_by(2));
                 let chroma: Vec<u8> = u.chain(v).copied().collect();
                 coded.push(digest(&luma, &chroma));
