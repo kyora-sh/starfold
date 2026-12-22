@@ -39,7 +39,7 @@ On Linux the stream is encoded on the CPU by default.
 
 ## Threads
 
-Unless `--encoder-threads` is given, libaom picks its own thread count from the picture size and the host's CPUs: 4 for a picture up to 1080p, 8 above it, at most the CPUs but never under 2 per encoder. Other software encoders take cores/4 threads, from 1 to 4.
+Unless `--encoder-threads` is given, libaom picks its own thread count from the picture size and the host's CPUs: 4 for a picture up to 1080p, 8 above it, at most the CPUs but never under 2 per encoder. Other software encoders take cores/4 threads, from 1 to 4, and x264 at least 2 from 4 cores up.
 
 4K at 30 fps with libaom needs 8 or more CPUs. On fewer, the server sends fewer frames: it never queues captures behind a slow encode, skips the rest and carries what changed in them into the next frame.
 

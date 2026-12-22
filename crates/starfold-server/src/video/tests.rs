@@ -4068,6 +4068,63 @@ fn libaom_picks_its_own_threads_unless_they_were_given() {
 }
 
 #[test]
+fn every_encoders_default_thread_count_at_2_4_8_and_16_cpus() {
+    let table: &[(Backend, Codec, [u32; 4])] = &[
+        (Backend::FakeH264, Codec::H264, [1, 1, 2, 4]),
+        #[cfg(feature = "x264")]
+        (Backend::X264, Codec::H264, [1, 2, 2, 4]),
+        #[cfg(feature = "libvpx")]
+        (Backend::Libvpx, Codec::Vp9, [1, 1, 2, 4]),
+        #[cfg(feature = "libaom")]
+        (Backend::Libaom, Codec::Av1, [2, 4, 4, 4]),
+        #[cfg(feature = "svt-av1")]
+        (Backend::SvtAv1, Codec::Av1, [1, 1, 2, 4]),
+        #[cfg(feature = "kvazaar")]
+        (Backend::Kvazaar, Codec::Hevc, [1, 1, 2, 4]),
+        #[cfg(feature = "x265")]
+        (Backend::X265, Codec::Hevc, [1, 1, 2, 4]),
+    ];
+    for &(backend, codec, want) in table {
+        let cand = Candidate {
+            codec,
+            backend,
+            hardware: false,
+        };
+        let got = [2, 4, 8, 16].map(|cpus| {
+            let cfg = VideoConfig {
+                threads: default_threads(cpus),
+                cpus: Some(cpus),
+                ..config()
+            };
+            encoder_config(&cfg, cand, 1920, 1080, 1080, 1).threads
+        });
+        assert_eq!(got, want, "{backend:?} at 1080p");
+    }
+}
+
+#[cfg(feature = "x264")]
+#[test]
+fn x264s_two_threads_start_at_four_cpus_are_shared_and_yield_to_the_flag() {
+    let x264 = Candidate {
+        backend: Backend::X264,
+        ..H264
+    };
+    let threads = |threads, cpus, stripes| {
+        let cfg = VideoConfig {
+            threads,
+            cpus,
+            ..config()
+        };
+        encoder_config(&cfg, x264, 1920, 1080, 1080, stripes).threads
+    };
+    assert_eq!(threads(1, Some(3), 1), 1);
+    assert_eq!(threads(1, Some(4), 1), 2);
+    assert_eq!(threads(1, Some(7), 1), 2);
+    assert_eq!(threads(1, Some(4), 2), 1, "two stripes share them");
+    assert_eq!(threads(1, None, 1), 1, "--encoder-threads 1");
+}
+
+#[test]
 fn an_encoder_slower_than_the_capture_drops_captures_instead_of_queueing_them() {
     let encodes = Encodes::default();
     let hub = Hub::new();

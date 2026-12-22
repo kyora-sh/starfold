@@ -602,8 +602,17 @@ impl View {
     }
 }
 
+/// `--encoder-threads` where it isn't given. Up to four sliced threads: lower latency than
+/// one, and the encoders' slicing overhead grows with thread count, so more threads only add
+/// CPU (x264, 2560x1600). libaom and x264 have rules of their own ([`stripe_threads`]).
+pub fn default_threads(cpus: u32) -> u32 {
+    (cpus / 4).clamp(1, 4)
+}
+
 /// The threads each of `stripes` encoders of `cand` may use for a `width`x`picture_h`
-/// picture: libaom's own budget where the CPUs are known, else `--threads` shared out.
+/// picture: libaom's own budget where the CPUs are known, else an equal share of
+/// `--encoder-threads`. Where that wasn't given, x264's stripes share at least two from four
+/// CPUs up.
 fn stripe_threads(
     cfg: &VideoConfig,
     cand: Candidate,
@@ -614,6 +623,10 @@ fn stripe_threads(
     #[cfg(feature = "libaom")]
     if let (encoder::Backend::Libaom, Some(cpus)) = (cand.backend, cfg.cpus) {
         return encoder::aom_threads(width as u64 * picture_h as u64, cpus, stripes as u32);
+    }
+    #[cfg(feature = "x264")]
+    if let (encoder::Backend::X264, Some(4..)) = (cand.backend, cfg.cpus) {
+        return (cfg.threads.max(2) / stripes.max(1) as u32).max(1);
     }
     let _ = (cand, width, picture_h, cfg.cpus);
     (cfg.threads / stripes.max(1) as u32).max(1)
@@ -2729,9 +2742,7 @@ fn fit_stripes(backend: encoder::Backend, width: u32, height: u32, n: u32) -> Ve
 }
 
 /// Split the screen into horizontal stripes, each an independent H.264 stream.
-/// x264 pays ~9 ms of CPU per 2560x1600 frame even when nothing changed, and sliced
-/// threading triples that; independent single-threaded stripes are encoded in
-/// parallel (low latency) and only when they changed (low CPU).
+/// They are encoded in parallel (low latency) and only when they changed (low CPU).
 fn stripe_layout(height: u32, n: u32) -> Vec<(u32, u32)> {
     let n = n.clamp(1, 16);
     let each = (height.div_ceil(n) + 15) & !15;
@@ -2845,9 +2856,10 @@ struct StripeResult {
     refinable_small: bool,
 }
 
-/// x264's sliced threading costs ~3x the CPU of one thread on desktop content (and on
-/// small updates is even slower), so a stripe encodes single-threaded and only fans out
-/// while sustained heavy motion would otherwise blow the frame budget.
+/// x264's sliced threads run the same instructions as one thread but take more CPU time: on
+/// 1440p recordings and 4 vCPUs 1.1 to 1.3 times with two, 1.1 to 1.5 times with four, most
+/// on small updates. So with `--adaptive-threads` a stripe encodes single-threaded and only
+/// fans out while sustained heavy motion would otherwise blow the frame budget.
 struct ThreadGovernor {
     threads: u32,
     ewma_ms: f64,

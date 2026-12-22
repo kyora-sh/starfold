@@ -302,14 +302,19 @@ fn encoder_entries(usage: &str) -> String {
     let paintover =
         format!("sharpening once the screen goes still (default 16, 3, 150); {paintover}{finest}");
     let paintover_flags = "--paintover-crf, --paintover-burst, --paintover-delay-ms";
-    let threads = match cfg!(feature = "libaom") {
-        true => {
-            "sliced threads (default cores/4, from 1 to 4; libaom picks its own: 4 up to \
-                 1080p, 8 above, at most the cores but never under 2 per encoder, so 2 on \
-                 a 1-core host)"
-        }
-        false => "sliced threads (default cores/4, from 1 to 4)",
+    let x264_threads = match cfg!(feature = "x264") {
+        true => "; x264 at least 2 from 4 cores up",
+        false => "",
     };
+    let aom_threads = match cfg!(feature = "libaom") {
+        true => {
+            "; libaom picks its own: 4 up to 1080p, 8 above, at most the cores but never \
+             under 2 per encoder, so 2 on a 1-core host"
+        }
+        false => "",
+    };
+    let threads =
+        format!("sliced threads (default cores/4, from 1 to 4{x264_threads}{aom_threads})");
     let stored = match cfg!(feature = "libaom") {
         true => {
             "libaom keeps the picture just left and up to six settled screens and codes a return from them \
@@ -343,7 +348,7 @@ fn encoder_entries(usage: &str) -> String {
         )
     };
     usage
-        .replace("THREADS_ENTRY\n", &entry("--encoder-threads", threads))
+        .replace("THREADS_ENTRY\n", &entry("--encoder-threads", &threads))
         .replace("X264_STORED_ENTRY\n", &x264_stored)
         .replace("STORED_ENTRY\n", &entry("--stored-screens", stored))
         .replace("SCROLL_ENTRY\n", &entry("--scroll-hints", &scroll))
