@@ -446,6 +446,7 @@ pub fn spawn(device: String, bitrate: i32, hub: Arc<Hub>) {
             unsafe { opus_encoder_ctl(enc, 4002, bitrate as c_int) };
             let device = CString::new(device).unwrap();
             let mut out = vec![0u8; 4000];
+            let mut fixed = false;
             let want = || {
                 hub.clients
                     .lock()
@@ -514,8 +515,9 @@ pub fn spawn(device: String, bitrate: i32, hub: Arc<Hub>) {
                     if rec.players.started.take() || pcm.iter().any(|&s| s != 0) {
                         pacing.wake();
                     }
-                    rec.set_read(pacing.read(rec.playing()));
+                    rec.set_read(pacing.read(rec.playing() || fixed));
                 }
+                fixed |= rec.refused.get();
                 drop(rec);
                 log::info!("audio capture stopped");
             }
