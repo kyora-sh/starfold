@@ -1,4 +1,4 @@
-From 08b1194ae5480e866b9fd52db38f6e893e788715 Mon Sep 17 00:00:00 2001
+From 0f511140495c26940cb57a55321171646d51e3c5 Mon Sep 17 00:00:00 2001
 From: Elia <83713217+eliahilse@users.noreply.github.com>
 Date: Tue, 22 Dec 2026 07:00:00 +0100
 Subject: [PATCH 10/11] Reuse the low-resolution analysis of unchanged
@@ -7,14 +7,60 @@ Subject: [PATCH 10/11] Reuse the low-resolution analysis of unchanged
 Where mb_info marks a macroblock and its eight neighbours constant and the
 low-resolution predictor is zero, the full path finds the zero vector at no
 cost and the previous picture's intra cost. Write those without the search.
+Not where that cost may be capped, as an intra picture leaves it, or comes from
+another subme or lossless mode.
 A row's last two macroblocks keep the full path, which sets the row's vertical
 limits. The stream is unchanged.
 ---
- encoder/slicetype.c | 77 +++++++++++++++++++++++++++++++++++++++++++--
- 1 file changed, 75 insertions(+), 2 deletions(-)
+ common/frame.c      |  3 +-
+ common/frame.h      |  3 +-
+ encoder/slicetype.c | 88 +++++++++++++++++++++++++++++++++++++++++++--
+ 3 files changed, 90 insertions(+), 4 deletions(-)
 
+diff --git a/common/frame.c b/common/frame.c
+index 5258f44..02f6095 100644
+--- a/common/frame.c
++++ b/common/frame.c
+@@ -2,7 +2,7 @@
+  * frame.c: frame handling
+  *****************************************************************************
+  * modified by the starfold project (https://github.com/kyora-sh/starfold)
+- * and contributors, 2026-11-04, 2026-11-05, 2026-11-19, 2026-12-21:
++ * and contributors, 2026-11-04, 2026-11-05, 2026-11-19, 2026-12-21, 2026-12-22:
+  * unchanged macroblocks are skipped; optional vertical scroll hints
+  * added 2026-12-21; see its third_party/x264/patches
+  *
+@@ -887,6 +887,7 @@ x264_frame_t *x264_frame_pop_unused( x264_t *h, int b_fdec )
+     frame->b_last_minigop_bframe = 0;
+     frame->i_reference_count = 1;
+     frame->b_intra_calculated = 0;
++    frame->i_intra_analysis = -1;
+     frame->b_scenecut = 1;
+     frame->b_keyframe = 0;
+     frame->b_corrupt = 0;
+diff --git a/common/frame.h b/common/frame.h
+index 2d6575e..2b60b0f 100644
+--- a/common/frame.h
++++ b/common/frame.h
+@@ -2,7 +2,7 @@
+  * frame.h: frame handling
+  *****************************************************************************
+  * modified by the starfold project (https://github.com/kyora-sh/starfold)
+- * and contributors, 2026-11-04, 2026-12-21:
++ * and contributors, 2026-11-04, 2026-12-21, 2026-12-22:
+  * unchanged macroblocks are skipped; optional vertical scroll hints
+  * added 2026-12-21; see its third_party/x264/patches
+  *
+@@ -139,6 +139,7 @@ typedef struct x264_frame
+     float   *f_qp_offset;
+     float   *f_qp_offset_aq;
+     int     b_intra_calculated;
++    int     i_intra_analysis;   /* the settings i_intra_cost comes from, -1 before it is calculated */
+     uint16_t *i_intra_cost;
+     uint16_t *i_propagate_cost;
+     uint16_t *i_inv_qscale_factor;
 diff --git a/encoder/slicetype.c b/encoder/slicetype.c
-index 160d979..c42bdf1 100644
+index 160d979..1a30052 100644
 --- a/encoder/slicetype.c
 +++ b/encoder/slicetype.c
 @@ -1,6 +1,10 @@
@@ -28,17 +74,20 @@ index 160d979..c42bdf1 100644
   * Copyright (C) 2005-2025 x264 project
   *
   * Authors: Fiona Glaser <fiona@x264.com>
-@@ -511,6 +515,9 @@ void x264_weights_analyse( x264_t *h, x264_frame_t *fenc, x264_frame_t *ref, int
+@@ -511,6 +515,12 @@ void x264_weights_analyse( x264_t *h, x264_frame_t *fenc, x264_frame_t *ref, int
  #define NUM_ROWS 3
  #define ROW_SATD (NUM_INTS + (h->mb.i_mb_y - h->i_threadslice_start))
  
++/* What a macroblock's intra cost depends on besides its input. */
++#define INTRA_ANALYSIS( h ) (2*(h)->param.analyse.i_subpel_refine + !!(h)->mb.b_lossless)
++
 +/* A small, arbitrary bias to avoid VBV problems caused by zero-residual lookahead blocks. */
 +#define LOWRES_PENALTY 4
 +
  static void slicetype_mb_cost( x264_t *h, x264_mb_analysis_t *a,
                                 x264_frame_t **frames, int p0, int p1, int b,
                                 int dist_scale_factor, int do_search[2], const x264_weight_t *w,
-@@ -538,8 +545,7 @@ static void slicetype_mb_cost( x264_t *h, x264_mb_analysis_t *a,
+@@ -538,8 +548,7 @@ static void slicetype_mb_cost( x264_t *h, x264_mb_analysis_t *a,
      x264_me_t m[2];
      int i_bcost = COST_MAX;
      int list_used = 0;
@@ -48,7 +97,7 @@ index 160d979..c42bdf1 100644
  
      h->mb.pic.p_fenc[0] = h->mb.pic.fenc_buf;
      h->mc.copy[PIXEL_8x8]( h->mb.pic.p_fenc[0], FENC_STRIDE, &fenc->lowres[0][i_pel_offset], i_stride, 8 );
-@@ -811,6 +817,45 @@ typedef struct
+@@ -811,6 +820,48 @@ typedef struct
      int *output_intra;
  } x264_slicetype_slice_t;
  
@@ -72,7 +121,10 @@ index 160d979..c42bdf1 100644
 +        ( M32( mv[stride] ) || (mb_x && M32( mv[stride-1] )) || M32( mv[stride+1] )) )
 +        return 0;
 +
++    /* An intra picture leaves its costs capped. */
 +    int icost = s->frames[s->p0]->i_intra_cost[mb_xy];
++    if( icost >= LOWRES_COST_MASK )
++        return 0;
 +    int score = (mb_x > 0 && mb_y > 0 && mb_y < h->mb.i_mb_height - 1) ||
 +                h->mb.i_mb_width <= 2 || h->mb.i_mb_height <= 2;
 +    M32( mv[0] ) = 0;
@@ -94,14 +146,14 @@ index 160d979..c42bdf1 100644
  static void slicetype_slice_cost( x264_slicetype_slice_t *s )
  {
      x264_t *h = s->h;
-@@ -827,10 +872,38 @@ static void slicetype_slice_cost( x264_slicetype_slice_t *s )
+@@ -827,10 +878,38 @@ static void slicetype_slice_cost( x264_slicetype_slice_t *s )
      int start_x = h->mb.i_mb_width - 2 + do_edges;
      int end_x = 1 - do_edges;
  
 +    x264_frame_t *fenc = s->frames[s->b];
 +    x264_frame_t *prev = s->frames[s->p0];
 +    int constant = fenc->mb_info && s->b == s->p1 && s->b - s->p0 == 1 && fenc->i_frame - prev->i_frame == 1
-+        && s->do_search[0] && !fenc->b_intra_calculated && prev->b_intra_calculated
++        && s->do_search[0] && !fenc->b_intra_calculated && prev->i_intra_analysis == INTRA_ANALYSIS( h )
 +        && !h->param.rc.i_aq_mode && !s->w[0].weightfn;
 +
      for( h->mb.i_mb_y = start_y; h->mb.i_mb_y >= end_y; h->mb.i_mb_y-- )
@@ -133,3 +185,16 @@ index 160d979..c42bdf1 100644
  }
  
  static int slicetype_frame_cost( x264_t *h, x264_mb_analysis_t *a,
+@@ -984,7 +1063,12 @@ static int slicetype_frame_cost( x264_t *h, x264_mb_analysis_t *a,
+             if( b != p1 )
+                 i_score = (uint64_t)i_score * 100 / (120 + h->param.i_bframe_bias);
+             else
++            {
++                if( !fenc->b_intra_calculated )
++                    fenc->i_intra_analysis = h->param.i_lookahead_threads > 1
++                        ? INTRA_ANALYSIS( h->lookahead_thread[0] ) : INTRA_ANALYSIS( h );
+                 fenc->b_intra_calculated = 1;
++            }
+ 
+             fenc->i_cost_est[b-p0][p1-b] = i_score;
+             x264_emms();

@@ -1,9 +1,11 @@
+use super::super::x264::ffi;
 use super::*;
+use std::ptr;
 
 const FRAMES: usize = 60;
 
 // mostly still pictures, each with one thing that ends the reuse of an unchanged macroblock's
-// work: a neighbour, the reference, the quantizer, a reconfigure, a key picture, a missing map.
+// work: a neighbour, a redrawn reference, the quantizer, a reconfigure, a key picture, a missing map.
 const CAUSES: [&str; 6] = [
     "neighbour",
     "reference",
@@ -66,8 +68,8 @@ fn step(scene: &str, p: &mut Picture, f: usize) -> (usize, usize, usize, usize) 
         }
         "quantizer" if f % 6 > 2 => (0, 0, 0, 0),
         cause if CAUSES.contains(&cause) => {
-            // one macroblock, at every column and row in turn, next to still ones.
-            let (x, y) = (f * 7 % w.div_ceil(16) * 16, f * 5 % h.div_ceil(16) * 16);
+            // one macroblock, at another row and column each time, next to still ones.
+            let (x, y) = (f * 7 % w.div_ceil(16) * 16, f * 7 % h.div_ceil(16) * 16);
             let (x1, y1) = ((x + 16).min(w), (y + 16).min(h));
             p.texture(f as u32 + 7, x, y, x1, y1, 3);
             (x, y, x1, y1)
@@ -99,9 +101,12 @@ fn stream(cfg: &EncoderConfig, scene: &str) -> Vec<u8> {
         }
         let mut map = vec![1; stride * p.h.div_ceil(16)];
         if f < FRAMES {
-            let (x0, y0, x1, y1) = step(scene, &mut p, f);
-            for row in y0 / 16..y1.div_ceil(16) {
-                map[row * stride + x0 / 16..row * stride + x1.div_ceil(16)].fill(0);
+            let changes = if scene == "neighbour" { 40 } else { 1 };
+            for change in f * changes..(f + 1) * changes {
+                let (x0, y0, x1, y1) = step(scene, &mut p, change);
+                for row in y0 / 16..y1.div_ceil(16) {
+                    map[row * stride + x0 / 16..row * stride + x1.div_ceil(16)].fill(0);
+                }
             }
         }
         let force_keyframe = mixed && f == 35 || scene == "key" && matches!(f % 9, 4 | 5);
@@ -135,6 +140,111 @@ fn stream(cfg: &EncoderConfig, scene: &str) -> Vec<u8> {
         for au in units {
             bits.extend_from_slice(&au.data);
         }
+    }
+    bits
+}
+
+// small streams where a stale low-resolution intra cost would turn a P picture into an I picture:
+// a cost an intra picture capped, one from before a change of subme, and one from a lookahead
+// that ran before that change and was used again after it. Starfold uses none of these settings.
+fn intra_costs(case: &str) -> Vec<u8> {
+    const W: usize = 176;
+    const H: usize = 48;
+    let (ink, scenecut, subme) = match case {
+        "capped" => (255, 85, 2),
+        _ => (160, 55, 1),
+    };
+    let first = if case == "lookahead" { 2 } else { 0 };
+    let mut bits = Vec::new();
+    unsafe {
+        let mut param: ffi::x264_param_t = std::mem::zeroed();
+        let preset = ffi::x264_param_default_preset(
+            &mut param,
+            c"ultrafast".as_ptr(),
+            c"zerolatency".as_ptr(),
+        );
+        assert_eq!(preset, 0);
+        param.i_width = W as i32;
+        param.i_height = H as i32;
+        param.i_csp = ffi::X264_CSP_I420 as i32;
+        param.i_threads = 1;
+        param.i_keyint_max = 2;
+        param.i_keyint_min = 2;
+        param.i_scenecut_threshold = scenecut;
+        param.b_vfr_input = 0;
+        param.analyse.b_mb_info = 1;
+        param.analyse.i_subpel_refine = subme;
+        param.rc.i_rc_method = ffi::X264_RC_CRF as i32;
+        param.rc.f_rf_constant = 23.0;
+        param.i_log_level = ffi::X264_LOG_ERROR as i32;
+        if case == "lookahead" {
+            param.rc.i_vbv_max_bitrate = 1000;
+            param.rc.i_vbv_buffer_size = 1000;
+            param.rc.i_lookahead = 2;
+        }
+        let enc = ffi::x264_encoder_open(&mut param);
+        assert!(!enc.is_null());
+        let mut finer: ffi::x264_param_t = std::mem::zeroed();
+        ffi::x264_encoder_parameters(enc, &mut finer);
+        finer.analyse.i_subpel_refine = 2;
+
+        let mut y = vec![0u8; W * H];
+        let mut uv = vec![128u8; W * H / 2];
+        // x264 reads a map only once its picture is analysed, frames later with a lookahead.
+        let mut maps = vec![[ffi::X264_MBINFO_CONSTANT as u8; W * H / 256]; first + 2];
+        let mut encode = |pic: *mut ffi::x264_picture_t| {
+            let mut nals = ptr::null_mut();
+            let mut n = 0;
+            let mut out: ffi::x264_picture_t = std::mem::zeroed();
+            let size = ffi::x264_encoder_encode(enc, &mut nals, &mut n, pic, &mut out);
+            assert!(size >= 0);
+            if size > 0 {
+                let data = (*nals).p_payload;
+                bits.extend_from_slice(std::slice::from_raw_parts(data, size as usize));
+            }
+        };
+        for (f, map) in maps.iter_mut().enumerate() {
+            if f == first {
+                map.fill(0);
+                for (r, c) in (0..256).map(|i| (i / 16, i % 16)) {
+                    if [0b1111u8, 0b1010, 0b1100, 0b1001][r / 2 % 4] >> (3 - c / 2 % 4) & 1 == 1 {
+                        y[(16 + r) * W + 16 + c] = ink;
+                    }
+                }
+            } else if f == first + 1 {
+                for x in [5, 7, 9] {
+                    map[11 + x] = 0;
+                    for row in &mut y.as_chunks_mut::<W>().0[16..32] {
+                        row[x * 16..(x + 1) * 16].fill(255);
+                    }
+                }
+            }
+            let mut pic: ffi::x264_picture_t = std::mem::zeroed();
+            ffi::x264_picture_init(&mut pic);
+            pic.i_pts = f as i64;
+            pic.i_type = match (case, f) {
+                ("lookahead", 0 | 2) => ffi::X264_TYPE_IDR,
+                ("lookahead", 1) => ffi::X264_TYPE_P,
+                _ => ffi::X264_TYPE_AUTO,
+            } as i32;
+            if (case, f) == ("subme", 0) || (case, f) == ("lookahead", 1) {
+                pic.param = &mut finer;
+            }
+            pic.img.i_csp = ffi::X264_CSP_I420 as i32;
+            pic.img.i_plane = 3;
+            pic.img.plane[0] = y.as_mut_ptr();
+            pic.img.plane[1] = uv.as_mut_ptr();
+            pic.img.plane[2] = uv.as_mut_ptr().add(W * H / 4);
+            pic.img.i_stride[0] = W as i32;
+            pic.img.i_stride[1] = W as i32 / 2;
+            pic.img.i_stride[2] = W as i32 / 2;
+            pic.prop.mb_info = map.as_mut_ptr();
+            encode(&mut pic);
+        }
+        while ffi::x264_encoder_delayed_frames(enc) > 0 {
+            encode(ptr::null_mut());
+        }
+        ffi::x264_encoder_close(enc);
     }
     bits
 }
@@ -174,5 +284,8 @@ fn x264_streams() {
                 std::fs::write(out.join(name), bits).unwrap();
             }
         }
+    }
+    for case in ["capped", "subme", "lookahead"] {
+        std::fs::write(out.join(format!("176x48-{case}.h264")), intra_costs(case)).unwrap();
     }
 }

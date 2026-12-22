@@ -6,7 +6,7 @@
     non_snake_case,
     dead_code
 )]
-mod ffi {
+pub(super) mod ffi {
     include!(concat!(env!("OUT_DIR"), "/x264.rs"));
 }
 

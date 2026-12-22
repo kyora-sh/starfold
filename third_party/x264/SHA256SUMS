@@ -9,8 +9,8 @@
 eb036629e5c44e752def631dcbe413b6e1bc6b08a224ec0c7ee6c6249aa376df  patches/0007-Respect-thread-slice-boundaries-when-skipping-constant-macroblocks.patch
 f9892ea79c6d7e23707e1f3afb24fe625dfe362780d07fac9adb1c2ad9e67520  patches/0008-Mark-the-files-modified-by-starfold.patch
 17d4aff8467de5e6a5ec434d0c5dc6143a052b6576baf17a0f8f24311772aed8  patches/0009-Use-vertical-scroll-hints-in-the-motion-search.patch
-d0432dc45a3031508df250472ea340fc93bf23ff0908315ff2bba03898ecb5e2  patches/0010-Reuse-the-low-resolution-analysis-of-unchanged-macro.patch
-b65edbf534d4773fff9db6867135d599b1874a557b097811d0e98850024f09a7  patches/0011-Skip-runs-of-constant-macroblocks-at-once.patch
+b9184a01dd104114fe3fea01f88eee8a6fa6866b313ef872ee8b4451678d03e3  patches/0010-Reuse-the-low-resolution-analysis-of-unchanged-macro.patch
+5401a3a8347aab882f9c58d39d181e4b4c201c70a93be0dd8c5ccba67eff63d3  patches/0011-Skip-runs-of-constant-macroblocks-at-once.patch
 ecbac27e826176ba0c533e6bc7081514afd2d463043b7738c850e4f4bc19dcda  vcpkg-port/allow-clang-cl.patch
 c9913b7c6547003c66c2021533514f492800836238b5ecf148341a5668fa7f99  vcpkg-port/configure.patch
 64240440a0dd23025481d5c25bcbd6c3c7aa1b031cedf6e7a271c084c484f7a0  vcpkg-port/parallel-install.patch
