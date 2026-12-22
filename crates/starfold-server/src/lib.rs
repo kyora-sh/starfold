@@ -483,6 +483,8 @@ async fn serve(
     encoder::set_stored_screens(truthy(a.get("stored-screens"), true));
     #[cfg(any(feature = "libaom", x264_scroll_hints))]
     encoder::set_scroll_hints(truthy(a.get("scroll-hints"), false));
+    #[cfg(x264_kept_refs)]
+    encoder::set_x264_stored_screens(truthy(a.get("x264-stored-screens"), false));
     let vcfg = video::VideoConfig {
         display: display.clone(),
         selection,

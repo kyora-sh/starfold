@@ -8,6 +8,8 @@ mod arms;
 mod av1;
 #[cfg(any(feature = "libaom", x264_scroll_hints))]
 mod scroll;
+#[cfg(x264_kept_refs)]
+mod x264_kept;
 #[cfg(feature = "x264")]
 mod x264_streams;
 
@@ -141,6 +143,9 @@ fn types(au: &AccessUnit) -> Vec<u8> {
 /// The SPS fields a decoder sizes and colours the picture by.
 #[derive(Debug, PartialEq)]
 struct Sps {
+    /// Bits of frame_num, and the most references held.
+    #[cfg_attr(not(x264_kept_refs), allow(dead_code))]
+    references: (u32, usize),
     display: (u32, u32),
     color: Option<(bool, u8, u8, u8)>,
 }
@@ -176,7 +181,7 @@ impl Bits<'_> {
     }
 }
 
-fn parse_sps(nal: &[u8]) -> Sps {
+fn rbsp(nal: &[u8]) -> Vec<u8> {
     let mut rbsp = Vec::new();
     for (i, &b) in nal.iter().enumerate().skip(1) {
         if b == 3 && i >= 3 && nal[i - 1] == 0 && nal[i - 2] == 0 {
@@ -184,6 +189,11 @@ fn parse_sps(nal: &[u8]) -> Sps {
         }
         rbsp.push(b);
     }
+    rbsp
+}
+
+fn parse_sps(nal: &[u8]) -> Sps {
+    let rbsp = rbsp(nal);
     let mut r = Bits { d: &rbsp, pos: 0 };
     let profile = r.bits(8) as u8;
     r.bits(16);
@@ -199,7 +209,7 @@ fn parse_sps(nal: &[u8]) -> Sps {
         r.bit();
         assert_eq!(r.bit(), 0, "scaling matrices aren't parsed");
     }
-    r.ue();
+    let frame_num_bits = r.ue() + 4;
     match r.ue() {
         0 => {
             r.ue();
@@ -214,7 +224,7 @@ fn parse_sps(nal: &[u8]) -> Sps {
         }
         _ => {}
     }
-    r.ue();
+    let references = (frame_num_bits, r.ue() as usize);
     r.bit();
     let w = (r.ue() + 1) * 16;
     let h_units = r.ue() + 1;
@@ -248,6 +258,7 @@ fn parse_sps(nal: &[u8]) -> Sps {
         }
     }
     Sps {
+        references,
         display: (w - cw, h - ch),
         color,
     }
