@@ -379,11 +379,9 @@ fn send_cursor(conn: &RustConnection, hub: &Hub) {
     for &p in img.cursor_image.iter().take(w * h) {
         let a = (p >> 24) & 0xff;
         let un = |c: u32| {
-            if a == 0 {
-                0
-            } else {
-                ((c * 255 + a / 2) / a).min(255) as u8
-            }
+            (c * 255 + a / 2)
+                .checked_div(a)
+                .map_or(0, |v| v.min(255) as u8)
         };
         msg.extend_from_slice(&[
             un((p >> 16) & 0xff),

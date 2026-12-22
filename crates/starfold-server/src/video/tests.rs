@@ -146,7 +146,7 @@ impl VideoEncoder for Fake {
             }
         }
         if let (Some(left), Some(_)) = (&self.refinable, opts.refine) {
-            let _ = left.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1));
+            let _ = left.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1));
         }
         if let (Some(k), true) = (&self.keys, opts.force_keyframe) {
             k.0.fetch_add(1, Ordering::Relaxed);

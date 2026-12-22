@@ -121,6 +121,7 @@ fn refused(r: Refused) -> Response {
 }
 
 /// Runs blocking filesystem work off the async workers.
+#[allow(clippy::result_large_err)]
 async fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> Result<T, Response> + Send + 'static,
 ) -> Result<T, Response> {
@@ -156,6 +157,7 @@ fn listed(dir: &Dir) -> std::io::Result<Vec<serde_json::Value>> {
     Ok(entries)
 }
 
+#[allow(clippy::result_large_err)]
 pub async fn list(State(f): State<Arc<Files>>, Query(q): Q) -> Response {
     if !f.download && !f.upload || f.root.is_none() {
         return err(StatusCode::FORBIDDEN, "file transfer is disabled");
@@ -189,6 +191,7 @@ pub async fn list(State(f): State<Arc<Files>>, Query(q): Q) -> Response {
         .into_response()
 }
 
+#[allow(clippy::result_large_err)]
 pub async fn download(State(f): State<Arc<Files>>, Query(q): Q) -> Response {
     if !f.download || f.root.is_none() {
         return err(StatusCode::FORBIDDEN, "downloads are disabled");
@@ -577,6 +580,7 @@ impl Drop for Part {
     }
 }
 
+#[allow(clippy::result_large_err)]
 pub async fn upload(
     State(f): State<Arc<Files>>,
     Query(q): Q,

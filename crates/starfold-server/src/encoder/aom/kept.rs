@@ -58,8 +58,8 @@ fn block_hash(p: &FrameView<'_>, x: usize, y: usize) -> u64 {
             edge[..w].copy_from_slice(&p.y[i..i + w]);
             &edge[..]
         };
-        for (lane, word) in lanes.iter_mut().zip(row.chunks_exact(4)) {
-            let v = *lane ^ u32::from_le_bytes(word.try_into().unwrap());
+        for (lane, &word) in lanes.iter_mut().zip(row.as_chunks::<4>().0) {
+            let v = *lane ^ u32::from_le_bytes(word);
             *lane = v.wrapping_mul(0x9e37_79b1).rotate_left(13);
         }
     }

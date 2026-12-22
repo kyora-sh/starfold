@@ -376,12 +376,17 @@ jobs:
       # The binary carries libaom's encoder, statically; the library built has no decoder.
       - name: libaom linked statically
         run: |
-          cargo build --locked
+          cargo build --locked --message-format=json-render-diagnostics > "$RUNNER_TEMP/build.json"
           ldd target/debug/starfold > "$RUNNER_TEMP/ldd.txt"
           if grep -i aom "$RUNNER_TEMP/ldd.txt"; then echo "::error::a shared libaom is linked"; exit 1; fi
           nm target/debug/starfold > "$RUNNER_TEMP/nm.txt"
           grep ' T aom_codec_av1_cx$' "$RUNNER_TEMP/nm.txt"
-          for a in target/debug/build/starfold-aom-sys-*/out/lib/libstarfold_aom_*.a; do
+          out=$(jq -r 'select(.reason == "build-script-executed" and (.package_id | test("starfold-aom-sys"))) | .out_dir // empty' "$RUNNER_TEMP/build.json")
+          if [ -z "$out" ]; then echo "::error::no build output directory for starfold-aom-sys"; exit 1; fi
+          shopt -s nullglob
+          archives=("$out/lib"/libstarfold_aom_*.a)
+          if (( ${#archives[@]} == 0 )); then echo "::error::no libstarfold_aom_*.a in $out/lib"; exit 1; fi
+          for a in "${archives[@]}"; do
             ar t "$a" > "$RUNNER_TEMP/objects.txt"
             grep -x 'av1_cx_iface.c.o' "$RUNNER_TEMP/objects.txt"
             if grep -E '^(av1_dx_iface|decodeframe|decodemv|decoder)\.c\.o$' "$RUNNER_TEMP/objects.txt"; then echo "::error::$a has libaom's decoder"; exit 1; fi

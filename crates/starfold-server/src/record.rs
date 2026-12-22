@@ -997,8 +997,13 @@ impl Snapshot {
     /// RGB (8 bits per channel), exactly as on screen.
     fn to_rgb(&self) -> Vec<u8> {
         let mut out = vec![0u8; self.width * self.height * 3];
-        for (o, p) in out.chunks_exact_mut(3).zip(self.bgrx.chunks_exact(4)) {
-            o.copy_from_slice(&[p[2], p[1], p[0]]);
+        for (o, p) in out
+            .as_chunks_mut::<3>()
+            .0
+            .iter_mut()
+            .zip(self.bgrx.as_chunks::<4>().0)
+        {
+            *o = [p[2], p[1], p[0]];
         }
         out
     }
@@ -1242,7 +1247,7 @@ const BAD_FORMAT: &str = "format must be mp4 or zip";
 #[allow(clippy::result_large_err)]
 fn place(r: &Recorder) -> Result<Place, Response> {
     r.running
-        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
             (n < MAX_RECORDINGS).then_some(n + 1)
         })
         .map(|_| Place(r.running.clone()))
@@ -1356,6 +1361,7 @@ impl Rec {
 /// Takes one of the places, opens a spool (off the async workers, the place with it),
 /// takes a place beside the stream ([`tap`]) and records until its tap is ended, `max`, a
 /// frame of another size or a limit.
+#[allow(clippy::result_large_err)]
 async fn begin(r: &Arc<Recorder>, max: Duration) -> Result<Rec, Response> {
     single_stripe(r)?;
     let place = place(r)?;

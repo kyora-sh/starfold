@@ -885,7 +885,7 @@ impl Switches {
 fn page(seed: usize, clock: usize) -> Picture {
     let mut p = Picture::new(W, H);
     p.texture((seed as u32) << 29, 0, 0, W, H, seed * 3);
-    for row in p.y.chunks_exact_mut(W).take(16) {
+    for row in p.y.as_chunks_mut::<W>().0.iter_mut().take(16) {
         row[..16].fill(40 + clock as u8);
     }
     p.u.fill(90 + seed as u8 * 8);

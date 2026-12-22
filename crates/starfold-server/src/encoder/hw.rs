@@ -45,7 +45,7 @@ pub fn write_nv12(
         let row = r.min(ch - 1) * f.stride_uv;
         let (u, v) = (&f.u[row..][..cw], &f.v[row..][..cw]);
         let d = &mut dst[offsets[1] + r * pitches[1]..][..aw.div_ceil(2) * 2];
-        for (i, px) in d.chunks_exact_mut(2).enumerate() {
+        for (i, px) in d.as_chunks_mut::<2>().0.iter_mut().enumerate() {
             let c = i.min(cw - 1);
             px[0] = u[c];
             px[1] = v[c];
