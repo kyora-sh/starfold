@@ -140,7 +140,7 @@ index c2effa2..56f9821 100644
      int orig_last_mb = h->sh.i_last_mb;
      int thread_last_mb = h->i_threadslice_end * h->mb.i_mb_width - 1;
 +    int b_skip_constant = h->fdec->mb_info && h->sh.i_type == SLICE_TYPE_P && !h->param.b_cabac
-+        && !SLICE_MBAFF && !PARAM_INTERLACED && !h->sh.b_weighted_pred && !h->param.b_intra_refresh
++        && !SLICE_MBAFF && !PARAM_INTERLACED && !h->pps->b_weighted_pred && !h->param.b_intra_refresh
 +        && h->fdec->i_frame - h->fref[0][0]->i_frame == 1;
      uint8_t *last_emu_check;
  #define BS_BAK_SLICE_MAX_SIZE 0
