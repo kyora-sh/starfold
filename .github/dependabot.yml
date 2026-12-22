@@ -9,12 +9,11 @@ updates:
     ignore:
       - dependency-name: starfold-aom-sys
     groups:
-      # majors stay out of the groups and come one pull request each. dependabot counts 0.x to 0.y as
-      # minor, so shipped 0.x crates that often break their API get a group of their own
+      # majors stay out of the groups and come one pull request each. the group filter counts 0.x to 0.y
+      # as major, so the shipped 0.x platform crates take every update type in a group of their own
       platform:
         applies-to: version-updates
         patterns: [windows, 'windows-*', nix, parking_lot]
-        update-types: [minor, patch]
       cargo:
         applies-to: version-updates
         patterns: ['*']
