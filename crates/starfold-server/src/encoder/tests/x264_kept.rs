@@ -179,6 +179,18 @@ fn digest(luma: &[u8], chroma: &[u8]) -> u64 {
     h.finish()
 }
 
+/// Of x264's reconstruction, in the plane order decoders give.
+unsafe fn digest_image(img: &ffi::x264_image_t, w: usize, h: usize) -> u64 {
+    let plane = |i: usize, h: usize| {
+        let stride = img.i_stride[i] as usize;
+        let row = |y| unsafe { std::slice::from_raw_parts(img.plane[i].add(y * stride), w) };
+        (0..h).map(row).collect::<Vec<_>>().concat()
+    };
+    let (luma, pairs) = (plane(0, h), plane(1, h / 2));
+    let (u, v) = (pairs.iter().step_by(2), pairs.iter().skip(1).step_by(2));
+    digest(&luma, &u.chain(v).copied().collect::<Vec<u8>>())
+}
+
 /// The caller asks for anything: pictures long gone, never coded, or past a frame_num period.
 #[test]
 fn any_choice_of_references_decodes_across_frame_number_wraps() {
@@ -278,16 +290,7 @@ fn any_choice_of_references_decodes_across_frame_number_wraps() {
                 decoder.unit(data);
                 assert_eq!(decoder.slices, threads as usize);
                 stream.extend_from_slice(data);
-                let plane = |i: usize, h: usize| {
-                    let stride = out.img.i_stride[i] as usize;
-                    let row = |y| std::slice::from_raw_parts(out.img.plane[i].add(y * stride), W);
-                    (0..h).map(row).collect::<Vec<_>>().concat()
-                };
-                let luma = plane(0, H);
-                let pairs = plane(1, H / 2);
-                let (u, v) = (pairs.iter().step_by(2), pairs.iter().skip(1).step_by(2));
-                let chroma: Vec<u8> = u.chain(v).copied().collect();
-                coded.push(digest(&luma, &chroma));
+                coded.push(digest_image(&out.img, W, H));
             }
             ffi::x264_encoder_close(enc);
         }
@@ -352,5 +355,78 @@ fn a_return_to_a_kept_screen_takes_few_bytes() {
     assert!(3 * kept < plain, "{kept} vs {plain} bytes on switches");
     if !without_ffmpeg("a_return_to_a_kept_screen_takes_few_bytes") {
         assert_eq!(decode_as(&stream, Codec::H264).1, 9500);
+    }
+}
+
+/// `set_rate` and the paint-over reconfigure x264 from the parameters it was opened with, where
+/// the preset has one reference.
+#[test]
+fn kept_screens_outlast_rate_changes_and_paint_overs() {
+    const W: usize = 320;
+    const H: usize = 192;
+    for (max_kbps, threads) in [(0, 1), (8000, 1), (8000, 2)] {
+        let mut cfg = config(Backend::X264, W as u32, H as u32, max_kbps);
+        cfg.threads = threads;
+        let run = |stored: bool| {
+            let mut rng = Random(5);
+            let mut screens = screens(&mut rng, W, H);
+            let mut enc = X264::open(&cfg, stored).unwrap();
+            let (mut decoder, mut stream) = (Decoder::default(), Vec::new());
+            let (mut coded, mut last, mut returns) = (Vec::new(), Vec::new(), Vec::new());
+            let mut passes = 0;
+            for n in 0..240 {
+                // twelve pictures on a screen, the last four of them still
+                let (visit, step) = (n / 12, n % 12);
+                let on = visit % 2;
+                if (1..8).contains(&step) {
+                    type_a_key(&mut rng, &mut screens[on]);
+                }
+                if step == 5 {
+                    let quality = [20.0, 30.0, 24.0][visit % 3];
+                    let kbps = max_kbps * [2, 1, 3][visit % 3] / 2;
+                    enc.set_rate(RateConfig::new(quality, kbps, 30)).unwrap();
+                }
+                let refine = (step >= 9).then(|| Refine {
+                    qp: [20, 16, 12][step - 9],
+                    max_bytes: None,
+                });
+                let mut map = unchanged(&screens[on], &last);
+                last.clone_from(&screens[on].y);
+                let opts = EncodeOptions {
+                    pts_ms: n as i64 * 33,
+                    force_keyframe: n == 0,
+                    static_mbs: Some(&mut map),
+                    refine,
+                };
+                for au in enc.encode(&screens[on].view(), opts).unwrap() {
+                    if stored {
+                        decoder.unit(&au.data);
+                        assert_eq!(enc.references(), (2, decoder.sps.1 as i32), "picture {n}");
+                    }
+                    passes += refine.is_some() as usize;
+                    if visit > 1 && step == 0 {
+                        returns.push(au.data.len());
+                    }
+                    coded.push(unsafe { digest_image(&enc.coded.unwrap(), W, H) });
+                    stream.extend_from_slice(&au.data);
+                }
+            }
+            assert!(passes > 20, "{passes} passes");
+            (stream, coded, returns, decoder.offers)
+        };
+        let (_, _, plain, _) = run(false);
+        let (stream, coded, kept, offers) = run(true);
+        assert_eq!((plain.len(), kept.len()), (18, 18));
+        assert!(offers >= 18, "{offers} offers");
+        let small = kept.iter().zip(&plain).all(|(k, p)| 3 * k < *p);
+        assert!(small, "returns take {kept:?} bytes, {plain:?} without");
+        if without_ffmpeg("kept_screens_outlast_rate_changes_and_paint_overs") {
+            continue;
+        }
+        let mut decoded = Vec::new();
+        decode_each(&stream, Codec::H264, |luma, chroma| {
+            decoded.push(digest(luma, chroma))
+        });
+        assert!(decoded == coded, "decodes differently");
     }
 }

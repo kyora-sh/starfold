@@ -64,6 +64,9 @@ pub struct X264 {
     pub(super) last_scroll: Option<i16>,
     #[cfg(x264_kept_refs)]
     kept: Option<Box<kept::Kept>>,
+    /// The last picture as decoders should see it, until the next one.
+    #[cfg(all(test, x264_kept_refs))]
+    pub(super) coded: Option<ffi::x264_image_t>,
     /// Nothing encoded yet: the next frame is an IDR whether asked for or not.
     fresh: bool,
     /// The chroma QP offset x264 applies, when it writes CAVLC: a pass then counts only at a QP
@@ -190,6 +193,8 @@ impl X264 {
                 last_scroll: None,
                 #[cfg(x264_kept_refs)]
                 kept: (applied.b_kept_refs != 0).then(Box::default),
+                #[cfg(all(test, x264_kept_refs))]
+                coded: None,
                 fresh: true,
                 cavlc_chroma_offset,
                 clear_crf_max: false,
@@ -211,6 +216,14 @@ impl X264 {
         if let Some(scroll) = &mut self.scroll {
             scroll.wrong = wrong;
         }
+    }
+
+    /// How many pictures a P picture may use, and how many a decoder holds, as x264 has them now.
+    #[cfg(all(test, x264_kept_refs))]
+    pub(super) fn references(&self) -> (i32, i32) {
+        let mut p: ffi::x264_param_t = unsafe { std::mem::zeroed() };
+        unsafe { ffi::x264_encoder_parameters(self.h, &mut p) };
+        (p.i_frame_reference, p.i_dpb_size)
     }
 
     /// Rate control as it stands, but holding a pass's forced QP: CRF 0 with REFINE_CRF_MAX,
@@ -384,6 +397,10 @@ impl VideoEncoder for X264 {
             }
             let size =
                 ffi::x264_encoder_encode(self.h, &mut nals, &mut n, &mut self.pic, &mut pic_out);
+            #[cfg(all(test, x264_kept_refs))]
+            {
+                self.coded = Some(pic_out.img);
+            }
             self.pic.prop.mb_info = ptr::null_mut();
             #[cfg(x264_scroll_hints)]
             {
