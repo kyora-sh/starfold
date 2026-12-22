@@ -83,6 +83,12 @@ updates:
         update-types: ['version-update:semver-major']
       - dependency-name: typescript
         update-types: ['version-update:semver-major']
+      # held at ui and core 16, mdx 14 (PR 173): in 17 the dynamic code block highlights
+      # through @pierre/highlights, which compiles Wasm per request and 500s in the Worker,
+      # and search snippets lose their highlight under raw table rows. lift once both are
+      # fixed upstream
+      - dependency-name: 'fumadocs-*'
+        update-types: ['version-update:semver-major']
     groups:
       # ui, core and mdx majors only build together
       fumadocs:
