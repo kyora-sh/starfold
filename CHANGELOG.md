@@ -17,6 +17,7 @@
 - Releases now attach libaom, its patch and the locked Rust crates, adding about 35 MB per release
 - The x264 builds use less CPU when little of the screen changes. On a 4 vCPU Linux VM, typing and small windows took 19 to 39 % less encode time and CPU. Scrolling, video and games were unchanged within the noise
 - The x264 builds do less work for the parts of the screen that stay still, with the same stream byte for byte: in our 1080p recordings 41 % fewer instructions in the encoder while typing, 29 % on text, 16 % while dragging a window, about the same on full-screen scrolling and games
+- `--x264-stored-screens` (off by default, experimental) lets the x264 builds keep up to three earlier pictures and predict from them when the screen returns to one: 72 % fewer bytes on our alt-tab recording and 43 % fewer on menus, with at most 0.6 % more encoder instructions on the others. Safari, Firefox and hardware decoders aren't tested with it yet
 - Linux x264 builds move from x264 r3108 to r3222 and no longer need `libx264-164`
 - `--scroll-hints` (off by default) tells libaom how far text has scrolled, so scrolling a page in AV1 takes fewer bytes: 16 to 39 % fewer in our recordings
 - We backported seven upstream commits to libaom v3.15.3. In our 1080p tests with two threads, it encoded AV1 key pictures (the first picture for a new viewer or after a resize or reconnect) 1.3 to 1.8 times as fast as it did without those backports
