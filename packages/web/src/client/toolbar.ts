@@ -27,7 +27,7 @@ export function setupToolbar(
 			if (
 				e.pointerType === 'mouse' &&
 				e.clientY < 48 &&
-				e.clientX > window.innerWidth - 160
+				e.clientX > window.innerWidth - 220
 			)
 				show(2500);
 		});

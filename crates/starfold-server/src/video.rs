@@ -122,6 +122,7 @@ struct Frame {
 }
 
 struct Job {
+    motion_quality: f32,
     frame: Frame,
     force_idr: bool,
     /// The keyframe gets the keyframe budget (not while the cohort is degraded).
@@ -293,9 +294,9 @@ struct Shared {
     /// The QP its refinement settles a still picture at.
     finest: u8,
     /// The most this cohort takes frames at: its cap until encodes can't keep up, then
-    /// `base_fps` until the encoder reopens.
+    /// `base_fps` until the encoder reopens or live limits change.
     fps: AtomicU32,
-    base_fps: u32,
+    base_fps: AtomicU32,
     /// The slowest rate the cohort's viewers can show (u32::MAX: no viewers); it can hold the
     /// cohort down to `base_fps`, not below.
     hz: AtomicU32,
@@ -312,7 +313,10 @@ const RETRY_EVERY: Duration = Duration::from_secs(1);
 impl Shared {
     /// The most the cohort takes frames at now: its cap, held down by its slowest viewer.
     fn cap(&self) -> u32 {
-        let hz = self.hz.load(Ordering::Acquire).max(self.base_fps);
+        let hz = self
+            .hz
+            .load(Ordering::Acquire)
+            .max(self.base_fps.load(Ordering::Acquire));
         self.fps.load(Ordering::Acquire).min(hz)
     }
 
@@ -321,12 +325,12 @@ impl Shared {
     /// mid-session isn't worth oscillating between the two.
     fn encoded(&self, watch: &mut SlowWatch, ms: f64, now: Instant) {
         let fps = self.cap();
-        if fps > self.base_fps && watch.note(ms, fps, now) {
-            self.fps.store(self.base_fps, Ordering::Release);
+        let base = self.base_fps.load(Ordering::Acquire);
+        if fps > base && watch.note(ms, fps, now) {
+            self.fps.store(base, Ordering::Release);
             log::info!(
-                "cohort {}: {fps} -> {} fps (encode {:.1} ms)",
+                "cohort {}: {fps} -> {base} fps (encode {:.1} ms)",
                 self.id,
-                self.base_fps,
                 watch.ewma_ms.unwrap_or(ms)
             );
         }
@@ -1136,18 +1140,17 @@ impl Engine {
             refinable_small: AtomicBool::new(true),
             finest: finest_rung(&self.cfg, cand.backend),
             fps: AtomicU32::new(fps),
-            base_fps: base_fps(&self.cfg),
+            base_fps: AtomicU32::new(base_fps(&self.cfg)),
             hz: AtomicU32::new(u32::MAX),
             w: self.w,
             h: self.h,
         });
         let (tx, rx) = mpsc::sync_channel::<Job>(1);
         let (hub, sh) = (self.hub.clone(), shared.clone());
-        let (crf, po_crf, uncapped) =
-            (self.cfg.crf, self.cfg.paintover_crf, self.cfg.max_kbps == 0);
+        let (po_crf, uncapped) = (self.cfg.paintover_crf, self.cfg.max_kbps == 0);
         let thread = std::thread::Builder::new()
             .name(format!("encode-{}", shared.id))
-            .spawn(move || encode_loop(stripes, rx, hub, sh, crf, po_crf, uncapped))
+            .spawn(move || encode_loop(stripes, rx, hub, sh, po_crf, uncapped))
             .map_err(|e| e.to_string())?;
         log::info!(
             "cohort {}: {:?} from {}, {} stripe(s) at {}x{}",
@@ -1158,7 +1161,7 @@ impl Engine {
             self.w,
             self.h
         );
-        if fps > shared.base_fps {
+        if fps > shared.base_fps.load(Ordering::Relaxed) {
             log::info!("cohort {}: up to {fps} fps (--high-fps)", shared.id);
         }
         let finest = shared.finest;
@@ -1501,7 +1504,9 @@ impl Engine {
                 .iter()
                 .map(|x| x.display_hz().unwrap_or(BASE_FPS))
                 .min()
-                .or(v.recorded.then_some(c.shared.base_fps));
+                .or(v
+                    .recorded
+                    .then_some(c.shared.base_fps.load(Ordering::Acquire)));
             c.shared.hz.store(hz.unwrap_or(u32::MAX), Ordering::Release);
             c.shared.target.store(c.rc.target as u32, Ordering::Relaxed);
             if c.active {
@@ -1712,6 +1717,7 @@ impl Engine {
             c.shared.busy.fetch_add(1, Ordering::AcqRel);
             let motion = frame.band.is_some() && !matches!(step, Step::Pass);
             match tx.try_send(Job {
+                motion_quality: self.cfg.crf,
                 frame,
                 force_idr: force,
                 // A keyframe only a recording waits for costs what a usual frame does.
@@ -1772,14 +1778,137 @@ struct Pipeline {
     engine: Engine,
 }
 
+#[derive(Clone, Copy, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Limits {
+    fps: u32,
+    min_kbps: u32,
+    max_kbps: u32,
+    crf: u8,
+}
+
+impl Limits {
+    fn valid(self, fps: u32, kbps: u32) -> bool {
+        (FPS_FLOOR..=fps).contains(&self.fps)
+            && (1..=self.max_kbps).contains(&self.min_kbps)
+            && self.max_kbps <= kbps
+            && self.crf <= 63
+    }
+}
+
+type Change = (Limits, mpsc::Sender<()>);
+
+fn apply_limits(eng: &mut Engine, rate: Limits) {
+    eng.cfg.fps = rate.fps;
+    eng.cfg.max_kbps = rate.max_kbps;
+    eng.cfg.min_kbps = rate.min_kbps;
+    eng.cfg.crf = rate.crf as f32;
+    let base = base_fps(&eng.cfg);
+    for c in &mut eng.cohorts {
+        c.rc.max = rate.max_kbps as f64;
+        c.rc.min = rate.min_kbps as f64;
+        c.rc.target = c.rc.target.clamp(c.rc.min, c.rc.max);
+        c.pace = Pace::new(rate.fps);
+        c.shared.base_fps.store(base, Ordering::Release);
+        c.shared.fps.store(rate.fps, Ordering::Release);
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum RateLine {
+    Eof,
+    Line,
+    Oversized { eof: bool },
+}
+
+fn read_rate_line(
+    input: &mut impl std::io::BufRead,
+    line: &mut Vec<u8>,
+) -> std::io::Result<RateLine> {
+    use std::io::{BufRead, Read};
+    line.clear();
+    let n = input.by_ref().take(512).read_until(b'\n', line)?;
+    if n == 0 {
+        return Ok(RateLine::Eof);
+    }
+    if line.ends_with(b"\n") {
+        return Ok(RateLine::Line);
+    }
+    // Drain the rest of an overlong (or unterminated EOF) line in O(1) memory.
+    let eof = loop {
+        let buf = match input.fill_buf() {
+            Ok([]) => break true,
+            Ok(buf) => buf,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+            input.consume(pos + 1);
+            break false;
+        }
+        let len = buf.len();
+        input.consume(len);
+    };
+    Ok(RateLine::Oversized { eof })
+}
+
+/// One line per request on inherited pipes only. OK means the capture loop has
+/// installed the policy for subsequent frames, not a measured delivery rate.
+fn rate_reader(hub: Arc<Hub>, fps: u32, kbps: u32) -> Result<mpsc::Receiver<Change>, String> {
+    use std::io::Write;
+    let (tx, rx) = mpsc::sync_channel::<Change>(1);
+    std::thread::Builder::new()
+        .name("rate-control".into())
+        .spawn(move || {
+            let mut input = std::io::stdin().lock();
+            let mut output = std::io::stdout().lock();
+            let mut line = Vec::new();
+            loop {
+                match read_rate_line(&mut input, &mut line) {
+                    Ok(RateLine::Eof) | Err(_) => break,
+                    Ok(RateLine::Oversized { eof }) => {
+                        if writeln!(output, "INVALID").is_err() || output.flush().is_err() {
+                            break;
+                        }
+                        if eof {
+                            break;
+                        }
+                        continue;
+                    }
+                    Ok(RateLine::Line) => {}
+                }
+                let reply = match serde_json::from_slice::<Limits>(&line) {
+                    Ok(rate) if rate.valid(fps, kbps) => {
+                        let (ack, done) = mpsc::channel();
+                        if tx.send((rate, ack)).is_err() {
+                            break;
+                        }
+                        hub.wake();
+                        if done.recv().is_err() {
+                            break;
+                        }
+                        "OK"
+                    }
+                    _ => "INVALID",
+                };
+                if writeln!(output, "{reply}").is_err() || output.flush().is_err() {
+                    break;
+                }
+            }
+        })
+        .map_err(|e| e.to_string())?;
+    Ok(rx)
+}
+
 /// Runs the pipeline. With a `Screen` (dynamic resolution), a client's size request
 /// ends the capture loop: the encoders drain, the screen is resized and the pipeline
 /// is rebuilt at the new size, and clients get the new geometry and a keyframe.
 pub fn spawn(
-    cfg: VideoConfig,
+    mut cfg: VideoConfig,
     hub: Arc<Hub>,
     mut screen: Option<crate::screen::Screen>,
     cands: Vec<Candidate>,
+    stdio: bool,
 ) -> Result<(), String> {
     if let Some(s) = &screen {
         *hub.resize_max.lock() = Some(s.max());
@@ -1787,6 +1916,18 @@ pub fn spawn(
     let open: Open = Arc::new(|c: &EncoderConfig| encoder::open(c));
     let mut p = build(&cfg, &hub, &cands, &open)?;
     p.engine.require_pin(&cands)?;
+    let control = if stdio {
+        if cfg.high_fps
+            || cfg.max_kbps == 0
+            || !cfg!(target_os = "linux")
+            || cands.iter().any(|c| c.backend.name() != "libaom")
+        {
+            return Err("rate-control-stdio requires capped Linux libaom without high-fps".into());
+        }
+        Some(rate_reader(hub.clone(), cfg.fps, cfg.max_kbps)?)
+    } else {
+        None
+    };
     std::thread::Builder::new()
         .name("capture".into())
         .spawn(move || loop {
@@ -1794,7 +1935,8 @@ pub fn spawn(
                 mut cap,
                 mut engine,
             } = p;
-            if let Err(e) = capture_loop(&mut cap, cfg.clone(), hub.clone(), &mut engine) {
+            if let Err(e) = capture_loop(&mut cap, cfg.clone(), hub.clone(), &mut engine, &control)
+            {
                 #[cfg(target_os = "linux")]
                 let resized = cap.geometry_changed();
                 #[cfg(not(target_os = "linux"))]
@@ -1807,6 +1949,7 @@ pub fn spawn(
                 }
             }
             drop(cap);
+            cfg = engine.cfg.clone();
             drop(engine);
             let req = hub.resize_req.lock().take();
             if let (Some(s), Some((w, h))) = (screen.as_mut(), req) {
@@ -2541,6 +2684,7 @@ fn capture_loop(
     cfg: VideoConfig,
     hub: Arc<Hub>,
     eng: &mut Engine,
+    control: &Option<mpsc::Receiver<Change>>,
 ) -> Result<(), String> {
     let (w, h) = (cap.width as usize, cap.height as usize);
     let mut pool = Pool::new(w, h, cap.full());
@@ -2583,7 +2727,15 @@ fn capture_loop(
         }
         eng.replan();
         let views = eng.views();
+        let update = control.as_ref().and_then(|rx| rx.try_recv().ok());
+        if let Some((rate, _)) = &update {
+            apply_limits(eng, *rate);
+        }
         eng.update_rates(&views);
+        if let Some((_, ack)) = update {
+            eng.publish();
+            let _ = ack.send(());
+        }
         if !views.iter().any(View::watched) {
             had_clients = false;
             wait_any(&[cap.fd(), hub.waker.waitable()], 500);
@@ -3127,7 +3279,6 @@ fn encode_loop(
     rx: mpsc::Receiver<Job>,
     hub: Arc<Hub>,
     sh: Arc<Shared>,
-    crf: f32,
     po_crf: f32,
     // --max-kbps 0: the controller's floor still applies after congestion; don't pass it on.
     uncapped: bool,
@@ -3167,6 +3318,7 @@ fn encode_loop(
         hub.wake();
     };
     while let Ok(Job {
+        motion_quality,
         frame: job,
         force_idr,
         boost,
@@ -3194,7 +3346,11 @@ fn encode_loop(
             continue;
         }
         let target = sh.target.load(Ordering::Relaxed);
-        let want_crf = if job.paintover { po_crf } else { crf };
+        let want_crf = if job.paintover {
+            po_crf
+        } else {
+            motion_quality
+        };
         let ts = job.captured_at.duration_since(start).as_millis() as i64;
         let budget =
             |ms: usize| (!uncapped).then_some(target as usize * ms / 8 / n * REFINE_PLAN_PCT / 100);

@@ -147,7 +147,13 @@ test('the page asks once per size and socket, and a delayed resize stays on its 
 		Object.assign(new FakeEl(id), {
 			classList: { toggle() {}, remove() {}, contains: () => false },
 			querySelectorAll: () => [],
-			querySelector: () => null,
+			querySelector: (sel: string) =>
+				id === 'quality' && sel === 'form'
+					? Object.assign(new FakeEl('form'), {
+							elements: { namedItem: () => ({ value: 'mid' }) },
+						})
+					: null,
+			close() {},
 			transferControlToOffscreen: () => canvas,
 		});
 	try {

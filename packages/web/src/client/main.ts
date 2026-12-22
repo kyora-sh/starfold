@@ -14,6 +14,7 @@ import { setupKeyboard } from './keyboard';
 import { createMic } from './mic';
 import { setupPointer } from './pointer';
 import { createResize } from './resize';
+import { setupQuality } from './quality';
 import { setupToolbar } from './toolbar';
 import { createVideo } from './video';
 import { onDprChange } from './view';
@@ -101,8 +102,9 @@ function main() {
 		clipboard.flush();
 	};
 	setupPointer(app, onInteract);
-	setupKeyboard(app, clipboard, onInteract);
+	const keyboard = setupKeyboard(app, clipboard, onInteract);
 	setupToolbar(app, video.layout, video.setMode);
+	const quality = setupQuality(app, keyboard.releaseAll);
 	onDprChange(video.layout);
 	const files = createFiles(app);
 	const mic = createMic(app);
@@ -162,6 +164,7 @@ function main() {
 				video.build(m.stripes && m.stripes.length ? m.stripes : [[0, m.h]]);
 				video.layout();
 				files.setup(m.files);
+				quality(!!m.qualityControl && !app.readOnly);
 				mic.setup(!!m.mic && !app.readOnly);
 				resize.setup(m.resize, m.conn);
 				statusEl.style.display = 'none';
