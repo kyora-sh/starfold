@@ -158,7 +158,13 @@ const fn hardware(name: &'static str, built: bool, qp: Qp) -> Encoder {
 }
 
 /// The flags whose meaning depends on the encoder.
-pub const FLAGS: [&str; 4] = ["preset", "crf", "paintover-crf", "scroll-hints"];
+pub const FLAGS: [&str; 5] = [
+    "preset",
+    "crf",
+    "paintover-crf",
+    "scroll-hints",
+    "x264-stored-screens",
+];
 
 fn built() -> impl Iterator<Item = &'static Encoder> {
     ENCODERS.iter().filter(|e| e.built)
@@ -218,6 +224,7 @@ fn meaning(e: &Encoder, flag: &str) -> Option<&'static str> {
         "scroll-hints" if e.name == "libaom" || (e.name == "x264" && cfg!(x264_scroll_hints)) => {
             Some("vertical scroll hints")
         }
+        "x264-stored-screens" if e.name == "x264" && cfg!(x264_kept_refs) => Some("stored screens"),
         "paintover-crf" => e
             .paintover_crf
             .then_some(match (e.hardware, e.uncapped_only) {

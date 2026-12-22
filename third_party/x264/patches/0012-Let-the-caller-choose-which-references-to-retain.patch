@@ -1,0 +1,479 @@
+From c619032379ebe73ba992945f410505d498cf1563 Mon Sep 17 00:00:00 2001
+From: Elia <83713217+eliahilse@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 09:00:00 +0100
+Subject: [PATCH 12/12] Let the caller choose which references to retain
+
+With b_kept_refs the caller lists, per picture, the earlier pictures to retain
+once it is coded; every other reference is dropped. One of them can be offered
+as a second reference, tried at the zero vector for macroblocks not marked
+constant. A picture seen before (a window switched back to, a closed menu) is
+then copied from its own retained picture instead of coded again.
+frame_num has 12 bits, so that a retained picture may be up to 4094 coded
+pictures old; older ones are dropped even if listed.
+Without b_kept_refs the stream is unchanged.
+---
+ common/common.h   |  6 ++--
+ common/frame.c    | 12 +++++++-
+ common/frame.h    |  7 ++++-
+ encoder/analyse.c | 78 +++++++++++++++++++++++++++++++++++++++++------
+ encoder/encoder.c | 54 +++++++++++++++++++++++++++++++-
+ encoder/set.c     |  7 +++++
+ encoder/set.h     |  9 ++++++
+ x264.h            | 19 ++++++++++--
+ 8 files changed, 175 insertions(+), 17 deletions(-)
+
+diff --git a/common/common.h b/common/common.h
+index c5ba7ff..02c6075 100644
+--- a/common/common.h
++++ b/common/common.h
+@@ -2,8 +2,9 @@
+  * common.h: misc common functions
+  *****************************************************************************
+  * modified by the starfold project (https://github.com/kyora-sh/starfold)
+- * and contributors, 2026-11-04:
+- * unchanged macroblocks are skipped; see its third_party/x264/patches
++ * and contributors, 2026-11-04, 2026-12-22:
++ * unchanged macroblocks are skipped; the caller can choose which
++ * references to retain; see its third_party/x264/patches
+  *
+  * Copyright (C) 2003-2025 x264 project
+  *
+@@ -426,6 +427,7 @@ struct x264_t
+     x264_frame_t    *fref[2][X264_REF_MAX+3];
+     x264_frame_t    *fref_nearest[2];
+     int             b_ref_reorder[2];
++    int             b_kept_offer;   /* fref[0][1] is the retained picture on offer */
+ 
+     /* hrd */
+     int initial_cpb_removal_delay;
+diff --git a/common/frame.c b/common/frame.c
+index 02f6095..5e2913d 100644
+--- a/common/frame.c
++++ b/common/frame.c
+@@ -4,7 +4,8 @@
+  * modified by the starfold project (https://github.com/kyora-sh/starfold)
+  * and contributors, 2026-11-04, 2026-11-05, 2026-11-19, 2026-12-21, 2026-12-22:
+  * unchanged macroblocks are skipped; optional vertical scroll hints
+- * added 2026-12-21; see its third_party/x264/patches
++ * added 2026-12-21; the caller can choose which references to
++ * retain; see its third_party/x264/patches
+  *
+  * Copyright (C) 2003-2025 x264 project
+  *
+@@ -497,6 +498,15 @@ int x264_frame_copy_picture( x264_t *h, x264_frame_t *dst, x264_picture_t *src )
+     dst->extra_sei  = src->extra_sei;
+     dst->opaque     = src->opaque;
+     dst->scroll_rows = h->frames.i_delay ? NULL : src->prop.scroll_rows;
++    dst->i_kept = 0;
++    dst->b_offer = 0;
++    if( h->param.b_kept_refs )
++    {
++        dst->i_kept = x264_clip3( src->prop.i_kept, 0, X264_KEPT_MAX );
++        memcpy( dst->kept_pts, src->prop.kept_pts, sizeof(dst->kept_pts) );
++        dst->b_offer = src->prop.b_offer;
++        dst->offer_pts = src->prop.offer_pts;
++    }
+     dst->mb_info    = h->param.analyse.b_mb_info ? src->prop.mb_info : NULL;
+     dst->mb_info_free = h->param.analyse.b_mb_info ? src->prop.mb_info_free : NULL;
+ 
+diff --git a/common/frame.h b/common/frame.h
+index 2b60b0f..8833cc0 100644
+--- a/common/frame.h
++++ b/common/frame.h
+@@ -4,7 +4,8 @@
+  * modified by the starfold project (https://github.com/kyora-sh/starfold)
+  * and contributors, 2026-11-04, 2026-12-21, 2026-12-22:
+  * unchanged macroblocks are skipped; optional vertical scroll hints
+- * added 2026-12-21; see its third_party/x264/patches
++ * added 2026-12-21; the caller can choose which references to
++ * retain; see its third_party/x264/patches
+  *
+  * Copyright (C) 2003-2025 x264 project
+  *
+@@ -110,6 +111,10 @@ typedef struct x264_frame
+     int16_t (*lowres_mvs[2][X264_BFRAME_MAX+1])[2];
+     uint8_t *field;
+     uint8_t *effective_qp;
++    int64_t kept_pts[X264_KEPT_MAX];
++    int     i_kept;
++    int     b_offer;
++    int64_t offer_pts;
+ 
+     /* Stored as (lists_used << LOWRES_COST_SHIFT) + (cost).
+      * Doesn't need special addressing for intra cost because
+diff --git a/encoder/analyse.c b/encoder/analyse.c
+index ba6740b..9b0dcac 100644
+--- a/encoder/analyse.c
++++ b/encoder/analyse.c
+@@ -2,8 +2,9 @@
+  * analyse.c: macroblock analysis
+  *****************************************************************************
+  * modified by the starfold project (https://github.com/kyora-sh/starfold)
+- * and contributors, 2026-12-21:
+- * optional vertical scroll hints; see its third_party/x264/patches
++ * and contributors, 2026-12-21, 2026-12-22:
++ * optional vertical scroll hints; the caller can choose which
++ * references to retain; see its third_party/x264/patches
+  *
+  * Copyright (C) 2003-2025 x264 project
+  *
+@@ -1256,7 +1257,7 @@ static void intra_rd_refine( x264_t *h, x264_mb_analysis_t *a )
+ #define REF_COST(list, ref) \
+     (a->p_cost_ref[list][ref])
+ 
+-static void mb_analyse_inter_p16x16( x264_t *h, x264_mb_analysis_t *a, int scroll )
++static void mb_analyse_inter_p16x16( x264_t *h, x264_mb_analysis_t *a, int scroll, int offer )
+ {
+     x264_me_t m;
+     int i_mvc;
+@@ -1271,6 +1272,12 @@ static void mb_analyse_inter_p16x16( x264_t *h, x264_mb_analysis_t *a, int scrol
+     a->l0.me16x16.cost = INT_MAX;
+     for( int i_ref = 0; i_ref < h->mb.pic.i_fref[0]; i_ref++ )
+     {
++        if( i_ref && h->b_kept_offer && !offer )
++        {
++            M32( h->mb.mvr[0][i_ref][h->mb.i_mb_xy] ) = 0;
++            M32( a->l0.mvc[i_ref][0] ) = 0;
++            continue;
++        }
+         m.i_ref_cost = REF_COST( 0, i_ref );
+         i_halfpel_thresh -= m.i_ref_cost;
+ 
+@@ -1280,7 +1287,13 @@ static void mb_analyse_inter_p16x16( x264_t *h, x264_mb_analysis_t *a, int scrol
+ 
+         x264_mb_predict_mv_16x16( h, 0, i_ref, m.mvp );
+ 
+-        if( h->mb.ref_blind_dupe == i_ref )
++        if( i_ref && h->b_kept_offer )
++        {
++            M32( m.mv ) = 0;
++            m.cost_mv = m.p_cost_mv[-m.mvp[0]] + m.p_cost_mv[-m.mvp[1]];
++            m.cost = h->pixf.fpelcmp[PIXEL_16x16]( m.p_fenc[0], FENC_STRIDE, m.p_fref_w, m.i_stride[0] ) + m.cost_mv;
++        }
++        else if( h->mb.ref_blind_dupe == i_ref )
+         {
+             CP32( m.mv, a->l0.mvc[0][0] );
+             x264_me_refine_qpel_refdupe( h, &m, p_halfpel_thresh );
+@@ -1436,7 +1449,7 @@ static void mb_analyse_inter_p8x8( x264_t *h, x264_mb_analysis_t *a )
+     /* Duplicate refs are rarely useful in p8x8 due to the high cost of the
+      * reference frame flags.  Thus, if we're not doing mixedrefs, just
+      * don't bother analysing the dupes. */
+-    const int i_ref = h->mb.ref_blind_dupe == a->l0.me16x16.i_ref ? 0 : a->l0.me16x16.i_ref;
++    const int i_ref = h->b_kept_offer || h->mb.ref_blind_dupe == a->l0.me16x16.i_ref ? 0 : a->l0.me16x16.i_ref;
+     const int i_ref_cost = h->param.b_cabac || i_ref ? REF_COST( 0, i_ref ) : 0;
+     pixel **p_fenc = h->mb.pic.p_fenc;
+     int i_mvc;
+@@ -1446,7 +1459,13 @@ static void mb_analyse_inter_p8x8( x264_t *h, x264_mb_analysis_t *a )
+     h->mb.i_partition = D_8x8;
+ 
+     i_mvc = 1;
+-    CP32( mvc[0], a->l0.me16x16.mv );
++    if( h->b_kept_offer )
++    {
++        x264_macroblock_cache_ref( h, 0, 0, 4, 4, 0, 0 );
++        CP32( mvc[0], h->mb.mvr[0][0][h->mb.i_mb_xy] );
++    }
++    else
++        CP32( mvc[0], a->l0.me16x16.mv );
+ 
+     for( int i = 0; i < 4; i++ )
+     {
+@@ -2922,6 +2941,7 @@ static inline void mb_analyse_qp_rd( x264_t *h, x264_mb_analysis_t *a )
+ }
+ 
+ #define SCROLL_SAD 60
++#define OFFER_SAD 60
+ 
+ /* P_SKIP caches its unclipped predictor. At height <= 4000, two vectors
+  * into the padded picture differ by less than 8192 pixels vertically,
+@@ -2988,6 +3008,34 @@ static int take_scroll( x264_t *h, x264_mb_analysis_t *a, int mv )
+     return 1;
+ }
+ 
++/* Take the retained picture's macroblock at the zero vector without a search where it is
++ * nearly the input and P_SKIP isn't as good. */
++static int take_offer( x264_t *h, x264_mb_analysis_t *a )
++{
++    pixel *src = h->mb.pic.p_fenc[0];
++    int stride = h->mb.pic.i_stride[0];
++    int sad = h->pixf.sad[PIXEL_16x16]( src, FENC_STRIDE, h->mb.pic.p_fref[0][1][0], stride );
++    if( sad >= OFFER_SAD * x264_lambda_tab[a->i_qp] )
++        return 0;
++    ALIGNED_ARRAY_32( pixel, pix,[16*16] );
++    intptr_t skip_stride = 16;
++    int mx = x264_clip3( h->mb.cache.pskip_mv[0], h->mb.mv_min[0], h->mb.mv_max[0] );
++    int my = x264_clip3( h->mb.cache.pskip_mv[1], h->mb.mv_min[1], h->mb.mv_max[1] );
++    pixel *skip = h->mc.get_ref( pix, &skip_stride, h->mb.pic.p_fref[0][0], stride, mx, my, 16, 16, x264_weight_none );
++    if( h->pixf.sad[PIXEL_16x16]( src, FENC_STRIDE, skip, skip_stride ) <= sad + 6 * x264_lambda_tab[a->i_qp] )
++        return 0;
++
++    int xy = h->mb.i_mb_xy;
++    a->l0.me16x16.i_ref = 1;
++    M32( a->l0.me16x16.mv ) = 0;
++    h->mb.i_partition = D_16x16;
++    h->mb.i_type = P_L0;
++    M32( h->mb.mvr[0][0][xy] ) = 0;
++    M32( h->mb.mvr[0][1][xy] ) = 0;
++    analyse_update_cache( h, a );
++    return 1;
++}
++
+ /*****************************************************************************
+  * x264_macroblock_analyse:
+  *****************************************************************************/
+@@ -3030,6 +3078,8 @@ intra_analysis:
+     {
+         int b_skip = 0;
+         int scroll = 0;
++        /* mb_info_update may clear the mark below. */
++        int offer = h->b_kept_offer && !(h->fdec->mb_info && (h->fdec->mb_info[h->mb.i_mb_xy] & X264_MBINFO_CONSTANT));
+ 
+         h->mc.prefetch_ref( h->mb.pic.p_fref[0][0][h->mb.i_mb_x&3], h->mb.pic.i_stride[0], 0 );
+ 
+@@ -3070,6 +3120,12 @@ intra_analysis:
+                 else if( h->param.analyse.b_mb_info_update )
+                     h->fdec->mb_info[h->mb.i_mb_xy] &= ~X264_MBINFO_CONSTANT;
+             }
++            else if( offer && take_offer( h, &analysis ) )
++            {
++                if( analysis.i_mbrd )
++                    mb_init_fenc_cache( h, 0 );
++                goto finish_inter;
++            }
+             else if( (scroll = scroll_vector( h )) && take_scroll( h, &analysis, scroll ) )
+             {
+                 if( analysis.i_mbrd )
+@@ -3118,7 +3174,7 @@ skip_analysis:
+ 
+             mb_analyse_load_costs( h, &analysis );
+ 
+-            mb_analyse_inter_p16x16( h, &analysis, scroll );
++            mb_analyse_inter_p16x16( h, &analysis, scroll, offer );
+ 
+             if( h->mb.i_type == P_SKIP )
+             {
+@@ -3129,7 +3185,7 @@ skip_analysis:
+ 
+             if( flags & X264_ANALYSE_PSUB16x16 )
+             {
+-                if( h->param.analyse.b_mixed_references )
++                if( h->param.analyse.b_mixed_references && !h->b_kept_offer )
+                     mb_analyse_inter_p8x8_mixed_ref( h, &analysis );
+                 else
+                     mb_analyse_inter_p8x8( h, &analysis );
+@@ -3205,7 +3261,8 @@ skip_analysis:
+             }
+             else if( i_partition == D_16x16 )
+             {
+-                x264_me_refine_qpel( h, &analysis.l0.me16x16 );
++                if( !h->b_kept_offer || !analysis.l0.me16x16.i_ref )
++                    x264_me_refine_qpel( h, &analysis.l0.me16x16 );
+                 i_cost = analysis.l0.me16x16.cost;
+             }
+             else if( i_partition == D_16x8 )
+@@ -3336,7 +3393,8 @@ skip_analysis:
+                 {
+                     x264_macroblock_cache_ref( h, 0, 0, 4, 4, 0, analysis.l0.me16x16.i_ref );
+                     analysis.l0.me16x16.cost = i_cost;
+-                    x264_me_refine_qpel_rd( h, &analysis.l0.me16x16, analysis.i_lambda2, 0, 0 );
++                    if( !h->b_kept_offer || !analysis.l0.me16x16.i_ref )
++                        x264_me_refine_qpel_rd( h, &analysis.l0.me16x16, analysis.i_lambda2, 0, 0 );
+                 }
+                 else if( i_partition == D_16x8 )
+                 {
+diff --git a/encoder/encoder.c b/encoder/encoder.c
+index 5d15cd1..2596c26 100644
+--- a/encoder/encoder.c
++++ b/encoder/encoder.c
+@@ -3,7 +3,8 @@
+  *****************************************************************************
+  * modified by the starfold project (https://github.com/kyora-sh/starfold)
+  * and contributors, 2026-11-04, 2026-11-19, 2026-12-21, 2026-12-22:
+- * unchanged macroblocks are skipped; see its third_party/x264/patches
++ * unchanged macroblocks are skipped; the caller can choose which
++ * references to retain; see its third_party/x264/patches
+  *
+  * Copyright (C) 2003-2025 x264 project
+  *
+@@ -1093,6 +1094,16 @@ static int validate_parameters( x264_t *h, int b_open )
+         x264_log( h, X264_LOG_WARNING, "b-pyramid normal + intra-refresh is not supported\n" );
+         h->param.i_bframe_pyramid = X264_B_PYRAMID_STRICT;
+     }
++    if( h->param.b_kept_refs )
++    {
++        h->param.b_kept_refs = !h->param.i_bframe && !h->param.b_intra_refresh && !PARAM_INTERLACED
++            && !h->param.analyse.i_weighted_pred && (h->param.i_threads == 1 || h->param.b_sliced_threads)
++            && h->param.i_dpb_size > 1;
++        if( h->param.b_kept_refs )
++            h->param.i_frame_reference = 2;
++        else
++            x264_log( h, X264_LOG_WARNING, "kept references are not supported with these settings\n" );
++    }
+     if( h->param.b_intra_refresh && (h->param.i_frame_reference > 1 || h->param.i_dpb_size > 1) )
+     {
+         x264_log( h, X264_LOG_WARNING, "ref > 1 + intra-refresh is not supported\n" );
+@@ -2296,10 +2307,38 @@ static inline int reference_distance( x264_t *h, x264_frame_t *frame )
+         return abs(h->fenc->i_frame - frame->i_frame);
+ }
+ 
++/* Drop the references the caller doesn't retain once this picture is coded, and find the one
++ * on offer. A picture a frame_num period old would alias, so it goes even if asked for. */
++static x264_frame_t *reference_kept( x264_t *h )
++{
++    x264_frame_t *offer = NULL;
++    int kept = 0;
++    for( int i = 0; h->frames.reference[i]; i++ )
++    {
++        x264_frame_t *ref = h->frames.reference[i];
++        int diff = h->i_frame_num - ref->i_frame_num;
++        int young = diff < (1 << h->sps->i_log2_max_frame_num) - 1;
++        int keep = 0;
++        for( int j = 0; j < h->fenc->i_kept; j++ )
++            keep |= h->fenc->kept_pts[j] == ref->i_pts;
++        keep &= young && kept < h->sps->i_num_ref_frames - 1;
++        kept += keep;
++        if( !keep )
++        {
++            h->sh.mmco[h->sh.i_mmco_command_count].i_poc = ref->i_poc;
++            h->sh.mmco[h->sh.i_mmco_command_count++].i_difference_of_pic_nums = diff;
++        }
++        if( young && h->fenc->b_offer && ref->i_pts == h->fenc->offer_pts && ref != h->fref[0][0] )
++            offer = ref;
++    }
++    return offer;
++}
++
+ static inline void reference_build_list( x264_t *h, int i_poc )
+ {
+     int b_ok;
+ 
++    h->b_kept_offer = 0;
+     /* build ref list 0/1 */
+     h->mb.pic.i_fref[0] = h->i_ref[0] = 0;
+     h->mb.pic.i_fref[1] = h->i_ref[1] = 0;
+@@ -2365,6 +2404,19 @@ static inline void reference_build_list( x264_t *h, int i_poc )
+ 
+     reference_check_reorder( h );
+ 
++    if( h->param.b_kept_refs )
++    {
++        x264_frame_t *offer = reference_kept( h );
++        h->i_ref[0] = 1;
++        if( offer )
++        {
++            h->fref[0][1] = offer;
++            h->i_ref[0] = 2;
++            h->b_ref_reorder[0] = 1;
++            h->b_kept_offer = 1;
++        }
++    }
++
+     h->i_ref[1] = X264_MIN( h->i_ref[1], h->frames.i_max_ref1 );
+     h->i_ref[0] = X264_MIN( h->i_ref[0], h->frames.i_max_ref0 );
+     h->i_ref[0] = X264_MIN( h->i_ref[0], h->param.i_frame_reference ); // if reconfig() has lowered the limit
+diff --git a/encoder/set.c b/encoder/set.c
+index ec47193..ed7476c 100644
+--- a/encoder/set.c
++++ b/encoder/set.c
+@@ -1,6 +1,11 @@
+ /*****************************************************************************
+  * set: header writing
+  *****************************************************************************
++ * modified by the starfold project (https://github.com/kyora-sh/starfold)
++ * and contributors, 2026-12-22:
++ * the caller can choose which references to retain; see its
++ * third_party/x264/patches
++ *
+  * Copyright (C) 2003-2025 x264 project
+  *
+  * Authors: Laurent Aimar <fenrir@via.ecp.fr>
+@@ -167,6 +172,8 @@ void x264_sps_init( x264_sps_t *sps, int i_id, x264_param_t *param )
+     }
+ 
+     sps->i_log2_max_frame_num = 4;
++    if( param->b_kept_refs )
++        max_frame_num = (1 << KEPT_FRAME_NUM_BITS) - 1;
+     while( (1 << sps->i_log2_max_frame_num) <= max_frame_num )
+         sps->i_log2_max_frame_num++;
+ 
+diff --git a/encoder/set.h b/encoder/set.h
+index f79876e..94b76f0 100644
+--- a/encoder/set.h
++++ b/encoder/set.h
+@@ -1,6 +1,11 @@
+ /*****************************************************************************
+  * set.h: header writing
+  *****************************************************************************
++ * modified by the starfold project (https://github.com/kyora-sh/starfold)
++ * and contributors, 2026-12-22:
++ * the caller can choose which references to retain; see its
++ * third_party/x264/patches
++ *
+  * Copyright (C) 2003-2025 x264 project
+  *
+  * Authors: Laurent Aimar <fenrir@via.ecp.fr>
+@@ -28,6 +33,10 @@
+ #define X264_ENCODER_SET_H
+ 
+ #define x264_sps_init x264_template(sps_init)
++/* A retained reference must be younger than a frame_num period. 12 bits is a chosen margin: one
++ * decoder (Apple's software one) gave wrong pictures at 16 bits with references 32000 old. */
++#define KEPT_FRAME_NUM_BITS 12
++
+ void x264_sps_init( x264_sps_t *sps, int i_id, x264_param_t *param );
+ #define x264_sps_init_reconfigurable x264_template(sps_init_reconfigurable)
+ void x264_sps_init_reconfigurable( x264_sps_t *sps, x264_param_t *param );
+diff --git a/x264.h b/x264.h
+index 52b155b..9621bb9 100644
+--- a/x264.h
++++ b/x264.h
+@@ -2,8 +2,9 @@
+  * x264.h: x264 public header
+  *****************************************************************************
+  * modified by the starfold project (https://github.com/kyora-sh/starfold)
+- * and contributors, 2026-12-21:
+- * optional vertical scroll hints; see its third_party/x264/patches
++ * and contributors, 2026-12-21, 2026-12-22:
++ * optional vertical scroll hints; the caller can choose which
++ * references to retain; see its third_party/x264/patches
+  *
+  * Copyright (C) 2003-2025 x264 project
+  *
+@@ -359,6 +360,7 @@ typedef struct x264_param_t
+ 
+     /* Bitstream parameters */
+     int         i_frame_reference;  /* Maximum number of reference frames */
++    int         b_kept_refs;        /* the caller chooses which references to retain: see x264_image_properties_t.kept_pts */
+     int         i_dpb_size;         /* Force a DPB size larger than that implied by B-frames and reference frames.
+                                      * Useful in combination with interactive error resilience. */
+     int         i_keyint_max;       /* Force an IDR keyframe at this interval */
+@@ -809,6 +811,8 @@ typedef struct x264_image_t
+     uint8_t *plane[4];   /* Pointers to each plane */
+ } x264_image_t;
+ 
++#define X264_KEPT_MAX 15
++
+ typedef struct x264_image_properties_t
+ {
+     /* All arrays of data here are ordered as follows:
+@@ -861,6 +865,17 @@ typedef struct x264_image_properties_t
+      * a wrong hint can cost quality or bits, never correctness. */
+     const int16_t *scroll_rows;
+ 
++    /* only with x264_param_t.b_kept_refs. pts of the pictures to retain once
++     * this one is coded, besides itself: every other reference is dropped.
++     * at most i_dpb_size - 1 count; unknown or dropped ones are ignored. */
++    int64_t kept_pts[X264_KEPT_MAX];
++    int     i_kept;
++    /* offer the retained picture with this pts as a second reference, at the
++     * zero vector and for macroblocks not marked constant. a wrong one can
++     * cost bits, never correctness. */
++    int     b_offer;
++    int64_t offer_pts;
++
+     /* Out: SSIM of the the frame luma (if x264_param_t.b_ssim is set) */
+     double f_ssim;
+     /* Out: Average PSNR of the frame (if x264_param_t.b_psnr is set) */
+-- 
+2.39.5 (Apple Git-154)
+

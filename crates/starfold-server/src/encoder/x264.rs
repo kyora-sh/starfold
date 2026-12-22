@@ -11,6 +11,11 @@ pub(super) mod ffi {
 }
 
 use super::h264::ParamSets;
+#[cfg(x264_kept_refs)]
+mod kept;
+#[cfg(x264_kept_refs)]
+pub use kept::set_x264_stored_screens;
+
 #[cfg(x264_scroll_hints)]
 use super::scroll::Scroll;
 use super::sharpness::Sharpness;
@@ -57,6 +62,8 @@ pub struct X264 {
     scroll: Option<Box<Scroll>>,
     #[cfg(all(test, x264_scroll_hints))]
     pub(super) last_scroll: Option<i16>,
+    #[cfg(x264_kept_refs)]
+    kept: Option<Box<kept::Kept>>,
     /// Nothing encoded yet: the next frame is an IDR whether asked for or not.
     fresh: bool,
     /// The chroma QP offset x264 applies, when it writes CAVLC: a pass then counts only at a QP
@@ -72,6 +79,13 @@ unsafe impl Send for X264 {}
 
 impl X264 {
     pub fn new(cfg: &EncoderConfig) -> Result<Self, EncodeError> {
+        #[cfg(x264_kept_refs)]
+        return Self::open(cfg, kept::enabled());
+        #[cfg(not(x264_kept_refs))]
+        Self::open(cfg, false)
+    }
+
+    pub(super) fn open(cfg: &EncoderConfig, stored: bool) -> Result<Self, EncodeError> {
         unsafe {
             let mut param: ffi::x264_param_t = std::mem::zeroed();
             let preset = CString::new(cfg.preset.as_str()).unwrap();
@@ -129,6 +143,13 @@ impl X264 {
             param.vui.i_transfer = c.transfer as i32;
             param.vui.i_colmatrix = c.matrix as i32;
             param.vui.b_fullrange = c.full_range as i32;
+            #[cfg(not(x264_kept_refs))]
+            let _ = stored;
+            #[cfg(x264_kept_refs)]
+            if stored {
+                param.b_kept_refs = 1;
+                param.i_dpb_size = 1 + kept::KEPT as i32;
+            }
             let profile = c"high";
             // fails below CRF 1, which x264 would code losslessly in High 4:4:4 Predictive
             if ffi::x264_param_apply_profile(&mut param, profile.as_ptr()) < 0 {
@@ -164,6 +185,8 @@ impl X264 {
                     .filter(|_| ffi::x264_encoder_maximum_delayed_frames(h) == 0),
                 #[cfg(all(test, x264_scroll_hints))]
                 last_scroll: None,
+                #[cfg(x264_kept_refs)]
+                kept: (applied.b_kept_refs != 0).then(Box::default),
                 fresh: true,
                 cavlc_chroma_offset,
                 clear_crf_max: false,
@@ -279,6 +302,10 @@ impl VideoEncoder for X264 {
             )));
         }
         let idr = opts.force_keyframe || self.fresh;
+        #[cfg(x264_kept_refs)]
+        if let Some(kept) = &mut self.kept {
+            kept.update(p, opts.static_mbs.as_deref().filter(|_| !idr));
+        }
         let refine = opts.refine.filter(|_| !idr);
         let fixed = refine.and_then(|r| self.sharpness.pick(r));
         if refine.is_some() && fixed.is_none() {
@@ -329,6 +356,23 @@ impl VideoEncoder for X264 {
                     self.last_scroll = rows.and_then(|m| m.iter().copied().find(|&dy| dy != 0));
                 }
             }
+            #[cfg(x264_kept_refs)]
+            let mut plan = kept::Plan::default();
+            #[cfg(x264_kept_refs)]
+            if let Some(kept) = &mut self.kept {
+                if !idr {
+                    plan = kept.plan(self.pts, fixed.is_some());
+                }
+                let prop = &mut self.pic.prop;
+                prop.i_kept = 0;
+                for pts in kept.retained(plan) {
+                    prop.kept_pts[prop.i_kept as usize] = pts;
+                    prop.i_kept += 1;
+                }
+                let offer = kept.offered(plan);
+                prop.b_offer = offer.is_some() as i32;
+                prop.offer_pts = offer.unwrap_or(0);
+            }
             let size =
                 ffi::x264_encoder_encode(self.h, &mut nals, &mut n, &mut self.pic, &mut pic_out);
             self.pic.prop.mb_info = ptr::null_mut();
@@ -347,6 +391,10 @@ impl VideoEncoder for X264 {
                 return Err(EncodeError("x264_encoder_encode failed".into()));
             }
             self.fresh = false;
+            #[cfg(x264_kept_refs)]
+            if let Some(kept) = self.kept.as_mut().filter(|_| size > 0) {
+                kept.coded(self.pts, pic_out.i_pts, plan, pic_out.b_keyframe != 0);
+            }
             if size > 0 {
                 match fixed {
                     // A pass counts only where no block can be above its QP; otherwise the

@@ -35,6 +35,7 @@ vcpkg_from_gitlab(
         0009-Use-vertical-scroll-hints-in-the-motion-search.patch
         0010-Reuse-the-low-resolution-analysis-of-unchanged-macro.patch
         0011-Skip-runs-of-constant-macroblocks-at-once.patch
+        0012-Let-the-caller-choose-which-references-to-retain.patch
 )
 
 function(mark_modified path)

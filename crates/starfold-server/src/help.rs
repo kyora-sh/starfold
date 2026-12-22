@@ -98,6 +98,7 @@ THREADS_ENTRY
   --adaptive-threads            encode on one thread, fanning out only under
                                 sustained heavy motion (default false)
 STORED_ENTRY
+X264_STORED_ENTRY
 SCROLL_ENTRY
 PAINTOVER_ENTRY
   --stripes                     encode the screen as N independent streams
@@ -316,6 +317,13 @@ fn encoder_entries(usage: &str) -> String {
         }
         false => "accepted and ignored: this build's encoders keep no stored screens",
     };
+    let x264_stored = match cfg!(x264_kept_refs) {
+        true => {
+            "x264 keeps up to three pictures from before large changes and codes a return from \
+             them (experimental, default false)"
+        }
+        false => "accepted and ignored: this build has no x264 that keeps pictures",
+    };
     let readers: Vec<_> = build_facts::readers("scroll-hints")
         .into_iter()
         .map(|(name, _)| name)
@@ -331,6 +339,10 @@ fn encoder_entries(usage: &str) -> String {
     };
     usage
         .replace("THREADS_ENTRY\n", &entry("--encoder-threads", threads))
+        .replace(
+            "X264_STORED_ENTRY\n",
+            &entry("--x264-stored-screens", x264_stored),
+        )
         .replace("STORED_ENTRY\n", &entry("--stored-screens", stored))
         .replace("SCROLL_ENTRY\n", &entry("--scroll-hints", &scroll))
         .replace("CRF_ENTRY\n", &entry("--crf", &crf))
@@ -457,6 +469,12 @@ mod tests {
         assert_eq!(
             words.contains("accepted and ignored: this build's encoders keep no stored screens"),
             !cfg!(feature = "libaom"),
+            "{text}"
+        );
+        assert!(words.contains("--x264-stored-screens"), "{text}");
+        assert_eq!(
+            words.contains("accepted and ignored: this build has no x264 that keeps pictures"),
+            !cfg!(x264_kept_refs),
             "{text}"
         );
         let scroll = words
