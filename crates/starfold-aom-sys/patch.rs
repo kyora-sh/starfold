@@ -1,50 +1,12 @@
-//! Applies the unified diffs in `patches/` to the copy of libaom's source that is built.
+//! Applies the unified diff in `patches/` to the copy of libaom's source that is built.
 
 use std::path::Path;
 
-/// starfold's changes to libaom, in the order they are applied: these and nothing else.
-pub const PATCHES: &[(&str, &str)] = &[
-    (
-        "0001-upstream-3ca3bea9a3-extend-intrabc-frame-borders-with-2-threads.patch",
-        include_str!("patches/0001-upstream-3ca3bea9a3-extend-intrabc-frame-borders-with-2-threads.patch"),
-    ),
-    (
-        "0002-scroll-hints.patch",
-        include_str!("patches/0002-scroll-hints.patch"),
-    ),
-    (
-        "0003-upstream-ffaff5c59b-store-the-intrabc-hash-table-in-flat-arrays.patch",
-        include_str!("patches/0003-upstream-ffaff5c59b-store-the-intrabc-hash-table-in-flat-arrays.patch"),
-    ),
-    (
-        "0004-upstream-6343c41604-build-one-intrabc-hash-table-per-tile-in-parallel.patch",
-        include_str!("patches/0004-upstream-6343c41604-build-one-intrabc-hash-table-per-tile-in-parallel.patch"),
-    ),
-    (
-        "0005-upstream-19ad10ac60-pad-the-rows-of-the-intrabc-frame-hash-buffers.patch",
-        include_str!("patches/0005-upstream-19ad10ac60-pad-the-rows-of-the-intrabc-frame-hash-buffers.patch"),
-    ),
-    (
-        "0006-upstream-e025e24ca1-share-intrabc-hash-tables-between-tiles.patch",
-        include_str!("patches/0006-upstream-e025e24ca1-share-intrabc-hash-tables-between-tiles.patch"),
-    ),
-    (
-        "0007-upstream-f469a9e23e-add-crc-kernels-for-the-intrabc-hash-passes.patch",
-        include_str!("patches/0007-upstream-f469a9e23e-add-crc-kernels-for-the-intrabc-hash-passes.patch"),
-    ),
-    (
-        "0008-upstream-05acd5cd25-hash-intrabc-blocks-up-to-8x8-in-one-pass.patch",
-        include_str!("patches/0008-upstream-05acd5cd25-hash-intrabc-blocks-up-to-8x8-in-one-pass.patch"),
-    ),
-    (
-        "0009-upstream-b25cd10360-make-intrabc-hashes-independent-of-byte-order.patch",
-        include_str!("patches/0009-upstream-b25cd10360-make-intrabc-hashes-independent-of-byte-order.patch"),
-    ),
-    (
-        "0010-upstream-b854870a0a-reset-the-tx-type-map-when-intrabc-wins.patch",
-        include_str!("patches/0010-upstream-b854870a0a-reset-the-tx-type-map-when-intrabc-wins.patch"),
-    ),
-];
+/// starfold's changes to libaom.
+pub const PATCHES: &[(&str, &str)] = &[(
+    "0001-scroll-hints.patch",
+    include_str!("patches/0001-scroll-hints.patch"),
+)];
 
 /// Applies `diff` to the files under `root`. Every context and removed line must be in the file
 /// at the line the hunk names; there is no fuzz.

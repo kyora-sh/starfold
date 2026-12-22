@@ -1,0 +1,471 @@
+starfold's scroll hints, on libaom main d55148739ff4b10542a3d4ec080170d5cf08caf8, with one
+speed feature off. starfold's own; not upstream.
+
+Scroll hints: AV1E_SET_SCROLL_HINTS hands the encoder, for the next aom_codec_encode, how many
+whole rows each 16x16 luma cell moved against LAST (aom_scroll_hints_t). The variance-based
+partitioner checks the hint before its usual motion search. The non-RD inter search appends
+a qualifying hint after its usual candidates. Before this pin the control was ID 177.
+Upstream main has since given 177 to AV1E_SET_CQ_QINDEX, so the control is now ID 1000,
+far above upstream's encoder IDs (7 to 229) and the decoder IDs in use (from 256). libaom looks
+control IDs up in the codec's own table and does not range-check them.
+
+split_for_chroma_detail off: upstream be51bcba88 ("rtc: Split blocks that lose chroma detail",
+2026-11-13) turns this speed feature on for screen content at speed 7 and up. On starfold's
+terminal recording (termlog) it costs +19 to +32 % instructions and +7.5 % bytes for +0.4 dB
+(n=6 cells: 1080p and 1440p at 1, 2 and 4 threads, scroll hints off, 4 vCPU). Off, termlog
+encodes with 16 % fewer instructions than v3.15.3 with starfold's earlier patches, at -0.13 dB
+chroma PSNR against the feature on and still +0.04 dB against v3.15.3; game and video, the most
+colourful recordings, change by 0.00 dB (n=4 cells each: both sizes at 1 and 4 threads). No
+public control reaches the feature. What this gives up: upstream's sharper small colour
+details on flat backgrounds, which no starfold recording isolates.
+
+When the pin moves to the next libaom release after v3.15.3, check that it contains this
+commit, refresh this patch's context and keep both parts unless measurements say otherwise.
+
+--- a/aom/aomcx.h
++++ b/aom/aomcx.h
+@@ -1673,6 +1673,9 @@ enum aome_enc_control_id {
+    */
+   AV1E_SET_MODE_REF_DELTA_ENABLED = 176,
+
++  /*!\brief Set vertical motion hints for the next encode. Clear with NULL. */
++  AV1E_SET_SCROLL_HINTS = 1000, /* starfold only, kept clear of upstream IDs */
++
+   /*!\brief Codec control function to set constant / constrained quality index
+    * directly, unsigned int parameter.
+    *
+@@ -1755,6 +1758,15 @@ typedef struct aom_active_map {
+   unsigned int cols; /**< number of cols */
+ } aom_active_map_t;
+
++/*!\brief Whole rows to LAST per 16x16 luma cell, row-major, zero if unknown.
++ * Keep the rows alive through aom_codec_encode and clear the control after it.
++ */
++typedef struct aom_scroll_hints {
++  const int16_t *rows;
++  int cols;
++  int lines;
++} aom_scroll_hints_t;
++
+ /*!\brief  aom image scaling mode
+  *
+  * This defines the data structure for image scaling mode
+@@ -2000,6 +2012,9 @@ AOM_CTRL_USE_TYPE(AOME_SET_ROI_MAP, aom_roi_map_t *)
+ AOM_CTRL_USE_TYPE(AOME_SET_ACTIVEMAP, aom_active_map_t *)
+ #define AOM_CTRL_AOME_SET_ACTIVEMAP
+
++AOM_CTRL_USE_TYPE(AV1E_SET_SCROLL_HINTS, const aom_scroll_hints_t *)
++#define AOM_CTRL_AV1E_SET_SCROLL_HINTS
++
+ AOM_CTRL_USE_TYPE(AOME_SET_SCALEMODE, aom_scaling_mode_t *)
+ #define AOM_CTRL_AOME_SET_SCALEMODE
+
+--- a/av1/av1_cx_iface.c
++++ b/av1/av1_cx_iface.c
+@@ -4073,6 +4073,17 @@ static aom_codec_err_t ctrl_set_roi_map(aom_codec_alg_priv_t *ctx,
+   return AOM_CODEC_INVALID_PARAM;
+ }
+
++static aom_codec_err_t ctrl_set_scroll_hints(aom_codec_alg_priv_t *ctx,
++                                             va_list args) {
++  const aom_scroll_hints_t *map = CAST(AV1E_SET_SCROLL_HINTS, args);
++  if (map) {
++    ctx->ppi->cpi->scroll_hints = *map;
++  } else {
++    av1_zero(ctx->ppi->cpi->scroll_hints);
++  }
++  return AOM_CODEC_OK;
++}
++
+ static aom_codec_err_t ctrl_set_active_map(aom_codec_alg_priv_t *ctx,
+                                            va_list args) {
+   aom_active_map_t *const map = va_arg(args, aom_active_map_t *);
+@@ -5048,6 +5059,7 @@ static aom_codec_ctrl_fn_map_t encoder_ctrl_maps[] = {
+   { AV1_SET_REFERENCE, ctrl_set_reference },
+   { AOME_SET_ROI_MAP, ctrl_set_roi_map },
+   { AOME_SET_ACTIVEMAP, ctrl_set_active_map },
++  { AV1E_SET_SCROLL_HINTS, ctrl_set_scroll_hints },
+   { AOME_SET_SCALEMODE, ctrl_set_scale_mode },
+   { AOME_SET_SPATIAL_LAYER_ID, ctrl_set_spatial_layer_id },
+   { AOME_SET_CPUUSED, ctrl_set_cpuused },
+--- a/av1/encoder/block.h
++++ b/av1/encoder/block.h
+@@ -1450,6 +1450,7 @@ typedef struct macroblock {
+   // good/reliable, and so the superblock MV will be tested in the
+   // nonrd_pickmode. This is only used for LAST_FRAME.
+   int sb_me_partition;
++  bool sb_scroll_hint;
+   //! Flag to indicate to test the superblock MV for the coding block in the
+   // nonrd_pickmode.
+   int sb_me_block;
+--- a/av1/encoder/encodeframe.c
++++ b/av1/encoder/encodeframe.c
+@@ -1479,6 +1479,7 @@ static inline void encode_sb_row(AV1_COMP *cpi, ThreadData *td,
+     x->force_zeromv_skip_for_sb = 0;
+     x->sb_me_block = 0;
+     x->sb_me_partition = 0;
++    x->sb_scroll_hint = false;
+     x->sb_me_mv.as_int = 0;
+     x->sb_force_fixed_part = 1;
+     // Superblocks coded without the variance partitioning must not use the
+--- a/av1/encoder/encoder.h
++++ b/av1/encoder/encoder.h
+@@ -3847,6 +3847,7 @@ typedef struct AV1_COMP {
+    * If true fills residual pixels outside the actual frame border
+    */
+   bool do_border_pad;
++  aom_scroll_hints_t scroll_hints;
+ } AV1_COMP;
+
+ /*!
+--- a/av1/encoder/nonrd_pickmode.c
++++ b/av1/encoder/nonrd_pickmode.c
+@@ -3226,7 +3226,23 @@ static AOM_FORCE_INLINE bool handle_inter_mode_nonrd(
+
+   (void)ctx;
+
+-  if (x->sb_me_block && this_mode == NEWMV && ref_frame == LAST_FRAME) {
++  const bool new_last = this_mode == NEWMV && ref_frame == LAST_FRAME;
++  bool use_scroll_mv = cpi->scroll_hints.rows && new_last && x->sb_me_block &&
++                       (idx < 0 || x->sb_scroll_hint);
++  if (use_scroll_mv) {
++    const int_mv ref = av1_get_ref_mv(x, 0);
++    const FULLPEL_MV full = get_fullmv_from_mv(&x->sb_me_mv.as_mv);
++    if (!av1_scroll_mv_valid(x, &ref.as_mv, full)) {
++      use_scroll_mv = false;
++      x->sb_me_block = 0;
++    } else {
++      if (x->sb_me_mv.as_int == ref.as_int) return true;
++      rate_mv = av1_mv_bit_cost(&x->sb_me_mv.as_mv, &ref.as_mv,
++                                x->mv_costs->nmv_joint_cost,
++                                x->mv_costs->mv_cost_stack, MV_COST_WEIGHT);
++    }
++  }
++  if (x->sb_me_block && new_last) {
+     // Set the NEWMV_LAST to the sb MV.
+     search_state->frame_mv[NEWMV][LAST_FRAME].as_int = x->sb_me_mv.as_int;
+   } else if (this_mode == NEWMV && !force_mv_inter_layer) {
+@@ -3251,7 +3267,8 @@ static AOM_FORCE_INLINE bool handle_inter_mode_nonrd(
+     }
+   }
+
+-  if (this_mode == NEWMV &&
++  // Validated scroll vectors already have their exact full-pel cost.
++  if (!use_scroll_mv && this_mode == NEWMV &&
+       (force_mv_inter_layer || (x->sb_me_block && ref_frame == LAST_FRAME))) {
+     // When NEWMV reuses the superblock ME vector (x->sb_me_mv, searched
+     // relative to (0, 0)) or an inter-layer SVC motion vector, search_new_mv()
+@@ -3433,7 +3450,7 @@ static AOM_FORCE_INLINE bool handle_inter_mode_nonrd(
+   }
+
+   // Perform early termination based on sse.
+-  if (rt_sf->sse_early_term_inter_search &&
++  if (idx >= 0 && rt_sf->sse_early_term_inter_search &&
+       early_term_inter_search_with_sse(rt_sf->sse_early_term_inter_search,
+                                        bsize, search_state->this_rdc.sse,
+                                        best_pickmode->best_sse, this_mode)) {
+@@ -3840,6 +3857,48 @@ void av1_nonrd_pick_inter_mode_sb_seg_skip(const AV1_COMP *cpi, MACROBLOCK *x,
+ #endif  // CONFIG_INTERNAL_STATS
+ }
+
++static unsigned int last_sad(const AV1_COMP *cpi, const MACROBLOCK *x,
++                             BLOCK_SIZE size, const struct buf_2d *last,
++                             const struct scale_factors *sf, MV mv,
++                             uint8_t *scratch) {
++  const MACROBLOCKD *xd = &x->e_mbd;
++  const struct buf_2d *src = &x->plane[0].src;
++  const int w = block_size_wide[size], h = block_size_high[size];
++  const int y = xd->mi_row * MI_SIZE, left = xd->mi_col * MI_SIZE;
++  const int visible_w = AOMMIN(w, cpi->common.width - left);
++  const int visible_h = AOMMIN(h, cpi->common.height - y);
++  const int hbd = is_cur_buf_hbd(xd);
++  const uint8_t *pred;
++  int stride;
++  if ((mv.row & 7) || (mv.col & 7) || av1_is_scaled(sf)) {
++    InterPredParams params;
++    const InterpFilter filter = cpi->common.features.interp_filter;
++    av1_init_inter_params(&params, w, h, y, left, 0, 0, xd->bd, hbd, false,
++                          sf, last, av1_broadcast_interp_filter(
++                              filter == SWITCHABLE ? EIGHTTAP_REGULAR : filter));
++    params.conv_params = get_conv_params(0, AOM_PLANE_Y, xd->bd);
++    uint8_t *dst = hbd ? CONVERT_TO_BYTEPTR(scratch) : scratch;
++    av1_enc_build_one_inter_predictor(dst, w, &mv, &params);
++    pred = dst;
++    stride = w;
++  } else {
++    const FULLPEL_MV full = get_fullmv_from_mv(&mv);
++    pred = get_buf_from_fullmv(last, &full);
++    stride = last->stride;
++  }
++  if (visible_w == w && visible_h == h)
++    return cpi->ppi->fn_ptr[size].sdf(src->buf, src->stride, pred, stride);
++  unsigned int sad = 0;
++  for (int r = 0; r < visible_h; ++r) {
++    const uint8_t *a = src->buf + r * src->stride;
++    const uint8_t *b = pred + r * stride;
++    for (int c = 0; c < visible_w; ++c)
++      sad += hbd ? abs(CONVERT_TO_SHORTPTR(a)[c] - CONVERT_TO_SHORTPTR(b)[c])
++                 : abs(a[c] - b[c]);
++  }
++  return sad;
++}
++
+ /*!\brief AV1 inter mode selection based on Non-RD optimized model.
+  *
+  * \ingroup nonrd_mode_search
+@@ -4061,13 +4120,52 @@ void av1_nonrd_pick_inter_mode_sb(AV1_COMP *cpi, TileDataEnc *tile_data,
+       x->sb_me_block = 0;
+   }
+
++  const int_mv saved_sb = x->sb_me_mv;
++  const int saved_block = x->sb_me_block;
++  const MV_REFERENCE_FRAME last[2] = { LAST_FRAME, NONE_FRAME };
++  int_mv scroll_mv;
++  bool extra = false;
++  if (cpi->scroll_hints.rows && (cpi->ref_frame_flags & AOM_LAST_FLAG) &&
++      !segfeature_active(seg, segment_id, SEG_LVL_SKIP) &&
++      (!segfeature_active(seg, segment_id, SEG_LVL_REF_FRAME) ||
++       get_segdata(seg, segment_id, SEG_LVL_REF_FRAME) == LAST_FRAME)) {
++    const MV ref = av1_get_ref_mv_from_stack(0, last, 0, mbmi_ext).as_mv;
++    extra = av1_scroll_hint(cpi, x, mi_row, mi_col, bsize, false, &ref,
++                            &scroll_mv);
++    if (extra) {
++      const struct buf_2d *pre = &search_state.yv12_mb[LAST_FRAME][0];
++      const struct scale_factors *sf =
++          search_state.use_scaled_ref_frame[LAST_FRAME]
++              ? &sf_no_scale
++              : get_ref_scale_factors(cm, LAST_FRAME);
++      const int_mv nearest = search_state.frame_mv[NEARESTMV][LAST_FRAME];
++      const unsigned int sad =
++          last_sad(cpi, x, bsize, pre, sf, scroll_mv.as_mv, pred_buf);
++      const unsigned int visible =
++          AOMMIN(block_size_wide[bsize], cm->width - mi_col * MI_SIZE) *
++          AOMMIN(block_size_high[bsize], cm->height - mi_row * MI_SIZE);
++      extra = sad <= 2 * visible &&
++              sad < last_sad(cpi, x, bsize, pre, sf, kZeroMv, pred_buf) &&
++              (nearest.as_int == scroll_mv.as_int || nearest.as_int == 0 ||
++               sad < last_sad(cpi, x, bsize, pre, sf, nearest.as_mv,
++                              pred_buf));
++    }
++    if (extra && x->force_zeromv_skip_for_blk) {
++      x->force_zeromv_skip_for_blk = 0;
++      x->source_variance = av1_get_perpixel_variance_facade(
++          cpi, xd, &x->plane[0].src, bsize, AOM_PLANE_Y);
++    }
++  }
+   x->min_dist_inter_uv = INT64_MAX;
+-  for (int idx = 0; idx < num_inter_modes + tot_num_comp_modes; ++idx) {
++  const int end = num_inter_modes + tot_num_comp_modes;
++  for (int idx = 0; idx < end + extra; ++idx) {
+     // If we are at the first compound mode, and the single modes already
+     // perform well, then end the search.
+-    if (rt_sf->skip_compound_based_on_var && idx == num_inter_modes &&
++    if (idx < end && rt_sf->skip_compound_based_on_var &&
++        idx == num_inter_modes &&
+         skip_comp_based_on_var(search_state.vars, bsize)) {
+-      break;
++      if (!extra) break;
++      idx = end;
+     }
+
+     int is_single_pred = 1;
+@@ -4105,13 +4203,28 @@ void av1_nonrd_pick_inter_mode_sb(AV1_COMP *cpi, TileDataEnc *tile_data,
+
+     // Check the inter mode can be skipped based on mode statistics and speed
+     // features settings.
+-    if (skip_inter_mode_nonrd(cpi, x, &search_state, &thresh_sad_pred,
+-                              &force_mv_inter_layer, &is_single_pred,
+-                              &this_mode, &last_comp_ref_frame, &ref_frame,
+-                              &ref_frame2, idx, svc_mv, force_skip_low_temp_var,
+-                              sse_zeromv_norm, num_inter_modes, segment_id,
+-                              bsize, comp_use_zero_zeromv_only, check_globalmv))
++    if (idx == end) {
++      x->sb_me_mv = scroll_mv;
++      x->sb_me_block = 1;
++      ref_frame = LAST_FRAME;
++      ref_frame2 = NONE_FRAME;
++      force_mv_inter_layer = 0;
++      this_mode = NEWMV;
++      if (scroll_mv.as_int ==
++          search_state.frame_mv[NEARESTMV][LAST_FRAME].as_int)
++        this_mode = NEARESTMV;
++      else if (scroll_mv.as_int ==
++               search_state.frame_mv[NEARMV][LAST_FRAME].as_int)
++        this_mode = NEARMV;
++    } else if (skip_inter_mode_nonrd(
++                   cpi, x, &search_state, &thresh_sad_pred,
++                   &force_mv_inter_layer, &is_single_pred, &this_mode,
++                   &last_comp_ref_frame, &ref_frame, &ref_frame2, idx, svc_mv,
++                   force_skip_low_temp_var, sse_zeromv_norm, num_inter_modes,
++                   segment_id, bsize, comp_use_zero_zeromv_only,
++                   check_globalmv)) {
+       continue;
++    }
+
+     // Select prediction reference frames.
+     mi->ref_frame[0] = ref_frame;
+@@ -4127,13 +4240,18 @@ void av1_nonrd_pick_inter_mode_sb(AV1_COMP *cpi, TileDataEnc *tile_data,
+ #if CONFIG_AV1_TEMPORAL_DENOISING
+             &zero_last_cost_orig, denoise_svc_pickmode,
+ #endif
+-            idx, force_mv_inter_layer, is_single_pred, gf_temporal_ref,
+-            use_model_yrd_large, filter_search_enabled_blk, bsize, this_mode,
+-            filt_select, cb_pred_filter_search, reuse_inter_pred,
+-            &sb_me_has_been_tested)) {
+-      break;
++            idx == end ? -1 : idx, force_mv_inter_layer, is_single_pred,
++            gf_temporal_ref, use_model_yrd_large, filter_search_enabled_blk,
++            bsize, this_mode, filt_select, cb_pred_filter_search,
++            reuse_inter_pred, &sb_me_has_been_tested)) {
++      if (!extra || idx == end) break;
++      idx = end - 1;
+     }
+   }
++  if (extra) {
++    x->sb_me_mv = saved_sb;
++    x->sb_me_block = saved_block;
++  }
+
+   // Restore mode data of best inter mode, if one was found
+   if (search_state.best_rdc.rdcost != INT64_MAX) {
+--- a/av1/encoder/speed_features.c
++++ b/av1/encoder/speed_features.c
+@@ -2075,7 +2075,7 @@ static void set_rt_speed_feature_framesize_dependent(const AV1_COMP *const cpi,
+       sf->rt_sf.increase_color_thresh_palette = 1;
+       if (!frame_is_intra_only(cm)) sf->rt_sf.dct_idtx_palette_nonrd = 1;
+       sf->rt_sf.check_moved_skip_uv_8x8 = true;
+-      sf->rt_sf.split_for_chroma_detail = true;
++      sf->rt_sf.split_for_chroma_detail = false;
+     }
+     if (speed >= 8) {
+       sf->rt_sf.nonrd_check_partition_merge_mode = 3;
+--- a/av1/encoder/var_based_part.c
++++ b/av1/encoder/var_based_part.c
+@@ -31,6 +31,7 @@
+ #include "av1/encoder/encodeframe.h"
+ #include "av1/encoder/encodeframe_utils.h"
+ #include "av1/encoder/var_based_part.h"
++#include "av1/encoder/mcomp.h"
+ #include "av1/encoder/reconinter_enc.h"
+ #include "av1/encoder/rdopt_utils.h"
+
+@@ -1582,6 +1583,51 @@ static inline void evaluate_neighbour_mvs(AV1_COMP *cpi, MACROBLOCK *x,
+   }
+ }
+
++static bool scroll_component_valid(int full, int ref) {
++  const int v = GET_MV_SUBPEL(full);
++  return abs(full) <= MAX_FULL_PEL_VAL && v > MV_LOW && v < MV_UPP &&
++         v - ref > MV_LOW && v - ref < MV_UPP;
++}
++
++bool av1_scroll_mv_valid(const MACROBLOCK *x, const MV *ref, FULLPEL_MV full) {
++  return av1_is_fullmv_in_range(&x->mv_limits, full) &&
++         scroll_component_valid(full.row, ref->row) &&
++         scroll_component_valid(full.col, ref->col);
++}
++
++// A quarter of the superblock's cells, or a majority of a block's pixels.
++bool av1_scroll_hint(const AV1_COMP *cpi, const MACROBLOCK *x, int row, int col,
++                     BLOCK_SIZE size, bool sb, const MV *ref, int_mv *mv) {
++  const aom_scroll_hints_t *map = &cpi->scroll_hints;
++  const int top = row * MI_SIZE, left = col * MI_SIZE;
++  const int bottom = AOMMIN(top + block_size_high[size], cpi->common.height);
++  const int right = AOMMIN(left + block_size_wide[size], cpi->common.width);
++  int16_t rows[MAX_SB_SQUARE / 256];
++  int weights[MAX_SB_SQUARE / 256] = { 0 };
++  int n = 0, total = 0, best = 0;
++  for (int r = top / 16; r * 16 < bottom && r < map->lines; ++r) {
++    for (int c = left / 16; c * 16 < right && c < map->cols; ++c) {
++      const int16_t dy = map->rows[(size_t)r * map->cols + c];
++      const int area = sb ? 1 :
++          (AOMMIN(bottom, 16 * r + 16) - AOMMAX(top, 16 * r)) *
++          (AOMMIN(right, 16 * c + 16) - AOMMAX(left, 16 * c));
++      total += area;
++      if (!dy) continue;
++      int i = 0;
++      while (i < n && rows[i] != dy) ++i;
++      if (i == n) rows[n++] = dy;
++      weights[i] += area;
++      if (weights[i] > weights[best]) best = i;
++    }
++  }
++  if (!n || (sb ? 4 * weights[best] < total : 2 * weights[best] <= total))
++    return false;
++  const FULLPEL_MV full = { rows[best], 0 };
++  if (!av1_scroll_mv_valid(x, ref, full)) return false;
++  mv->as_mv = get_mv_from_fullmv(&full);
++  return true;
++}
++
+ static void do_int_pro_motion_estimation(AV1_COMP *cpi, MACROBLOCK *x,
+                                          unsigned int *y_sad, int mi_row,
+                                          int mi_col, int source_sad_nonrd) {
+@@ -1608,17 +1654,46 @@ static void do_int_pro_motion_estimation(AV1_COMP *cpi, MACROBLOCK *x,
+     me_search_size_row = me_search_size_row << 1;
+     me_search_size_col = me_search_size_col << 1;
+   }
+-  const unsigned int thresh_sad =
+-      (cm->seq_params->sb_size == BLOCK_128X128) ? 50000 : 20000;
+   unsigned int y_sad_zero;
+-  *y_sad = av1_int_pro_motion_estimation(
+-      cpi, x, cm->seq_params->sb_size, mi_row, mi_col, &kZeroMv, &y_sad_zero,
+-      me_search_size_col, me_search_size_row, 1, large_search,
+-      large_search ? thresh_sad : 0);
++  const BLOCK_SIZE size = cm->seq_params->sb_size;
++  const unsigned int thresh_sad = size == BLOCK_128X128 ? 50000 : 20000;
++  int_mv hint;
++  const bool hinted = cpi->scroll_hints.rows &&
++                      (cpi->ref_frame_flags & AOM_LAST_FLAG) &&
++                      av1_scroll_hint(cpi, x, mi_row, mi_col, size, true,
++                                      &kZeroMv, &hint);
++  unsigned int hint_sad = UINT_MAX;
++  bool take_hint = false, keep_search = false;
++  if (hinted) {
++    const struct buf_2d *src = &x->plane[0].src;
++    const struct buf_2d *pre = &xd->plane[0].pre[0];
++    const FULLPEL_MV full = get_fullmv_from_mv(&hint.as_mv);
++    y_sad_zero = cpi->ppi->fn_ptr[size].sdf(
++        src->buf, src->stride, pre->buf, pre->stride);
++    hint_sad = cpi->ppi->fn_ptr[size].sdf(
++        src->buf, src->stride, get_buf_from_fullmv(pre, &full), pre->stride);
++    const unsigned int pixels = size == BLOCK_128X128 ? 16384 : 4096;
++    take_hint = hint_sad < (AOMMIN(y_sad_zero, pixels) >> 1);
++  }
++  if (!take_hint) {
++    *y_sad = av1_int_pro_motion_estimation(
++        cpi, x, size, mi_row, mi_col, &kZeroMv, &y_sad_zero,
++        me_search_size_col, me_search_size_row, 1, large_search,
++        large_search ? thresh_sad : 0);
++    keep_search = !large_search ||
++                  (*y_sad < (y_sad_zero >> 1) && *y_sad < thresh_sad);
++    take_hint = hinted && hint_sad < (y_sad_zero >> 1) &&
++                hint_sad < thresh_sad && (!keep_search || hint_sad < *y_sad);
++  }
++  if (take_hint) {
++    mi->mv[0] = hint;
++    *y_sad = hint_sad;
++    x->sb_scroll_hint = true;
++  }
+   // The logic below selects whether the motion estimated in the
+   // int_pro_motion() will be used in nonrd_pickmode.
+-  if (large_search) {
+-    if (*y_sad < (y_sad_zero >> 1) && *y_sad < thresh_sad) {
++  if (large_search || take_hint) {
++    if (take_hint || keep_search) {
+       x->sb_me_partition = 1;
+       x->sb_me_mv.as_int = mi->mv[0].as_int;
+       if (cpi->svc.temporal_layer_id == 0) {
+--- a/av1/encoder/var_based_part.h
++++ b/av1/encoder/var_based_part.h
+@@ -28,6 +28,10 @@
+ extern "C" {
+ #endif
+
++bool av1_scroll_mv_valid(const MACROBLOCK *x, const MV *ref, FULLPEL_MV full);
++bool av1_scroll_hint(const AV1_COMP *cpi, const MACROBLOCK *x, int row, int col,
++                     BLOCK_SIZE size, bool sb, const MV *ref, int_mv *mv);
++
+ #define QINDEX_LARGE_BLOCK_THR \
+   100  // Use increased thresholds for midres for speed 9 when qindex is above
+        // this threshold

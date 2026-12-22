@@ -1,5 +1,5 @@
-//! libaom's AV1 encoder (v3.15.3, BSD-2-Clause), built from the `aom` submodule with ten patches
-//! for intra block copy and scroll hints. Real-time only, no decoder, linked statically. Bindings to
+//! libaom's AV1 encoder (v3.15.3-536-gd55148739f, BSD-2-Clause), built from the `aom` submodule
+//! with the scroll hint patch. Real-time only, no decoder, linked statically. Bindings to
 //! `aom/aom_encoder.h` and `aom/aomcx.h`.
 
 #![allow(
@@ -12,8 +12,8 @@
 
 include!(concat!(env!("OUT_DIR"), "/bindings.rs"));
 
-/// The libaom commit this crate builds (v3.15.3).
-pub const COMMIT: &str = "b141d9c45db236335351c8a4b2a14b3ade27c937";
+/// The libaom commit this crate builds (v3.15.3-536-gd55148739f).
+pub const COMMIT: &str = "d55148739ff4b10542a3d4ec080170d5cf08caf8";
 
 extern "C" {
     fn starfold_aom_layout(out: *mut usize, n: usize) -> usize;
@@ -82,7 +82,8 @@ mod tests {
     #[test]
     fn linked_libaom_is_the_submodule_build() {
         let (version, config) = build_info();
-        assert!(version.contains("3.15.3"), "libaom version {version}");
+        // the source copy has no .git, so libaom reports the first release in CHANGELOG.
+        assert_eq!(version, "v3.15.3");
         for flag in ["-DCONFIG_REALTIME_ONLY=1", "-DCONFIG_AV1_DECODER=0"] {
             assert!(config.contains(flag), "{flag} missing from {config}");
         }

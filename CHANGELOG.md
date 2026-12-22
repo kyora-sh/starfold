@@ -9,16 +9,17 @@
 - With `--enable-resize`, the server no longer drops a request for the size the desktop had when a restart of the capture began
 - The Python client's source archive on PyPI uses POSIX (pax) tar headers. PyPI is going to require them and warned about 0.5.0's GNU-style ones
 - x264 with `--crf` below 1 no longer switches silently to lossless coding in a profile browsers don't decode. The encoder refuses to open with a message, and the automatic choice falls back to another encoder
-- When libaom chooses intra block copy over a palette in an AV1 key picture, it now encodes the block with the transform its cost estimate assumes (fix backported from upstream libaom)
+- When libaom chooses intra block copy over a palette in an AV1 key picture, it now encodes the block with the transform its cost estimate assumes (fix from upstream libaom)
 
 ### Features
 
 - The combined x264 build is now labelled GPL-3.0-or-later. x264 stays GPL-2.0-or-later. starfold's source and default build stay MIT
-- Releases now attach libaom, its patches and the locked Rust crates, adding about 35 MB per release
+- Releases now attach libaom, its patch and the locked Rust crates, adding about 35 MB per release
 - The x264 builds use less CPU when little of the screen changes. On a 4 vCPU Linux VM, typing and small windows took 19 to 39 % less encode time and CPU. Scrolling, video and games were unchanged within the noise
 - Linux x264 builds move from x264 r3108 to r3222 and no longer need `libx264-164`
 - `--scroll-hints` (off by default) tells libaom how far text has scrolled, so scrolling a page in AV1 takes fewer bytes: 16 to 39 % fewer in our recordings
-- With seven upstream libaom commits backported as patches, libaom codes AV1 key pictures (the first picture for a new viewer or after a resize or reconnect) 1.3 to 1.8 times sooner at 1080p with two threads. How ordinary pictures are coded is unchanged; with one thread whole streams stay byte-identical, with more a key picture differs by under 3 % in size
+- We backported seven upstream commits to libaom v3.15.3. In our 1080p tests with two threads, it encoded AV1 key pictures (the first picture for a new viewer or after a resize or reconnect) 1.3 to 1.8 times as fast as it did without those backports
+- libaom moves from release v3.15.3 with ten patches to upstream libaom main at d55148739f (21 Dec 2026, not yet in a release), with starfold's scroll hints as the only patch. The same AV1 encode takes 9 to 22 % fewer CPU instructions on 15 of our 16 recordings and 16 % fewer on the terminal one (scroll hints off; 1, 2 and 4 threads; 1080p and 1440p; 4 vCPU Linux VM), for the same or slightly fewer bytes at equal quality. With `--scroll-hints` on, the scrolling recordings gain about 1 %. On 2 vCPU the first picture for a new viewer comes about 50 ms sooner at the median (10 to 108 ms). One new upstream speed feature for small coloured details stays off: on the terminal recording it would cost 19 to 32 % more instructions; its colour quality stays as before (+0.04 dB). Releases will move to the next libaom release once there is one.
 
 ### Changes
 

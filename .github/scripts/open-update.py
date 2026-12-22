@@ -11,7 +11,7 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parent / "sources"))
 from archive import x264_abi
 from edits import (crate, cve, cve_title, dav1d_note, feed_line, header, header_note,
-                   libaom_files, match, x264, x264_files)
+                   libaom_files, libaom_notices, libaom_pin, match, pin_note, x264, x264_files)
 
 source, directory = sys.argv[1:]
 artifact = Path(directory)
@@ -183,15 +183,23 @@ def validate():
         allowed.add("None")
         allowed.update(f"Failed at {p.name}" for p in Path(crate, "patches").glob("*.patch"))
         link = f"{crate}/aom"
-        require(link in paths, "missing libaom gitlink")
-        mode, after, before, sha, _ = paths.pop(link)
-        require(mode == after == "160000" and all(re.fullmatch(commit, v) for v in (before, sha)),
-                "invalid libaom gitlink")
-        (base, old), (_, version) = fields(f"{crate}/Cargo.toml", rf'^version = "({semver})\+libaom\.({semver})"$')
-        increase(old, version)
+        if link in paths:
+            mode, after, before, sha, _ = paths.pop(link)
+            require(mode == after == "160000" and all(re.fullmatch(commit, v) for v in (before, sha)),
+                    "invalid libaom gitlink")
+        else:
+            before = sha = match(rf"^160000 commit ({commit})\t{link}$", git("ls-tree", "HEAD", "--", link))
+        manifest = f"{crate}/Cargo.toml"
+        base, old, release = libaom_pin(head(manifest), before)
+        require(before != sha or old != release, "missing libaom gitlink")
+        _, version, tag = libaom_pin(staged(manifest).decode(), sha)
+        require(version == tag, "expected a libaom release")
+        increase(release, version)
+        if old != release and before != sha:
+            allowed.add(pin_note)
         for path, text in libaom_files(head, base, old, version, before, sha):
             expect(path, text)
-        for name in ("LICENSE", "PATENTS", "LICENSE-fastfeat", "LICENSE-vector", "LICENSE-x86inc"):
+        for name in libaom_notices:
             path = f"third_party/libaom/{name}"
             if path in paths:
                 require(paths.pop(path)[:2] == ["100644", "100644"], "invalid notice mode")

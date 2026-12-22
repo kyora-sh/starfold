@@ -2,11 +2,13 @@ import re
 import sys
 
 crate = "crates/starfold-aom-sys"
+libaom_notices = ("LICENSE", "LICENSE-fastfeat", "LICENSE-x86inc", "PATENTS")
 x264 = "third_party/x264"
 cve = r"CVE-[0-9]{4}-[0-9]{4,7}"
 cve_title = "CVEs in upstream notes or subjects"
 header = r"aom/[A-Za-z0-9_]+\.h"
 header_note = "Check layout.c and the bindings in src if public headers changed.\nChanged headers"
+pin_note = "This release does not contain the pinned commit. Check that its fixes are still included."
 dav1d_note = ("dav1d.wasm and COPYING-dav1d are still from the old version.\n"
               "The CI job dav1d builds the new files and uploads them as the artifact dav1d-build.\n"
               "A maintainer commits them to this branch and marks the pull request ready.")
@@ -32,6 +34,15 @@ def replace(text, old, new):
     return text.replace(old, new)
 
 
+def libaom_pin(text, before):
+    version = r"[0-9]+\.[0-9]+\.[0-9]+"
+    suffix = r"(?:-[0-9]+-g([0-9a-f]{10,40}))?"
+    base, old, release, pin = match(rf'^version = "({version})\+libaom\.(({version}){suffix})"$', text)
+    if pin and not before.startswith(pin):
+        sys.exit("libaom pin moved")
+    return base, old, release
+
+
 def libaom_files(read, base, old, new, before, sha):
     major, minor, patch = map(int, base.split("."))
     bump = f"{major}.{minor}.{patch + 1}"
@@ -41,10 +52,21 @@ def libaom_files(read, base, old, new, before, sha):
     text = read(server)
     requirement = match(r"^starfold-aom-sys = .*", text)
     yield server, text.replace(requirement, replace(requirement, f'version = "={base}"', f'version = "={bump}"'))
-    for path in [f"{crate}/build.rs", f"{crate}/src/lib.rs", "README.md", "THIRD_PARTY.md"]:
+    release = old.partition("-")[0]
+    for path in [f"{crate}/build.rs", f"{crate}/src/lib.rs"]:
         text = replace(replace(read(path), before, sha), "v" + old, "v" + new)
-        if path.endswith("lib.rs"):
-            text = replace(text, f'contains("{old}")', f'contains("{new}")')
+        # tagging the same commit leaves the version in libaom's CHANGELOG unchanged.
+        if path.endswith("lib.rs") and before != sha:
+            reported = match(r'^ +assert_eq!\(version, "(v[0-9.]+)"\);$', text)
+            text = replace(text, f'"{reported}"', f'"v{new}"')
+        yield path, text
+    for path in ["README.md", "THIRD_PARTY.md"]:
+        text = replace(read(path), before, sha)
+        if old != release:
+            text = replace(text, f"upstream libaom main (unreleased, after v{release})", f"libaom v{new}")
+            text = replace(text, " starfold will move to the next release tag.", "")
+        else:
+            text = replace(text, "v" + old, "v" + new)
         yield path, text
 
 

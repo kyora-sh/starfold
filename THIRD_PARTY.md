@@ -13,31 +13,21 @@
   release attaches the exact x264 source of its Linux, macOS and Windows x264 builds, kept in
   [third_party/x264](third_party/x264/README.md).
 - **libaom** (BSD-2-Clause, Copyright Alliance for Open Media, with the Alliance for Open Media
-  Patent License 1.0), [aomedia.googlesource.com/aom](https://aomedia.googlesource.com/aom)
-  v3.15.3, commit b141d9c45db236335351c8a4b2a14b3ade27c937: the AV1 encoder, built from that
-  source (the git submodule `crates/starfold-aom-sys/aom`) and linked statically by the default
-  build (the `libaom` feature), which stays under starfold's MIT licence. It is modified: the build
-  applies the patches in `crates/starfold-aom-sys/patches` to a copy of that source, each under
-  libaom's own licence.
-  [Patch 0001](crates/starfold-aom-sys/patches/0001-upstream-3ca3bea9a3-extend-intrabc-frame-borders-with-2-threads.patch)
-  backports upstream commit `3ca3bea9a3` to extend the borders of frames that may use intra block
-  copy with two or more threads.
-  [0002-scroll-hints.patch](crates/starfold-aom-sys/patches/0002-scroll-hints.patch)
-  lets the encoder use vertical motion hints from the server.
-  Patches 0003 to 0009 speed up hashing for intra block copy and are upstream libaom commits,
-  without their changes to libaom's tests (`ffaff5c59b`, `6343c41604`, `19ad10ac60`, `e025e24ca1`, `f469a9e23e`, `05acd5cd25`
-  and `b25cd10360`) under libaom's licence, to be dropped once the pin reaches a release that
-  contains them.
-  [Patch 0010](crates/starfold-aom-sys/patches/0010-upstream-b854870a0a-reset-the-tx-type-map-when-intrabc-wins.patch)
-  backports upstream commit `b854870a0a` to reset the transform type map when the encoder chooses
-  intra block copy over a palette. Licence and patent licence:
+  Patent License 1.0), from [aomedia.googlesource.com/aom](https://aomedia.googlesource.com/aom),
+  is the AV1 encoder. The build uses upstream libaom main (unreleased, after v3.15.3) at commit
+  `d55148739ff4b10542a3d4ec080170d5cf08caf8`. starfold will move to the next release tag.
+  The default build (the `libaom` feature) links it statically and stays under starfold's MIT
+  licence. The build applies one patch under libaom's licence to a copy of the git submodule
+  `crates/starfold-aom-sys/aom`.
+  [0001-scroll-hints.patch](crates/starfold-aom-sys/patches/0001-scroll-hints.patch)
+  lets the server pass vertical scroll hints to the encoder at control ID 1000.
+  It also turns off `split_for_chroma_detail`, which splits blocks to preserve small coloured
+  details. Licence and patent licence:
   [third_party/libaom/LICENSE](third_party/libaom/LICENSE) and
   [third_party/libaom/PATENTS](third_party/libaom/PATENTS); a binary distribution must carry both.
-  The library starfold builds also contains three components libaom bundles in its
-  `third_party/`: **fastfeat** (BSD-3-Clause, Edward Rosten,
-  [LICENSE-fastfeat](third_party/libaom/LICENSE-fastfeat)), **vector** (MIT, Peter Goldsborough,
-  [LICENSE-vector](third_party/libaom/LICENSE-vector)) and, in x86 builds, **x86inc.asm** (ISC,
-  the x264 project, [LICENSE-x86inc](third_party/libaom/LICENSE-x86inc)).
+  From libaom's `third_party/` the library also includes **fastfeat** (BSD-3-Clause, Edward
+  Rosten, [LICENSE-fastfeat](third_party/libaom/LICENSE-fastfeat)) and, in x86 builds,
+  **x86inc.asm** (ISC, the x264 project, [LICENSE-x86inc](third_party/libaom/LICENSE-x86inc)).
 - **Intel libvpl API headers** (MIT, Copyright Intel Corporation,
   [intel/libvpl](https://github.com/intel/libvpl) v2.17.0, commit
   d77f9195cf495b937631607333288fd917ae8939): the Windows Quick Sync encoder's struct layouts and
@@ -68,8 +58,8 @@
   bindings and build script (MIT, `LICENSE`) and libaom's source (BSD-2-Clause and the Alliance for
   Open Media Patent License 1.0, `aom/LICENSE`, `aom/PATENTS`), unmodified in `aom/` and changed as
   above when built (`patches/`), with its `third_party/` code:
-  fastfeat, highway, libwebm and libyuv (BSD-3-Clause), vector (MIT) and x86inc (ISC), each with
-  its licence beside it.
+  fastfeat, highway, libwebm and libyuv (BSD-3-Clause) and x86inc (ISC), each with its licence
+  beside it.
 - **`@starfold/web` on npm**, `MIT AND BSD-2-Clause`: the embeddable client (MIT) with
   dav1d.wasm (as above).
 - **`starfold` on npm**, MIT: the TypeScript client alone. It carries no binary and depends on
@@ -101,8 +91,8 @@ the binary, `LICENSE` (starfold's MIT licence), this file and `README.md`, and i
 `COPYING` and `SOURCE.txt`; `licenses/` holds every other text named here.
 
 - **Default** (`starfold-<version>-<platform>`), distributed under MIT: starfold (MIT); libaom
-  (BSD-2-Clause and the Alliance for Open Media Patent License 1.0) with fastfeat (BSD-3-Clause),
-  vector (MIT) and, on x86_64, x86inc.asm (ISC); dav1d (BSD-2-Clause) and wasi-libc (MIT, with
+  (BSD-2-Clause and the Alliance for Open Media Patent License 1.0) with fastfeat (BSD-3-Clause)
+  and, on x86_64, x86inc.asm (ISC); dav1d (BSD-2-Clause) and wasi-libc (MIT, with
   parts under BSD-2-Clause and CC0); Inter (OFL-1.1); the Rust crates in `licenses/rust-crates.txt`
   (MIT, Apache-2.0, BSD-3-Clause, ISC, Unicode-3.0 and Zlib, each crate under the first of these
   it offers) and the Rust standard library (`licenses/rust-std/`). By platform: on Linux, glibc's
