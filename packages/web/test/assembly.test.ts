@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'bun:test';
-import { FrameQueue, Percentiles } from '../src/assembly';
+import { FrameQueue, KeyRequests, Percentiles } from '../src/assembly';
 import { Bin, isCurrent, parseVideoHeader } from '../src/protocol';
+import { sleep } from './server';
 import { yuvToRgb } from '../src/dav1d/yuv';
 
 class Pic {
@@ -47,7 +48,77 @@ const encode = (kr: number, kb: number, full: boolean, rgb: number[]) => {
 		: [16 + 219 * y, 128 + 224 * cb, 128 + 224 * cr];
 };
 
+describe('keyframe requests', () => {
+	test('one asked for too early goes out later, once', async () => {
+		let sent = 0;
+		const k = new KeyRequests(() => sent++, 40);
+		k.ask();
+		expect(sent).toBe(1);
+		k.ask();
+		k.ask();
+		expect(sent).toBe(1);
+		await sleep(120);
+		expect(sent).toBe(2);
+	});
+
+	test('keyframes that never show a picture are not asked for endlessly', async () => {
+		let sent = 0;
+		const k = new KeyRequests(() => {
+			sent++;
+			queueMicrotask(() => {
+				k.done();
+				k.ask();
+			});
+		}, 10);
+		k.ask();
+		await sleep(150);
+		expect(sent).toBe(4);
+		k.reset();
+		k.ask();
+		await sleep(150);
+		expect(sent).toBe(8);
+		k.shown();
+		k.ask();
+		await sleep(5);
+		expect(sent).toBe(9);
+	});
+
+	test('none goes out once the keyframe came', async () => {
+		let sent = 0;
+		const k = new KeyRequests(() => sent++, 40);
+		k.ask();
+		k.ask();
+		k.done();
+		await sleep(80);
+		expect(sent).toBe(1);
+	});
+});
+
 describe('frame assembly', () => {
+	test('an older frame that comes last leaves newer stripes alone', () => {
+		const { q, shown, flush } = queue();
+		const old = new Pic('10 bottom');
+		q.open(0xffffffff, 2, 0);
+		q.add(0xffffffff, { i: 0, y: 0, pic: new Pic('9 top') });
+		q.open(0, 2, 0);
+		q.add(0, { i: 0, y: 0, pic: new Pic('11 top') });
+		q.open(1, 1, 0);
+		q.add(0xffffffff, { i: 1, y: 540, pic: new Pic('9 bottom') });
+		q.add(0, { i: 1, y: 540, pic: new Pic('11 bottom') });
+		flush();
+		q.add(1, { i: 0, y: 0, pic: new Pic('12 top') });
+		q.open(0xfffffffe, 1, 0);
+		q.add(0xfffffffe, { i: 1, y: 540, pic: old });
+		flush();
+		expect(shown).toEqual([
+			[0xffffffff, ['9 top', '9 bottom']],
+			[0, ['11 top', '11 bottom']],
+			[1, ['12 top']],
+			[0xfffffffe, []],
+		]);
+		expect(old.closed).toBe(true);
+	});
+
 	test('a frame is presented once every stripe decoded, in arrival order', () => {
 		const { q, shown, flush } = queue();
 		q.open(1, 2, 0);
