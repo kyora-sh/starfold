@@ -406,8 +406,9 @@ mod tests {
         for flag in FLAGS {
             let w = flag_ignored(flag, "videotoolbox");
             assert!(w.starts_with(&format!("--{flag} ")), "{w}");
+            let rest = w.replace(flag, "");
             for e in ENCODERS.iter().filter(|e| !e.hardware) {
-                assert!(!w.contains(e.name) || e.built, "{w}");
+                assert!(!rest.contains(e.name) || e.built, "{w}");
             }
         }
     }

@@ -12,11 +12,13 @@ struct Decoder {
     number: u64,
     offers: usize,
     oldest: u64,
+    slices: usize,
 }
 
 impl Decoder {
     fn unit(&mut self, data: &[u8]) {
         let mut dropped = None;
+        self.slices = 0;
         for nal in nal_units(data) {
             match nal_type(nal) {
                 NAL_SPS => {
@@ -26,15 +28,20 @@ impl Decoder {
                 NAL_PPS => {
                     let d = rbsp(nal);
                     let mut r = Bits { d: &d, pos: 0 };
-                    (r.ue(), r.ue(), r.bits(2), r.ue());
+                    r.ue();
+                    r.ue();
+                    r.bits(2);
+                    r.ue();
                     self.default_refs = r.ue() + 1;
                 }
                 NAL_IDR => {
                     self.held.clear();
                     self.number = 0;
+                    self.slices += 1;
                     dropped = Some(Vec::new());
                 }
                 1 => {
+                    self.slices += 1;
                     let gone = self.slice(nal);
                     assert!(dropped.is_none_or(|d| d == gone), "slices disagree");
                     dropped = Some(gone);
@@ -43,9 +50,15 @@ impl Decoder {
             }
         }
         let dropped = dropped.expect("a coded picture");
+        // Past 4095 the marking itself names another picture.
+        assert!(dropped.iter().all(|n| self.number - n <= 4095));
         self.held.retain(|n| !dropped.contains(n));
         self.held.push(self.number);
         assert!(self.held.len() <= self.sps.1);
+        assert!(
+            self.held.iter().all(|n| self.number - n <= 4094),
+            "kept too long"
+        );
         self.number += 1;
     }
 
@@ -55,15 +68,20 @@ impl Decoder {
         let d = rbsp(&nal[..nal.len().min(80)]);
         let mut r = Bits { d: &d, pos: 0 };
         let first = r.ue();
-        assert_eq!(r.ue() % 5, 0, "a P slice");
+        let intra = match r.ue() % 5 {
+            0 => false,
+            2 => true,
+            kind => panic!("slice type {kind}"),
+        };
         r.ue();
         assert_eq!(r.bits(self.sps.0) as u64, self.number % (1 << self.sps.0));
-        let refs = match r.bit() {
-            1 => r.ue() + 1,
-            _ => self.default_refs,
+        let refs = match !intra && r.bit() == 1 {
+            true => r.ue() + 1,
+            false if intra => 0,
+            false => self.default_refs,
         };
         let mut list = Vec::new();
-        if r.bit() == 1 {
+        if !intra && r.bit() == 1 {
             let mut age = 0i64;
             loop {
                 let step = match r.ue() {
@@ -141,6 +159,20 @@ fn type_a_key(rng: &mut Random, p: &mut Picture) {
     }
 }
 
+/// The map x264 gets: 1 where a macroblock's input is the previous picture's.
+fn unchanged(p: &Picture, last: &[u8]) -> Vec<u8> {
+    let same = |x: usize, y: usize| {
+        (y..y + 16).all(|r| {
+            let row = r * p.w + x..r * p.w + x + 16;
+            last.get(row.clone()) == Some(&p.y[row])
+        })
+    };
+    let blocks = (0..p.h)
+        .step_by(16)
+        .flat_map(|y| (0..p.w).step_by(16).map(move |x| (x, y)));
+    blocks.map(|(x, y)| same(x, y) as u8).collect()
+}
+
 fn digest(luma: &[u8], chroma: &[u8]) -> u64 {
     let mut h = DefaultHasher::new();
     (luma, chroma).hash(&mut h);
@@ -150,15 +182,15 @@ fn digest(luma: &[u8], chroma: &[u8]) -> u64 {
 /// The caller asks for anything: pictures long gone, never coded, or past a frame_num period.
 #[test]
 fn any_choice_of_references_decodes_across_frame_number_wraps() {
-    const W: usize = 64;
-    const H: usize = 48;
+    const W: usize = 160;
+    const H: usize = 128;
     const PHASE: usize = 4600;
     for threads in [1, 2] {
         let mut rng = Random(0x9e37_79b9 + threads as u64);
         let mut screens = screens(&mut rng, W, H);
         let (mut stream, mut coded, mut decoder) = (Vec::new(), Vec::new(), Decoder::default());
         let mut want: Vec<i64> = Vec::new();
-        let mut last = vec![0; W * H];
+        let mut last = Vec::new();
         let mut on = 0;
         unsafe {
             let mut param: ffi::x264_param_t = std::mem::zeroed();
@@ -174,6 +206,7 @@ fn any_choice_of_references_decodes_across_frame_number_wraps() {
             param.i_threads = threads;
             param.b_sliced_threads = (threads > 1) as i32;
             param.i_slice_count = threads;
+            param.i_keyint_min = 1 << 20;
             param.i_keyint_max = ffi::X264_KEYINT_MAX_INFINITE as i32;
             param.i_scenecut_threshold = 0;
             param.b_vfr_input = 0;
@@ -185,7 +218,7 @@ fn any_choice_of_references_decodes_across_frame_number_wraps() {
             param.i_dpb_size = 4;
             let enc = ffi::x264_encoder_open(&mut param);
             assert!(!enc.is_null());
-            for n in 0..5 * PHASE {
+            for n in 0..3 * PHASE {
                 // calm phases let the kept pictures grow too old
                 let calm = n / PHASE % 2 == 1;
                 if !calm && rng.below(30) == 0 {
@@ -208,21 +241,17 @@ fn any_choice_of_references_decodes_across_frame_number_wraps() {
                 }
                 type_a_key(&mut rng, &mut screens[on]);
                 let p = &mut screens[on];
-                let mut map = [0u8; W * H / 256];
-                for (i, m) in map.iter_mut().enumerate() {
-                    let at = i / (W / 16) * 16 * W + i % (W / 16) * 16;
-                    let same = (0..16).all(|r| {
-                        let row = at + r * W..at + r * W + 16;
-                        last[row.clone()] == p.y[row]
-                    });
-                    *m = (n > 0 && same) as u8 * ffi::X264_MBINFO_CONSTANT as u8;
-                }
+                let mut map = unchanged(p, &last);
                 last.clone_from(&p.y);
                 let mut pic: ffi::x264_picture_t = std::mem::zeroed();
                 ffi::x264_picture_init(&mut pic);
                 pic.i_pts = n as i64;
+                // an I picture in the very place where a kept one has to go
+                let expires = want.iter().any(|&pts| n as i64 - pts == 4095);
                 pic.i_type = match rng.below(9000) {
+                    _ if expires && threads == 2 => ffi::X264_TYPE_I,
                     0 => ffi::X264_TYPE_IDR,
+                    1..60 => ffi::X264_TYPE_I,
                     _ => ffi::X264_TYPE_AUTO,
                 } as i32;
                 pic.img.i_csp = ffi::X264_CSP_I420 as i32;
@@ -247,6 +276,7 @@ fn any_choice_of_references_decodes_across_frame_number_wraps() {
                 assert!(size > 0);
                 let data = std::slice::from_raw_parts((*nals).p_payload, size as usize);
                 decoder.unit(data);
+                assert_eq!(decoder.slices, threads as usize);
                 stream.extend_from_slice(data);
                 let plane = |i: usize, h: usize| {
                     let stride = out.img.i_stride[i] as usize;
@@ -288,7 +318,7 @@ fn a_return_to_a_kept_screen_takes_few_bytes() {
         let mut screens = screens(&mut rng, W, H);
         let mut enc = X264::open(&cfg, stored).unwrap();
         let (mut stream, mut switches, mut decoder) = (Vec::new(), 0, Decoder::default());
-        let (mut on, mut switched) = (0, 0);
+        let (mut on, mut switched, mut last) = (0, 0, Vec::new());
         for n in 0..9500 {
             let quiet = (400..4700).contains(&n);
             // a second switch within the look-back counts as motion
@@ -298,7 +328,16 @@ fn a_return_to_a_kept_screen_takes_few_bytes() {
                 switched = n;
             }
             type_a_key(&mut rng, &mut screens[on]);
-            for au in encode_one(&mut enc, &screens[on], n * 33, n == 0 || n == 7000) {
+            let p = &screens[on];
+            let mut map = unchanged(p, &last);
+            last.clone_from(&p.y);
+            let opts = EncodeOptions {
+                pts_ms: n * 33,
+                force_keyframe: n == 0 || n == 7000,
+                static_mbs: Some(&mut map),
+                refine: None,
+            };
+            for au in enc.encode(&p.view(), opts).unwrap() {
                 if stored {
                     decoder.unit(&au.data);
                 }

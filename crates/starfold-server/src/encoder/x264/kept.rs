@@ -49,6 +49,8 @@ pub(super) struct Plan {
     /// The slot the working picture moves to once this one is coded.
     hold: Option<usize>,
     offer: Option<usize>,
+    /// Most of the picture changed: what follows is another screen.
+    replaced: bool,
 }
 
 // Only prediction uses this sample. The residual is always coded, so an unseen
@@ -115,6 +117,7 @@ impl Kept {
             .collect();
         let n = changed.len();
         plan.changed = n;
+        plan.replaced = 2 * n > blocks;
         while self
             .recent
             .front()
@@ -186,7 +189,7 @@ impl Kept {
             if plan.changed > 0 {
                 self.recent.push_back((ms, plan.changed));
             }
-            if plan.offer.is_some() || plan.hold.is_some() {
+            if plan.offer.is_some() || plan.hold.is_some() || plan.replaced {
                 self.from = plan.offer;
             }
             if let Some(i) = plan.hold {

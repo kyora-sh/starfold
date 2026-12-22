@@ -150,6 +150,8 @@ impl X264 {
             if stored {
                 param.b_kept_refs = 1;
                 param.i_dpb_size = 1 + kept::KEPT as i32;
+                // x264 keeps no pictures with it, and presets above ultrafast turn it on.
+                param.analyse.i_weighted_pred = ffi::X264_WEIGHTP_NONE as i32;
             }
             let profile = c"high";
             // fails below CRF 1, which x264 would code losslessly in High 4:4:4 Predictive

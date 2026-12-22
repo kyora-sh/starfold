@@ -1,4 +1,4 @@
-From c619032379ebe73ba992945f410505d498cf1563 Mon Sep 17 00:00:00 2001
+From e144121006e8a4f657084c8fb56b4e2bee0fb8ee Mon Sep 17 00:00:00 2001
 From: Elia <83713217+eliahilse@users.noreply.github.com>
 Date: Tue, 22 Dec 2026 09:00:00 +0100
 Subject: [PATCH 12/12] Let the caller choose which references to retain
@@ -16,11 +16,11 @@ Without b_kept_refs the stream is unchanged.
  common/frame.c    | 12 +++++++-
  common/frame.h    |  7 ++++-
  encoder/analyse.c | 78 +++++++++++++++++++++++++++++++++++++++++------
- encoder/encoder.c | 54 +++++++++++++++++++++++++++++++-
+ encoder/encoder.c | 58 ++++++++++++++++++++++++++++++++++-
  encoder/set.c     |  7 +++++
  encoder/set.h     |  9 ++++++
  x264.h            | 19 ++++++++++--
- 8 files changed, 175 insertions(+), 17 deletions(-)
+ 8 files changed, 179 insertions(+), 17 deletions(-)
 
 diff --git a/common/common.h b/common/common.h
 index c5ba7ff..02c6075 100644
@@ -282,7 +282,7 @@ index ba6740b..9b0dcac 100644
                  else if( i_partition == D_16x8 )
                  {
 diff --git a/encoder/encoder.c b/encoder/encoder.c
-index 5d15cd1..2596c26 100644
+index 5d15cd1..c75c15c 100644
 --- a/encoder/encoder.c
 +++ b/encoder/encoder.c
 @@ -3,7 +3,8 @@
@@ -312,7 +312,7 @@ index 5d15cd1..2596c26 100644
      if( h->param.b_intra_refresh && (h->param.i_frame_reference > 1 || h->param.i_dpb_size > 1) )
      {
          x264_log( h, X264_LOG_WARNING, "ref > 1 + intra-refresh is not supported\n" );
-@@ -2296,10 +2307,38 @@ static inline int reference_distance( x264_t *h, x264_frame_t *frame )
+@@ -2296,15 +2307,47 @@ static inline int reference_distance( x264_t *h, x264_frame_t *frame )
          return abs(h->fenc->i_frame - frame->i_frame);
  }
  
@@ -326,18 +326,18 @@ index 5d15cd1..2596c26 100644
 +    {
 +        x264_frame_t *ref = h->frames.reference[i];
 +        int diff = h->i_frame_num - ref->i_frame_num;
-+        int young = diff < (1 << h->sps->i_log2_max_frame_num) - 1;
++        int usable = !ref->b_corrupt && diff < (1 << h->sps->i_log2_max_frame_num) - 1;
 +        int keep = 0;
 +        for( int j = 0; j < h->fenc->i_kept; j++ )
 +            keep |= h->fenc->kept_pts[j] == ref->i_pts;
-+        keep &= young && kept < h->sps->i_num_ref_frames - 1;
++        keep &= usable && kept < h->sps->i_num_ref_frames - 1;
 +        kept += keep;
 +        if( !keep )
 +        {
 +            h->sh.mmco[h->sh.i_mmco_command_count].i_poc = ref->i_poc;
 +            h->sh.mmco[h->sh.i_mmco_command_count++].i_difference_of_pic_nums = diff;
 +        }
-+        if( young && h->fenc->b_offer && ref->i_pts == h->fenc->offer_pts && ref != h->fref[0][0] )
++        if( usable && h->fenc->b_offer && ref->i_pts == h->fenc->offer_pts && ref != h->fref[0][0] )
 +            offer = ref;
 +    }
 +    return offer;
@@ -351,7 +351,16 @@ index 5d15cd1..2596c26 100644
      /* build ref list 0/1 */
      h->mb.pic.i_fref[0] = h->i_ref[0] = 0;
      h->mb.pic.i_fref[1] = h->i_ref[1] = 0;
-@@ -2365,6 +2404,19 @@ static inline void reference_build_list( x264_t *h, int i_poc )
+     if( h->sh.i_type == SLICE_TYPE_I )
++    {
++        if( h->param.b_kept_refs )
++            reference_kept( h );
+         return;
++    }
+ 
+     for( int i = 0; h->frames.reference[i]; i++ )
+     {
+@@ -2365,6 +2408,19 @@ static inline void reference_build_list( x264_t *h, int i_poc )
  
      reference_check_reorder( h );
  
