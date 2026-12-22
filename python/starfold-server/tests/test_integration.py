@@ -17,7 +17,7 @@ from pathlib import Path
 
 import httpx
 import pytest
-from _xvfb import read_display
+from _xvfb import prepare_xvfb, read_display
 from starfold import Starfold
 
 pytestmark = [
@@ -76,6 +76,7 @@ def desktop(tmp_path, server_args):
         return p
 
     try:
+        prepare_xvfb()
         r, w = os.pipe()
         start(["Xvfb", "-displayfd", str(w), "-screen", "0", "1280x800x24", "-nolisten", "tcp"], pass_fds=(w,))
         os.close(w)

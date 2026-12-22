@@ -48,6 +48,8 @@ mod wait;
 mod win;
 #[cfg(any(windows, test))]
 mod winlib;
+#[cfg(target_os = "linux")]
+mod x11;
 
 #[cfg(test)]
 #[global_allocator]

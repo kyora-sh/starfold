@@ -18,6 +18,7 @@ import fs from 'fs';
 import http from 'http';
 import path from 'path';
 import zlib from 'zlib';
+import { prepareXvfb } from './xvfb.mjs';
 const require = createRequire(process.env.PLAYWRIGHT_NODE_MODULES || process.cwd() + '/node_modules/');
 let pw;
 try {
@@ -223,6 +224,7 @@ function serveStub() {
 // Each in its own process group, killed as a group at the end.
 const group = (cmd, args, opts) => spawn(cmd, args, { detached: true, ...opts });
 const procs = [];
+prepareXvfb();
 procs.push(group(process.env.XVFB || 'Xvfb', [DISPLAY, '-screen', '0', '1920x1080x24', '-shmem', '-ac', '-nolisten', 'tcp'], { stdio: 'ignore' }));
 await sleep(1000);
 procs.push(group('sh', ['-c', 'while :; do xsetroot -solid "#$(od -An -N3 -tx1 /dev/urandom | tr -d " ")"; sleep 0.04; done'], { env: { ...process.env, DISPLAY }, stdio: 'ignore' }));

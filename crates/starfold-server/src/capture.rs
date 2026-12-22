@@ -112,7 +112,7 @@ pub struct Capturer {
 impl Capturer {
     pub fn new(display: Option<&str>) -> Result<Self, String> {
         let (conn, screen_num) =
-            RustConnection::connect(display).map_err(|e| format!("X connect: {e}"))?;
+            crate::x11::connect(display).map_err(|e| format!("X connect: {e}"))?;
         let screen = &conn.setup().roots[screen_num];
         let root = screen.root;
         // Subscribe before querying geometry so a resize during initialization is not lost.
@@ -776,6 +776,10 @@ fn find_xvfb_framebuffer(
 }
 
 #[cfg(test)]
+#[path = "../tests/xvfb/mod.rs"]
+mod xvfb;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use x11rb::protocol::xproto::{CreateGCAux, Rectangle};
@@ -991,6 +995,11 @@ mod tests {
     impl Xvfb {
         fn start(more: &[&str]) -> Option<Self> {
             use std::io::BufRead;
+            if std::env::var_os("PATH")
+                .is_some_and(|p| std::env::split_paths(&p).any(|d| d.join("Xvfb").is_file()))
+            {
+                xvfb::prepare();
+            }
             let mut child = std::process::Command::new("Xvfb")
                 .args(["-displayfd", "1", "-screen", "0", "64x64x24"])
                 .args(more)

@@ -8,6 +8,7 @@ import { createRequire } from 'module';
 import { spawn, execFileSync } from 'child_process';
 import fs from 'fs';
 import path from 'path';
+import { prepareXvfb } from './xvfb.mjs';
 const require = createRequire(process.env.PLAYWRIGHT_NODE_MODULES || process.cwd() + '/node_modules/');
 const { chromium } = require('playwright');
 
@@ -21,6 +22,7 @@ let failed = 0;
 const check = (ok, what) => { console.log(`${ok ? 'PASS' : 'FAIL'} ${what}`); if (!ok) failed++; };
 const xsize = () => execFileSync(process.env.XRANDR || 'xrandr', [], { env: { ...process.env, DISPLAY } }).toString().match(/current (\d+) x (\d+)/).slice(1).map(Number);
 
+prepareXvfb();
 const xvfb = spawn(process.env.XVFB || 'Xvfb', [DISPLAY, '-screen', '0', '2560x1600x24', '-dpi', '144', '-shmem', '-ac', '-nolisten', 'tcp'], { stdio: 'ignore' });
 await sleep(1000);
 const starfold = spawn(bin, [`--port=${port}`, '--audio-enabled=false', '--enable-basic-auth=false', '--enable-resize=true'], { env: { ...process.env, DISPLAY }, stdio: ['ignore', fs.openSync(log, 'w'), fs.openSync(log, 'a')] });

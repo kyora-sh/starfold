@@ -1,6 +1,20 @@
 import os
 import select
 import time
+from pathlib import Path
+
+
+def prepare_xvfb() -> None:
+    directory = Path("/tmp/.X11-unix")
+    try:
+        if directory.is_dir():
+            return
+        directory.mkdir(mode=0o1777)
+        directory.chmod(0o1777)
+    except OSError as exc:
+        if isinstance(exc, FileExistsError) and directory.is_dir():
+            return
+        raise RuntimeError("Xvfb needs /tmp/.X11-unix. Run sudo mkdir -m 1777 /tmp/.X11-unix before the test.") from exc
 
 
 def read_display(r: int) -> str:

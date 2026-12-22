@@ -24,6 +24,8 @@ Xvfb :1 -screen 0 1920x1080x24 &
 DISPLAY=:1 starfold
 ```
 
+starfold reaches the display only through its socket file in `/tmp/.X11-unix`. If Xvfb can't write there, as in some containers, run `sudo mkdir -p -m 1777 /tmp/.X11-unix && sudo chmod 1777 /tmp/.X11-unix` before starting it.
+
 </Tab>
 <Tab value="macOS">
 

@@ -20,7 +20,7 @@ from email.parser import HeaderParser
 from pathlib import Path
 
 import pytest
-from _xvfb import read_display
+from _xvfb import prepare_xvfb, read_display
 
 WHEEL = os.environ.get("STARFOLD_WHEEL", "")
 CLIENT_WHEEL = os.environ.get("STARFOLD_CLIENT_WHEEL", "")
@@ -78,6 +78,7 @@ def with_client(tmp_path_factory) -> Path:
 
 @pytest.fixture(scope="module")
 def display():
+    prepare_xvfb()
     r, w = os.pipe()
     xvfb = subprocess.Popen(
         ["Xvfb", "-displayfd", str(w), "-screen", "0", "1280x800x24", "-nolisten", "tcp"],

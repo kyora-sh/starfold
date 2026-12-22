@@ -181,7 +181,7 @@ struct Injector {
 
 impl Injector {
     fn new(display: Option<&str>) -> Result<Self, String> {
-        let (conn, n) = RustConnection::connect(display).map_err(|e| e.to_string())?;
+        let (conn, n) = crate::x11::connect(display)?;
         let root = conn.setup().roots[n].root;
         let min_kc = conn.setup().min_keycode;
         let max_kc = conn.setup().max_keycode;

@@ -200,6 +200,12 @@ DISPLAY=:1 ./target/release/starfold --port=6901
 # prints: open http://localhost:6901/?token=4f1c… to sign in
 ```
 
+On Linux, starfold connects to a local X display only through its socket file
+`/tmp/.X11-unix/X<N>`, not the abstract socket. An X server that can't create that file (in a
+`/tmp/.X11-unix` it may not write to, as in some containers) listens on the abstract socket only,
+and starfold can't connect: make `/tmp/.X11-unix` a directory with mode 1777 before starting the X
+server (`sudo mkdir -p -m 1777 /tmp/.X11-unix && sudo chmod 1777 /tmp/.X11-unix`).
+
 Use the patched Xvfb (`nix-build -E 'with import <nixpkgs> {}; callPackage ./xvfb.nix {}'`) for
 pixel-precise scroll input; stock Xvfb scrolls by wheel notches. `starfold --help` lists every flag
 with its default, and `starfold --version` prints the version.
