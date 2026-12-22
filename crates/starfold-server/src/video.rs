@@ -603,7 +603,8 @@ impl View {
 }
 
 /// The threads each of `stripes` encoders of `cand` may use for a `width`x`picture_h`
-/// picture: libaom's own budget where the CPUs are known, else `--threads` shared out.
+/// picture: libaom's own budget where the CPUs are known, else `--encoder-threads` shared
+/// out, of which x264 has at least two from four CPUs up unless they were given.
 fn stripe_threads(
     cfg: &VideoConfig,
     cand: Candidate,
@@ -615,8 +616,13 @@ fn stripe_threads(
     if let (encoder::Backend::Libaom, Some(cpus)) = (cand.backend, cfg.cpus) {
         return encoder::aom_threads(width as u64 * picture_h as u64, cpus, stripes as u32);
     }
-    let _ = (cand, width, picture_h, cfg.cpus);
-    (cfg.threads / stripes.max(1) as u32).max(1)
+    let _ = (width, picture_h);
+    let threads = match (cand.backend, cfg.cpus) {
+        #[cfg(feature = "x264")]
+        (encoder::Backend::X264, Some(4..)) => cfg.threads.max(2),
+        _ => cfg.threads,
+    };
+    (threads / stripes.max(1) as u32).max(1)
 }
 
 /// The most threads `--adaptive-threads` gives each of `stripes` encoders of `cand`; 1

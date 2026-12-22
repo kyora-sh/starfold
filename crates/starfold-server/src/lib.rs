@@ -494,7 +494,8 @@ async fn serve(
             .cloned()
             .unwrap_or_else(|| encoder::DEFAULT_PRESET.into()),
         // Four sliced threads: lower latency than one, and the encoders' slicing overhead
-        // grows with thread count, so more threads only add CPU (x264, 2560x1600).
+        // grows with thread count, so more threads only add CPU (x264, 2560x1600). libaom and
+        // x264 have rules of their own (`stripe_threads`).
         threads: threads.unwrap_or((ncpu / 4).clamp(1, 4)),
         cpus: threads.is_none().then_some(ncpu),
         convert_threads: a

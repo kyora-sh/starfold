@@ -260,7 +260,7 @@ starfold reads it or not. On a host with several users, don't start Xvfb with `-
 | `--encoder-probe`                                              | `true`                                                                | probe the hardware encoders at startup (`/stats` lists what was found)                                                                                                                                    |
 | `--experimental-hw-probes`                                     | `false`                                                               | also probe VA-API, NVENC, Media Foundation and Quick Sync, each in a child process; needed to name one with `--encoder`, which `auto` never picks                                                         |
 | `--preset`                                                     | libaom: `9`; x264: `ultrafast`                                        | the preset or speed of the encoder `--encoder` names (under `auto`, of the software base one); others keep their default; `--help` lists what each built-in encoder takes                                 |
-| `--encoder-threads`                                            | `ncpu/4`, from 1 to 4; libaom: 4 or 8                                 | sliced encoder threads; libaom takes 4 up to 1080p and 8 above, at most the CPUs but never under 2 (see [Encoder threads](#encoder-threads))                                                              |
+| `--encoder-threads`                                            | `ncpu/4`, from 1 to 4; x264: 2 from 4 CPUs up; libaom: 4 or 8         | sliced encoder threads; libaom takes 4 up to 1080p and 8 above, at most the CPUs but never under 2 (see [Encoder threads](#encoder-threads))                                                              |
 | `--crf`                                                        | `24`                                                                  | x264's base quality; libaom's and most bench arms' lowest quantizer or QP; a hardware encoder's constant QP when it runs one (`--max-kbps 0`, or as VA-API's driver allows)                               |
 | `--max-kbps` / `--video-bitrate`                               | `30000`                                                               | adaptive bitrate ceiling                                                                                                                                                                                  |
 | `--min-kbps`                                                   | `2000`                                                                | adaptive bitrate floor                                                                                                                                                                                    |
@@ -299,7 +299,7 @@ each with at least 2, so together they can take more threads than there are CPUs
 4K at 30 fps with libaom needs 8 or more CPUs. On fewer, the server sends fewer frames: it never
 queues captures behind a slow encode (one running, at most one waiting), skips the rest and
 carries what changed in them into the next frame. Other software encoders take `ncpu/4` threads,
-from 1 to 4.
+from 1 to 4, and x264 at least 2 from 4 CPUs up.
 
 ### File transfer
 
