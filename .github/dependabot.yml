@@ -8,6 +8,12 @@ updates:
       prefix: chore
     ignore:
       - dependency-name: starfold-aom-sys
+      # tungstenite follows axum's version: the server downcasts axum's websocket error to it, so a lone
+      # bump compiles but loses the 1009 and 1007 closes. update-types limits this to version updates
+      - dependency-name: tungstenite
+        update-types: ['version-update:semver-major', 'version-update:semver-minor']
+      - dependency-name: tokio-tungstenite
+        update-types: ['version-update:semver-major', 'version-update:semver-minor']
     groups:
       # majors stay out of the groups and come one pull request each. the group filter counts 0.x to 0.y
       # as major, so the shipped 0.x platform crates take every update type in a group of their own
