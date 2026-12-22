@@ -602,9 +602,17 @@ impl View {
     }
 }
 
+/// `--encoder-threads` where it isn't given. Up to four sliced threads: lower latency than
+/// one, and the encoders' slicing overhead grows with thread count, so more threads only add
+/// CPU (x264, 2560x1600). libaom and x264 have rules of their own ([`stripe_threads`]).
+pub fn default_threads(cpus: u32) -> u32 {
+    (cpus / 4).clamp(1, 4)
+}
+
 /// The threads each of `stripes` encoders of `cand` may use for a `width`x`picture_h`
-/// picture: libaom's own budget where the CPUs are known, else `--encoder-threads` shared
-/// out, of which x264 has at least two from four CPUs up unless they were given.
+/// picture: libaom's own budget where the CPUs are known, else an equal share of
+/// `--encoder-threads`. Where that wasn't given, x264's stripes share at least two from four
+/// CPUs up.
 fn stripe_threads(
     cfg: &VideoConfig,
     cand: Candidate,
@@ -616,13 +624,12 @@ fn stripe_threads(
     if let (encoder::Backend::Libaom, Some(cpus)) = (cand.backend, cfg.cpus) {
         return encoder::aom_threads(width as u64 * picture_h as u64, cpus, stripes as u32);
     }
-    let _ = (width, picture_h);
-    let threads = match (cand.backend, cfg.cpus) {
-        #[cfg(feature = "x264")]
-        (encoder::Backend::X264, Some(4..)) => cfg.threads.max(2),
-        _ => cfg.threads,
-    };
-    (threads / stripes.max(1) as u32).max(1)
+    #[cfg(feature = "x264")]
+    if let (encoder::Backend::X264, Some(4..)) = (cand.backend, cfg.cpus) {
+        return (cfg.threads.max(2) / stripes.max(1) as u32).max(1);
+    }
+    let _ = (cand, width, picture_h, cfg.cpus);
+    (cfg.threads / stripes.max(1) as u32).max(1)
 }
 
 /// The most threads `--adaptive-threads` gives each of `stripes` encoders of `cand`; 1

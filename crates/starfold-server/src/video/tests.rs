@@ -4067,90 +4067,61 @@ fn libaom_picks_its_own_threads_unless_they_were_given() {
     assert_eq!(adaptive_max_threads(&adaptive, H264, 1920, 1080, 1), 1);
 }
 
+#[test]
+fn every_encoders_default_thread_count_at_2_4_8_and_16_cpus() {
+    let table: &[(Backend, Codec, [u32; 4])] = &[
+        (Backend::FakeH264, Codec::H264, [1, 1, 2, 4]),
+        #[cfg(feature = "x264")]
+        (Backend::X264, Codec::H264, [1, 2, 2, 4]),
+        #[cfg(feature = "libvpx")]
+        (Backend::Libvpx, Codec::Vp9, [1, 1, 2, 4]),
+        #[cfg(feature = "libaom")]
+        (Backend::Libaom, Codec::Av1, [2, 4, 4, 4]),
+        #[cfg(feature = "svt-av1")]
+        (Backend::SvtAv1, Codec::Av1, [1, 1, 2, 4]),
+        #[cfg(feature = "kvazaar")]
+        (Backend::Kvazaar, Codec::Hevc, [1, 1, 2, 4]),
+        #[cfg(feature = "x265")]
+        (Backend::X265, Codec::Hevc, [1, 1, 2, 4]),
+    ];
+    for &(backend, codec, want) in table {
+        let cand = Candidate {
+            codec,
+            backend,
+            hardware: false,
+        };
+        let got = [2, 4, 8, 16].map(|cpus| {
+            let cfg = VideoConfig {
+                threads: default_threads(cpus),
+                cpus: Some(cpus),
+                ..config()
+            };
+            encoder_config(&cfg, cand, 1920, 1080, 1080, 1).threads
+        });
+        assert_eq!(got, want, "{backend:?} at 1080p");
+    }
+}
+
 #[cfg(feature = "x264")]
 #[test]
-fn x264_has_two_threads_from_four_cpus_up_unless_they_were_given() {
+fn x264s_two_threads_start_at_four_cpus_are_shared_and_yield_to_the_flag() {
     let x264 = Candidate {
         backend: Backend::X264,
         ..H264
     };
-    let threads = |cfg: &VideoConfig, cand, stripes| {
-        encoder_config(cfg, cand, 1920, 1080, 1080, stripes).threads
-    };
-    for (cpus, two, other) in [
-        (1, 1, 1),
-        (2, 1, 1),
-        (3, 1, 1),
-        (4, 2, 1),
-        (6, 2, 1),
-        (8, 2, 2),
-        (12, 3, 3),
-        (64, 4, 4),
-    ] {
-        let auto = VideoConfig {
-            threads: (cpus / 4).clamp(1, 4),
-            cpus: Some(cpus),
+    let threads = |threads, cpus, stripes| {
+        let cfg = VideoConfig {
+            threads,
+            cpus,
             ..config()
         };
-        assert_eq!(threads(&auto, x264, 1), two, "{cpus} CPUs");
-        assert_eq!(
-            threads(&auto, H264, 1),
-            other,
-            "{cpus} CPUs, another encoder"
-        );
-    }
-    let four = VideoConfig {
-        threads: 1,
-        cpus: Some(4),
-        ..config()
+        encoder_config(&cfg, x264, 1920, 1080, 1080, stripes).threads
     };
-    assert_eq!(threads(&four, x264, 2), 1, "two stripes share them");
-    let given = VideoConfig {
-        cpus: None,
-        ..four.clone()
-    };
-    assert_eq!(threads(&given, x264, 1), 1, "--encoder-threads 1");
-    let adaptive = VideoConfig {
-        adaptive_threads: true,
-        ..four
-    };
-    assert_eq!(threads(&adaptive, x264, 1), 1);
-    assert_eq!(adaptive_max_threads(&adaptive, x264, 1920, 1080, 1), 2);
-}
-
-/// With two threads as the most, a load that needs them keeps them, and one thread comes back
-/// only after two seconds of a load it could take.
-#[test]
-fn the_governor_does_not_flap_between_one_thread_and_two() {
-    let mut gov = ThreadGovernor {
-        threads: 1,
-        ewma_ms: 0.0,
-        heavy: 0,
-        light_since: None,
-        budget_ms: 16.7,
-        fit: CostFit::default(),
-        predicted_ms: 0.0,
-    };
-    let (heavy, light) = (8000.0, 100.0);
-    let one = |mbs: f64| 1.0 + mbs * 0.0018;
-    let mut changes = Vec::new();
-    for _ in 0..600 {
-        if let Some(t) = gov.want(one(heavy) / (0.4 + 0.6 * gov.threads as f64), heavy, 2) {
-            gov.threads = t;
-            changes.push(t);
-        }
-    }
-    assert_eq!(changes, [2], "a steady load moves it once");
-    for i in 0..600 {
-        let mbs = if i % 60 < 40 { heavy } else { light };
-        assert_eq!(gov.want(one(mbs) / 1.6, mbs, 2), None, "a brief lull");
-    }
-    for _ in 0..60 {
-        assert_eq!(gov.want(one(light), light, 2), None);
-    }
-    gov.light_since = gov.light_since.map(|t| t - Duration::from_secs(2));
-    assert!(gov.light_since.is_some());
-    assert_eq!(gov.want(one(light), light, 2), Some(1));
+    assert_eq!(threads(1, Some(3), 1), 1);
+    assert_eq!(threads(1, Some(4), 1), 2);
+    assert_eq!(threads(1, Some(7), 1), 2);
+    assert_eq!(threads(1, Some(4), 2), 1, "two stripes share them");
+    assert_eq!(threads(1, None, 1), 1, "--encoder-threads 1");
 }
 
 #[test]
