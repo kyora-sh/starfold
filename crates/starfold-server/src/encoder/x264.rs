@@ -347,11 +347,17 @@ impl VideoEncoder for X264 {
             let mut nals: *mut ffi::x264_nal_t = ptr::null_mut();
             let mut n: i32 = 0;
             let mut pic_out: ffi::x264_picture_t = std::mem::zeroed();
+            #[cfg(x264_kept_refs)]
+            let mut scrolls = false;
             #[cfg(x264_scroll_hints)]
             if let Some(scroll) = &mut self.scroll {
                 let still = static_mbs.as_deref().filter(|_| !idr);
                 let rows = scroll.detect(p, still, !idr && refine.is_none());
                 self.pic.prop.scroll_rows = rows.map_or(ptr::null(), |r| r.as_ptr());
+                #[cfg(x264_kept_refs)]
+                {
+                    scrolls = rows.is_some();
+                }
                 #[cfg(test)]
                 {
                     self.last_scroll = rows.and_then(|m| m.iter().copied().find(|&dy| dy != 0));
@@ -362,7 +368,7 @@ impl VideoEncoder for X264 {
             #[cfg(x264_kept_refs)]
             if let Some(kept) = &mut self.kept {
                 if !idr {
-                    plan = kept.plan(self.pts, fixed.is_some());
+                    plan = kept.plan(self.pts, fixed.is_some(), scrolls);
                 }
                 let prop = &mut self.pic.prop;
                 prop.i_kept = 0;

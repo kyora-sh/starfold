@@ -10,6 +10,8 @@ pub(super) const KEPT: usize = 3;
 pub(super) const MAX_AGE: u64 = 4094;
 // Ignore small edits such as a blinking cursor.
 const MIN_CHANGE_PERCENT: usize = 2;
+// Fewer sampled blocks say too little about the rest, as in a small picture.
+const MIN_CHANGE: usize = 8;
 // Look back far enough to recognise a scroll or a video in progress.
 const WINDOW_MS: i64 = 200;
 // A switch must stand out from that motion to be worth keeping the picture before it.
@@ -101,7 +103,8 @@ impl Kept {
         self.coded - p.number < MAX_AGE
     }
 
-    pub fn plan(&mut self, ms: i64, refine: bool) -> Plan {
+    /// A scroll leaves a screen nobody returns to, so it holds none.
+    pub fn plan(&mut self, ms: i64, refine: bool, scrolls: bool) -> Plan {
         let mut plan = Plan::default();
         if refine || self.current.blocks.is_empty() {
             return plan;
@@ -119,7 +122,7 @@ impl Kept {
         {
             self.recent.pop_front();
         }
-        if n * 100 < blocks * MIN_CHANGE_PERCENT {
+        if n < MIN_CHANGE || n * 100 < blocks * MIN_CHANGE_PERCENT {
             return plan;
         }
         let hits = |k: &Picture| {
@@ -136,7 +139,7 @@ impl Kept {
             .map(|(i, k)| (hits(k), i))
             .max();
         plan.offer = best.filter(|b| b.0 * 100 >= n * OFFER_PERCENT).map(|b| b.1);
-        if self.recent.iter().all(|&(_, c)| n >= HOLD_MULTIPLE * c) {
+        if !scrolls && self.recent.iter().all(|&(_, c)| n >= HOLD_MULTIPLE * c) {
             let same = |k: &Picture| {
                 let d = k
                     .blocks
