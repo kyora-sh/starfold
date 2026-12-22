@@ -71,7 +71,7 @@ fn step(scene: &str, p: &mut Picture, f: usize) -> (usize, usize, usize, usize) 
             // one macroblock, at another row and column each time, next to still ones.
             let (x, y) = (f * 7 % w.div_ceil(16) * 16, f * 7 % h.div_ceil(16) * 16);
             let (x1, y1) = ((x + 16).min(w), (y + 16).min(h));
-            p.texture(f as u32 + 7, x, y, x1, y1, 3);
+            p.texture(0, x, y, x1, y1, f + 1);
             (x, y, x1, y1)
         }
         _ => unreachable!(),
