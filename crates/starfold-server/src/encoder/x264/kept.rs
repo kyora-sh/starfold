@@ -20,6 +20,8 @@ const HOLD_MULTIPLE: usize = 2;
 const OFFER_PERCENT: usize = 25;
 // Two pictures this close are the same screen: the newer replaces the older.
 const SAME_PERCENT: usize = 5;
+// A screen in use since its last visit replaces that version while this much still differs at most.
+const OLDER_PERCENT: usize = 50;
 // One block in this many stands for the others, in a pattern that crosses every row and column.
 const SAMPLE: usize = 8;
 
@@ -35,7 +37,7 @@ struct Picture {
 pub(super) struct Kept {
     current: Picture,
     kept: Vec<Picture>,
-    /// The slot the working picture returned to, however much it has changed since.
+    /// The slot the working picture last returned to.
     from: Option<usize>,
     spare: Vec<Vec<u64>>,
     pending: Vec<u64>,
@@ -49,8 +51,6 @@ pub(super) struct Plan {
     /// The slot the working picture moves to once this one is coded.
     hold: Option<usize>,
     offer: Option<usize>,
-    /// Most of the picture changed: what follows is another screen.
-    replaced: bool,
 }
 
 // Only prediction uses this sample. The residual is always coded, so an unseen
@@ -117,7 +117,6 @@ impl Kept {
             .collect();
         let n = changed.len();
         plan.changed = n;
-        plan.replaced = 2 * n > blocks;
         while self
             .recent
             .front()
@@ -143,17 +142,15 @@ impl Kept {
             .max();
         plan.offer = best.filter(|b| b.0 * 100 >= n * OFFER_PERCENT).map(|b| b.1);
         if !scrolls && self.recent.iter().all(|&(_, c)| n >= HOLD_MULTIPLE * c) {
-            let same = |k: &Picture| {
-                let d = k
-                    .blocks
-                    .iter()
-                    .zip(&self.current.blocks)
-                    .filter(|(a, b)| a != b)
-                    .count();
-                d * 100 <= blocks * SAME_PERCENT
+            let within = |k: &Picture, percent: usize| {
+                let both = k.blocks.iter().zip(&self.current.blocks);
+                both.filter(|(a, b)| a != b).count() * 100 <= blocks * percent
             };
-            let older = self.from.filter(|&i| plan.offer != Some(i));
-            plan.hold = Some(match self.kept.iter().position(same).or(older) {
+            let same = self.kept.iter().position(|k| within(k, SAME_PERCENT));
+            let older = self
+                .from
+                .filter(|&i| plan.offer != Some(i) && within(&self.kept[i], OLDER_PERCENT));
+            plan.hold = Some(match same.or(older) {
                 Some(i) => i,
                 None if self.kept.len() < KEPT => self.kept.len(),
                 // never the one on offer: this picture still reads it, but the next return wants it
@@ -189,7 +186,7 @@ impl Kept {
             if plan.changed > 0 {
                 self.recent.push_back((ms, plan.changed));
             }
-            if plan.offer.is_some() || plan.hold.is_some() || plan.replaced {
+            if plan.offer.is_some() || plan.hold.is_some() {
                 self.from = plan.offer;
             }
             if let Some(i) = plan.hold {
@@ -213,5 +210,65 @@ impl Kept {
         self.current.pts = pts;
         self.current.number = self.coded;
         self.current.blocks.clone_from(&self.pending);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const W: usize = 1280;
+    const H: usize = 768;
+
+    /// Codes a picture that shows screen `top` above row `split` and `bottom` below it;
+    /// whether a kept one was offered.
+    fn show(kept: &mut Kept, ms: i64, top: u8, split: usize, bottom: u8) -> bool {
+        let mut y = vec![top; W * H];
+        y[split * W..].fill(bottom);
+        let uv = vec![128; W * H / 4];
+        let view = FrameView {
+            width: W as u32,
+            height: H as u32,
+            y: &y,
+            u: &uv,
+            v: &uv,
+            stride_y: W,
+            stride_uv: W / 2,
+        };
+        kept.update(&view, None);
+        let plan = kept.plan(ms, false, false);
+        kept.coded(ms, ms, plan, ms == 0);
+        kept.offered(plan).is_some()
+    }
+
+    #[test]
+    fn a_screen_passed_quickly_takes_no_other_ones_place() {
+        let mut kept = Kept::default();
+        let mut show = |ms, top, split, bottom| show(&mut kept, ms, top, split, bottom);
+        assert!(!show(0, 10, H, 10));
+        assert!(!show(300, 20, H, 20));
+        assert!(show(600, 10, H, 10));
+        // the third screen arrives in two halves, too soon to be a switch
+        show(650, 30, H / 2, 10);
+        show(700, 30, H, 30);
+        assert!(!show(1000, 40, H, 40));
+        assert!(show(1300, 10, H, 10), "the first screen is gone");
+    }
+
+    #[test]
+    fn a_screen_used_since_replaces_its_older_version() {
+        let mut kept = Kept::default();
+        let mut show = |ms, top, split, bottom| show(&mut kept, ms, top, split, bottom);
+        show(0, 10, H, 10);
+        show(300, 20, H, 20);
+        show(600, 30, H, 30);
+        assert!(show(900, 10, H, 10));
+        // a quarter of the first screen changes, a little at a time
+        for i in 1..=16 {
+            show(900 + 300 * i, 11, H / 64 * i as usize, 10);
+        }
+        assert!(!show(6000, 40, H, 40));
+        assert!(show(6300, 20, H, 20), "the second screen is gone");
+        assert!(show(6600, 30, H, 30), "the third screen is gone");
     }
 }
