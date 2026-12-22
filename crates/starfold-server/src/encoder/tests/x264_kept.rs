@@ -288,12 +288,14 @@ fn a_return_to_a_kept_screen_takes_few_bytes() {
         let mut screens = screens(&mut rng, W, H);
         let mut enc = X264::open(&cfg, stored).unwrap();
         let (mut stream, mut switches, mut decoder) = (Vec::new(), 0, Decoder::default());
-        let mut on = 0;
+        let (mut on, mut switched) = (0, 0);
         for n in 0..9500 {
             let quiet = (400..4700).contains(&n);
-            let switch = !quiet && rng.below(25) == 0;
+            // a second switch within the look-back counts as motion
+            let switch = !quiet && n - switched > 8 && rng.below(20) == 0;
             if switch {
                 on = (on + 1 + rng.below(3)) % 4;
+                switched = n;
             }
             type_a_key(&mut rng, &mut screens[on]);
             for au in encode_one(&mut enc, &screens[on], n * 33, n == 0 || n == 7000) {
@@ -309,7 +311,7 @@ fn a_return_to_a_kept_screen_takes_few_bytes() {
     let (_, plain, _) = run(false);
     let (stream, kept, offers) = run(true);
     assert!(offers > 50, "{offers} offers");
-    assert!(2 * kept < plain, "{kept} vs {plain} bytes on switches");
+    assert!(3 * kept < plain, "{kept} vs {plain} bytes on switches");
     if !without_ffmpeg("a_return_to_a_kept_screen_takes_few_bytes") {
         assert_eq!(decode_as(&stream, Codec::H264).1, 9500);
     }
