@@ -25,6 +25,15 @@ struct PaBufferAttr {
 type SuccessCb = unsafe extern "C" fn(*mut c_void, c_int, *mut c_void);
 type EventCb = unsafe extern "C" fn(*mut c_void, u32, u32, *mut c_void);
 type SinkInputCb = unsafe extern "C" fn(*mut c_void, *const PaSinkInputInfo, c_int, *mut c_void);
+type ServerInfoCb = unsafe extern "C" fn(*mut c_void, *const PaServerInfo, *mut c_void);
+/// The start of pa_server_info.
+#[repr(C)]
+struct PaServerInfo {
+    user_name: *const c_char,
+    host_name: *const c_char,
+    server_version: *const c_char,
+    server_name: *const c_char,
+}
 /// The start of pa_sink_input_info, up to the last field read here.
 #[repr(C)]
 struct PaSinkInputInfo {
@@ -66,6 +75,11 @@ extern "C" {
         c: *mut c_void,
         mask: c_int,
         cb: SuccessCb,
+        data: *mut c_void,
+    ) -> *mut c_void;
+    fn pa_context_get_server_info(
+        c: *mut c_void,
+        cb: ServerInfoCb,
         data: *mut c_void,
     ) -> *mut c_void;
     fn pa_context_get_sink_input_info_list(
@@ -175,6 +189,9 @@ fn buffers(read: usize) -> PaBufferAttr {
 
 /// The programs with a playback stream, as PulseAudio's callbacks report them.
 struct Players {
+    /// The server is PulseAudio itself. PipeWire answers the same calls, but it can play sound
+    /// that no stream announces, and it holds a long read back until it is full.
+    pulseaudio: Cell<bool>,
     /// Changes are being reported.
     subscribed: Cell<bool>,
     changed: Cell<bool>,
@@ -204,6 +221,15 @@ unsafe extern "C" fn sink_input_listed(
         players.playing.set(players.seen.take() || end < 0);
     } else if (*input).corked == 0 {
         players.seen.set(true);
+    }
+}
+
+unsafe extern "C" fn server_known(_: *mut c_void, info: *const PaServerInfo, players: *mut c_void) {
+    if !info.is_null() && !(*info).server_name.is_null() {
+        let name = CStr::from_ptr((*info).server_name).to_string_lossy();
+        (*(players as *const Players))
+            .pulseaudio
+            .set(!name.contains("PipeWire"));
     }
 }
 
@@ -246,6 +272,7 @@ impl Recording {
                 context: pa_context_new(pa_mainloop_get_api(main), name.as_ptr()),
                 stream: std::ptr::null_mut(),
                 players: Box::new(Players {
+                    pulseaudio: Cell::new(false),
                     subscribed: Cell::new(false),
                     changed: Cell::new(true),
                     started: Cell::new(false),
@@ -274,6 +301,11 @@ impl Recording {
                 return Err(r.error());
             }
             r.until(STREAM_READY, |r| pa_stream_get_state(r.stream))?;
+            release(pa_context_get_server_info(
+                r.context,
+                server_known,
+                r.data(),
+            ));
             pa_context_set_subscribe_callback(r.context, Some(sink_input_event), r.data());
             release(pa_context_subscribe(
                 r.context,
@@ -301,7 +333,8 @@ impl Recording {
                 ));
             }
         }
-        self.players.playing.get() || !self.players.subscribed.get() || !self.monitor()
+        let p = &self.players;
+        p.playing.get() || !p.subscribed.get() || !p.pulseaudio.get() || !self.monitor()
     }
 
     /// Whether the device records what a sink plays, so that only a program can end its
