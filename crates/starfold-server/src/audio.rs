@@ -22,7 +22,7 @@ struct PaBufferAttr {
     minreq: u32,
     fragsize: u32,
 }
-type StreamCb = unsafe extern "C" fn(*mut c_void, usize, *mut c_void);
+type SuccessCb = unsafe extern "C" fn(*mut c_void, c_int, *mut c_void);
 type EventCb = unsafe extern "C" fn(*mut c_void, u32, u32, *mut c_void);
 type SinkInputCb = unsafe extern "C" fn(*mut c_void, *const PaSinkInputInfo, c_int, *mut c_void);
 /// The start of pa_sink_input_info, up to the last field read here.
@@ -65,7 +65,7 @@ extern "C" {
     fn pa_context_subscribe(
         c: *mut c_void,
         mask: c_int,
-        cb: *const c_void,
+        cb: SuccessCb,
         data: *mut c_void,
     ) -> *mut c_void;
     fn pa_context_get_sink_input_info_list(
@@ -94,7 +94,7 @@ extern "C" {
     fn pa_stream_set_buffer_attr(
         s: *mut c_void,
         attr: *const PaBufferAttr,
-        cb: Option<StreamCb>,
+        cb: SuccessCb,
         data: *mut c_void,
     ) -> *mut c_void;
     fn pa_stream_disconnect(s: *mut c_void) -> c_int;
@@ -175,6 +175,8 @@ fn buffers(read: usize) -> PaBufferAttr {
 
 /// The programs with a playback stream, as PulseAudio's callbacks report them.
 struct Players {
+    /// Changes are being reported.
+    subscribed: Cell<bool>,
     changed: Cell<bool>,
     started: Cell<bool>,
     /// One was not paused in the list being received.
@@ -205,14 +207,24 @@ unsafe extern "C" fn sink_input_listed(
     }
 }
 
+unsafe extern "C" fn subscribed(_: *mut c_void, ok: c_int, players: *mut c_void) {
+    (*(players as *const Players)).subscribed.set(ok != 0);
+}
+
+unsafe extern "C" fn buffers_set(_: *mut c_void, ok: c_int, refused: *mut c_void) {
+    if ok == 0 {
+        (*(refused as *const Cell<bool>)).set(true);
+    }
+}
+
 /// A recording of one PulseAudio source on this thread's own main loop.
 struct Recording {
     main: *mut c_void,
     context: *mut c_void,
     stream: *mut c_void,
     players: Box<Players>,
-    /// The device records what a sink plays, so only a program playing can end its silence.
-    monitor: bool,
+    /// The server refused a change of the read length.
+    refused: Box<Cell<bool>>,
     read: usize,
 }
 
@@ -226,19 +238,26 @@ impl Recording {
         };
         unsafe {
             let main = pa_mainloop_new();
+            if main.is_null() {
+                return Err(-1);
+            }
             let mut r = Recording {
                 main,
                 context: pa_context_new(pa_mainloop_get_api(main), name.as_ptr()),
                 stream: std::ptr::null_mut(),
                 players: Box::new(Players {
+                    subscribed: Cell::new(false),
                     changed: Cell::new(true),
                     started: Cell::new(false),
                     seen: Cell::new(false),
                     playing: Cell::new(true),
                 }),
-                monitor: false,
+                refused: Box::new(Cell::new(false)),
                 read: LIVE,
             };
+            if r.context.is_null() {
+                return Err(-1);
+            }
             if pa_context_connect(r.context, std::ptr::null(), 0, std::ptr::null()) < 0 {
                 return Err(r.error());
             }
@@ -255,15 +274,12 @@ impl Recording {
                 return Err(r.error());
             }
             r.until(STREAM_READY, |r| pa_stream_get_state(r.stream))?;
-            let source = pa_stream_get_device_name(r.stream);
-            r.monitor =
-                !source.is_null() && CStr::from_ptr(source).to_bytes().ends_with(b".monitor");
             pa_context_set_subscribe_callback(r.context, Some(sink_input_event), r.data());
             release(pa_context_subscribe(
                 r.context,
                 SUBSCRIBE_SINK_INPUTS,
-                std::ptr::null(),
-                std::ptr::null_mut(),
+                subscribed,
+                r.data(),
             ));
             Ok(r)
         }
@@ -285,7 +301,16 @@ impl Recording {
                 ));
             }
         }
-        self.players.playing.get() || !self.monitor
+        self.players.playing.get() || !self.players.subscribed.get() || !self.monitor()
+    }
+
+    /// Whether the device records what a sink plays, so that only a program can end its
+    /// silence. The stream may have been moved since the last look.
+    fn monitor(&self) -> bool {
+        unsafe {
+            let source = pa_stream_get_device_name(self.stream);
+            !source.is_null() && CStr::from_ptr(source).to_bytes().ends_with(b".monitor")
+        }
     }
 
     fn error(&self) -> c_int {
@@ -316,7 +341,7 @@ impl Recording {
     fn read(&self, pcm: &mut Vec<i16>) -> Result<(), c_int> {
         self.turn(500_000)?;
         unsafe {
-            if pa_stream_get_state(self.stream) != STREAM_READY {
+            if pa_stream_get_state(self.stream) != STREAM_READY || self.refused.get() {
                 return Err(self.error());
             }
             loop {
@@ -327,13 +352,13 @@ impl Recording {
                 if bytes == 0 {
                     return Ok(());
                 }
-                let n = bytes / 2;
-                if data.is_null() {
-                    pcm.resize(pcm.len() + n, 0);
-                } else {
-                    pcm.extend_from_slice(std::slice::from_raw_parts(data as *const i16, n));
+                if !data.is_null() {
+                    let samples = std::slice::from_raw_parts(data as *const i16, bytes / 2);
+                    pcm.extend_from_slice(samples);
                 }
-                pa_stream_drop(self.stream);
+                if pa_stream_drop(self.stream) < 0 {
+                    return Err(self.error());
+                }
             }
         }
     }
@@ -345,8 +370,8 @@ impl Recording {
                 release(pa_stream_set_buffer_attr(
                     self.stream,
                     &buffers(read),
-                    None,
-                    std::ptr::null_mut(),
+                    buffers_set,
+                    &*self.refused as *const Cell<bool> as *mut c_void,
                 ));
             }
         }
@@ -360,8 +385,10 @@ impl Drop for Recording {
                 pa_stream_disconnect(self.stream);
                 pa_stream_unref(self.stream);
             }
-            pa_context_disconnect(self.context);
-            pa_context_unref(self.context);
+            if !self.context.is_null() {
+                pa_context_disconnect(self.context);
+                pa_context_unref(self.context);
+            }
             pa_mainloop_free(self.main);
         }
     }
@@ -451,7 +478,7 @@ pub fn spawn(device: String, bitrate: i32, hub: Arc<Hub>) {
                         }
                     }
                     pcm.drain(..whole);
-                    if rec.players.started.take() {
+                    if rec.players.started.take() || pcm.iter().any(|&s| s != 0) {
                         pacing.wake();
                     }
                     rec.set_read(pacing.read(rec.playing()));
