@@ -22,6 +22,9 @@ export class FrameQueue<P extends Closable> {
 	private readonly order: number[] = [];
 	private newest: number | null = null;
 	private cutoff: number | null = null;
+	/** The frame each stripe's picture on screen is from. */
+	private shown = new Map<number, number>();
+
 	constructor(private readonly max: number) {}
 
 	get size(): number {
@@ -51,10 +54,7 @@ export class FrameQueue<P extends Closable> {
 		if (this.frames.has(id)) return true;
 		if (this.order.length >= this.max) return false;
 		this.frames.set(id, { need: parts, got: [], t0: now });
-		// Stripes on streams of their own overtake each other: a frame can begin after a later one.
-		let at = this.order.length;
-		while (at > 0 && ((this.order[at - 1] - id) | 0) > 0) at--;
-		this.order.splice(at, 0, id);
+		this.order.push(id);
 		return true;
 	}
 
@@ -72,7 +72,9 @@ export class FrameQueue<P extends Closable> {
 		return true;
 	}
 
-	/** Presents every complete frame at the head of the queue, oldest first. */
+	/** Presents every complete frame at the head of the queue, in the order they began. With a
+	 * stream per stripe that isn't always their own order: what is older than the picture its
+	 * stripe already shows is left out. */
 	flush(present: (id: number, parts: Part<P>[], t0: number) => void) {
 		while (this.order.length) {
 			const id = this.order[0];
@@ -80,7 +82,16 @@ export class FrameQueue<P extends Closable> {
 			if (f.got.length < f.need) return;
 			this.order.shift();
 			this.frames.delete(id);
-			present(id, f.got, f.t0);
+			const parts = f.got.filter((g) => {
+				const top = this.shown.get(g.i);
+				if (top !== undefined && ((id - top) | 0) < 0) {
+					g.pic.close();
+					return false;
+				}
+				this.shown.set(g.i, id);
+				return true;
+			});
+			present(id, parts, f.t0);
 		}
 	}
 
@@ -93,16 +104,22 @@ export class FrameQueue<P extends Closable> {
 	/** A new stream: frame ids start over. */
 	reset() {
 		this.clear();
+		this.shown.clear();
 		this.newest = null;
 		this.cutoff = null;
 	}
 }
 
+const LATE_MAX = 3;
+
 /** Asks for keyframes at most every `ms`. One asked for too early goes out once it may, unless
- * the keyframe came first: on a still screen no later frame would bring the question up again. */
+ * the keyframe came first: on a still screen no later frame would bring the question up again.
+ * After `LATE_MAX` of those with no picture shown it leaves it to later frames, so a decoder
+ * that fails on every keyframe doesn't ask for ever. */
 export class KeyRequests {
 	private last = -Infinity;
 	private timer: ReturnType<typeof setTimeout> | undefined;
+	private late = 0;
 
 	constructor(
 		private readonly send: () => void,
@@ -112,8 +129,11 @@ export class KeyRequests {
 	ask() {
 		const left = this.last + this.ms - performance.now();
 		if (left > 0) {
+			if (this.late >= LATE_MAX) return;
 			this.timer ??= setTimeout(() => {
 				this.timer = undefined;
+				this.late++;
+				this.last = -Infinity;
 				this.ask();
 			}, left);
 			return;
@@ -123,6 +143,12 @@ export class KeyRequests {
 		this.send();
 	}
 
+	/** A picture was shown: decoding works. */
+	shown() {
+		this.late = 0;
+	}
+
+	/** The keyframe came, or none is needed any more. */
 	done() {
 		clearTimeout(this.timer);
 		this.timer = undefined;

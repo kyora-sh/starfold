@@ -595,6 +595,7 @@ function setSurface(s: 'video' | 'canvas') {
 }
 
 function present(id: number, parts: Part<Picture>[], t0: number) {
+	if (parts.length) keyframes.shown();
 	if (presentToMain && parts.length && parts.every((g) => g.pic.take)) {
 		setSurface('video');
 		const out: StripeFrame[] = parts.map((g) => ({
@@ -700,7 +701,8 @@ function onVideo(b: Uint8Array) {
 			}
 		}
 		sd.waitingKey = false;
-		if (!stripes.some((x) => x?.waitingKey)) keyframes.done();
+		if (layout.every((_, i) => stripes[i]?.waitingKey === false))
+			keyframes.done();
 	}
 	const dec = sd.dec!;
 	if (dec.queued >= rate.maxQueued()) {

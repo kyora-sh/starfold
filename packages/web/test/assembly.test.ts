@@ -61,6 +61,24 @@ describe('keyframe requests', () => {
 		expect(sent).toBe(2);
 	});
 
+	test('keyframes that never show a picture are not asked for endlessly', async () => {
+		let sent = 0;
+		const k = new KeyRequests(() => {
+			sent++;
+			queueMicrotask(() => {
+				k.done();
+				k.ask();
+			});
+		}, 10);
+		k.ask();
+		await sleep(150);
+		expect(sent).toBe(4);
+		k.shown();
+		k.ask();
+		await sleep(5);
+		expect(sent).toBe(5);
+	});
+
 	test('none goes out once the keyframe came', async () => {
 		let sent = 0;
 		const k = new KeyRequests(() => sent++, 40);
@@ -73,17 +91,28 @@ describe('keyframe requests', () => {
 });
 
 describe('frame assembly', () => {
-	test('a frame that begins after a later one is still presented before it', () => {
+	test('an older frame that comes last leaves newer stripes alone', () => {
 		const { q, shown, flush } = queue();
+		const old = new Pic('10 bottom');
 		q.open(0xffffffff, 2, 0);
-		q.add(0xffffffff, { i: 0, y: 0, pic: new Pic('later a') });
-		q.open(0xfffffffe, 1, 0);
-		q.add(0xfffffffe, { i: 1, y: 540, pic: new Pic('earlier b') });
-		q.open(0, 1, 0);
-		q.add(0, { i: 0, y: 0, pic: new Pic('last') });
-		q.add(0xffffffff, { i: 1, y: 540, pic: new Pic('later b') });
+		q.add(0xffffffff, { i: 0, y: 0, pic: new Pic('9 top') });
+		q.open(0, 2, 0);
+		q.add(0, { i: 0, y: 0, pic: new Pic('11 top') });
+		q.open(1, 1, 0);
+		q.add(0xffffffff, { i: 1, y: 540, pic: new Pic('9 bottom') });
+		q.add(0, { i: 1, y: 540, pic: new Pic('11 bottom') });
 		flush();
-		expect(shown.map(([id]) => id)).toEqual([0xfffffffe, 0xffffffff, 0]);
+		q.add(1, { i: 0, y: 0, pic: new Pic('12 top') });
+		q.open(0xfffffffe, 1, 0);
+		q.add(0xfffffffe, { i: 1, y: 540, pic: old });
+		flush();
+		expect(shown).toEqual([
+			[0xffffffff, ['9 top', '9 bottom']],
+			[0, ['11 top', '11 bottom']],
+			[1, ['12 top']],
+			[0xfffffffe, []],
+		]);
+		expect(old.closed).toBe(true);
 	});
 
 	test('a frame is presented once every stripe decoded, in arrival order', () => {
