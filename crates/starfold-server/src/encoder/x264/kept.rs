@@ -58,7 +58,7 @@ fn block_hash(p: &FrameView<'_>, x: usize, y: usize) -> u64 {
     let h = (p.height as usize - y).min(16);
     let mix = |h: u64, v: u64| (h ^ v).wrapping_mul(0x9e37_79b1_85eb_ca87).rotate_left(29);
     let mut lanes = [0xcbf2_9ce4_8422_2325, 0x811c_9dc5_9e37_79b1];
-    for row in p.y[y * p.stride_y..].chunks(p.stride_y).take(h).step_by(2) {
+    for row in p.y[y * p.stride_y..].chunks(p.stride_y).take(h).step_by(4) {
         let mut edge = [0; 16];
         let row = match row[x..].first_chunk::<16>() {
             Some(row) if w == 16 => row,
