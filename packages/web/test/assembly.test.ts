@@ -73,10 +73,14 @@ describe('keyframe requests', () => {
 		k.ask();
 		await sleep(150);
 		expect(sent).toBe(4);
+		k.reset();
+		k.ask();
+		await sleep(150);
+		expect(sent).toBe(8);
 		k.shown();
 		k.ask();
 		await sleep(5);
-		expect(sent).toBe(5);
+		expect(sent).toBe(9);
 	});
 
 	test('none goes out once the keyframe came', async () => {

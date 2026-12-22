@@ -148,6 +148,13 @@ export class KeyRequests {
 		this.late = 0;
 	}
 
+	/** A new stream: nothing asked for before counts. */
+	reset() {
+		this.done();
+		this.late = 0;
+		this.last = -Infinity;
+	}
+
 	/** The keyframe came, or none is needed any more. */
 	done() {
 		clearTimeout(this.timer);

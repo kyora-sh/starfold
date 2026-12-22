@@ -510,7 +510,7 @@ function closeDecoders() {
 }
 
 function resetDecoder() {
-	keyframes.done();
+	keyframes.reset();
 	frames.reset();
 	closeDecoders();
 }
