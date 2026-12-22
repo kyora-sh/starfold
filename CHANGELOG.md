@@ -16,6 +16,7 @@
 - The combined x264 build is now labelled GPL-3.0-or-later. x264 stays GPL-2.0-or-later. starfold's source and default build stay MIT
 - Releases now attach libaom, its patches and the locked Rust crates, adding about 35 MB per release
 - The x264 builds use less CPU when little of the screen changes. On a 4 vCPU Linux VM, typing and small windows took 19 to 39 % less encode time and CPU. Scrolling, video and games were unchanged within the noise
+- The x264 builds do less work for the parts of the screen that stay still, with the same stream byte for byte: in our 1080p recordings 41 % fewer instructions in the encoder while typing, 29 % on text, 16 % while dragging a window, about the same on full-screen scrolling and games
 - Linux x264 builds move from x264 r3108 to r3222 and no longer need `libx264-164`
 - `--scroll-hints` (off by default) tells libaom how far text has scrolled, so scrolling a page in AV1 takes fewer bytes: 16 to 39 % fewer in our recordings
 - With seven upstream libaom commits backported as patches, libaom codes AV1 key pictures (the first picture for a new viewer or after a resize or reconnect) 1.3 to 1.8 times sooner at 1080p with two threads. How ordinary pictures are coded is unchanged; with one thread whole streams stay byte-identical, with more a key picture differs by under 3 % in size

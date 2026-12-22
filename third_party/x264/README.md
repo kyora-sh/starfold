@@ -24,6 +24,8 @@ Its SHA-512 matches the pin in `vcpkg-port/portfile.cmake`. Patch headers give a
 | 0007 | Avoid reading another thread's slice table entries on the first row of a slice. |
 | 0008 | Mark each modified source file with the changes and their dates. |
 | 0009 | Use optional vertical scroll hints in the motion search. |
+| 0010 | Reuse the low-resolution analysis of macroblocks whose input and neighbours are unchanged. |
+| 0011 | Copy and count runs of constant macroblocks at once. |
 
 ## Build
 

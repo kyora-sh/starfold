@@ -33,6 +33,8 @@ vcpkg_from_gitlab(
         0007-Respect-thread-slice-boundaries-when-skipping-constant-macroblocks.patch
         0008-Mark-the-files-modified-by-starfold.patch
         0009-Use-vertical-scroll-hints-in-the-motion-search.patch
+        0010-Reuse-the-low-resolution-analysis-of-unchanged-macro.patch
+        0011-Skip-runs-of-constant-macroblocks-at-once.patch
 )
 
 function(mark_modified path)
