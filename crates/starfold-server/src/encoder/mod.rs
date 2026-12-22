@@ -7,6 +7,8 @@ mod aom;
 pub use aom::{set_stored_screens, threads as aom_threads};
 #[cfg(any(feature = "libaom", x264_scroll_hints))]
 pub use scroll::set_scroll_hints;
+#[cfg(x264_kept_refs)]
+pub use x264::set_x264_stored_screens;
 #[cfg_attr(
     not(any(feature = "libaom", feature = "svt-av1", target_os = "linux", windows)),
     allow(dead_code)
