@@ -220,11 +220,9 @@ mod tests {
     const W: usize = 1280;
     const H: usize = 768;
 
-    /// Codes a picture that shows screen `top` above row `split` and `bottom` below it;
-    /// whether a kept one was offered.
-    fn show(kept: &mut Kept, ms: i64, top: u8, split: usize, bottom: u8) -> bool {
-        let mut y = vec![top; W * H];
-        y[split * W..].fill(bottom);
+    /// Codes a picture with this ink at each block; whether a kept one was offered.
+    fn show(kept: &mut Kept, ms: i64, ink: impl Fn(usize, usize) -> u8) -> bool {
+        let y: Vec<u8> = (0..W * H).map(|i| ink(i % W / 16, i / W / 16)).collect();
         let uv = vec![128; W * H / 4];
         let view = FrameView {
             width: W as u32,
@@ -244,31 +242,30 @@ mod tests {
     #[test]
     fn a_screen_passed_quickly_takes_no_other_ones_place() {
         let mut kept = Kept::default();
-        let mut show = |ms, top, split, bottom| show(&mut kept, ms, top, split, bottom);
-        assert!(!show(0, 10, H, 10));
-        assert!(!show(300, 20, H, 20));
-        assert!(show(600, 10, H, 10));
+        assert!(!show(&mut kept, 0, |_, _| 10));
+        assert!(!show(&mut kept, 300, |_, _| 20));
+        assert!(show(&mut kept, 600, |_, _| 10));
         // the third screen arrives in two halves, too soon to be a switch
-        show(650, 30, H / 2, 10);
-        show(700, 30, H, 30);
-        assert!(!show(1000, 40, H, 40));
-        assert!(show(1300, 10, H, 10), "the first screen is gone");
+        show(&mut kept, 650, |_, y| if y < 24 { 30 } else { 10 });
+        show(&mut kept, 700, |_, _| 30);
+        assert!(!show(&mut kept, 1000, |_, _| 40));
+        assert!(show(&mut kept, 1300, |_, _| 10), "the first screen is gone");
     }
 
     #[test]
     fn a_screen_used_since_replaces_its_older_version() {
         let mut kept = Kept::default();
-        let mut show = |ms, top, split, bottom| show(&mut kept, ms, top, split, bottom);
-        show(0, 10, H, 10);
-        show(300, 20, H, 20);
-        show(600, 30, H, 30);
-        assert!(show(900, 10, H, 10));
-        // a quarter of the first screen changes, a little at a time
-        for i in 1..=16 {
-            show(900 + 300 * i, 11, H / 64 * i as usize, 10);
+        show(&mut kept, 0, |_, _| 10);
+        show(&mut kept, 300, |_, _| 20);
+        show(&mut kept, 600, |_, _| 30);
+        assert!(show(&mut kept, 900, |_, _| 20));
+        // 40 % of the second screen changes, 1 % at a time; the first one is the oldest kept
+        for i in 1..=40 {
+            let edited = |x, y| if x < 40 && y < i { 21 } else { 20 };
+            show(&mut kept, 900 + 100 * i as i64, edited);
         }
-        assert!(!show(6000, 40, H, 40));
-        assert!(show(6300, 20, H, 20), "the second screen is gone");
-        assert!(show(6600, 30, H, 30), "the third screen is gone");
+        assert!(!show(&mut kept, 6000, |_, _| 40));
+        assert!(show(&mut kept, 6300, |_, _| 10), "the first screen is gone");
+        assert!(show(&mut kept, 6600, |_, _| 30), "the third screen is gone");
     }
 }
