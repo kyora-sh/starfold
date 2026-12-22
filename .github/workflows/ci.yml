@@ -254,10 +254,10 @@ jobs:
           STARFOLD_TEST_SYSTEM_FUSE: '1'
         run: |
           cargo test --features x264 --locked
-          STARFOLD_X264_STREAMS="$RUNNER_TEMP/patched/streams" cargo test --features x264 --locked --lib x264_streams -- --ignored
+          MALLOC_PERTURB_=85 STARFOLD_X264_STREAMS="$RUNNER_TEMP/patched/streams" cargo test --features x264 --locked --lib x264_streams -- --ignored
           env -u STARFOLD_X264_LIB cargo test --manifest-path crates/starfold-server/Cargo.toml --locked --no-default-features --features x264
           export STARFOLD_X264_LIB="$STOCK_X264_LIB"
-          STARFOLD_X264_STREAMS="$RUNNER_TEMP/stock/streams" cargo test --manifest-path crates/starfold-server/Cargo.toml \
+          MALLOC_PERTURB_=85 STARFOLD_X264_STREAMS="$RUNNER_TEMP/stock/streams" cargo test --manifest-path crates/starfold-server/Cargo.toml \
             --locked --no-default-features --features x264 --lib x264_streams -- --ignored
       - name: Compare x264 streams
         run: .github/scripts/compare-x264.sh "$RUNNER_TEMP/patched" "$RUNNER_TEMP/stock"

@@ -15,6 +15,11 @@ const CAUSES: [&str; 6] = [
     "nomap",
 ];
 
+// blocks a fade leaves alone, so that still ones sit in a weighted picture.
+fn held(x: usize, y: usize) -> bool {
+    x % 5 == 1 && y.is_multiple_of(3)
+}
+
 // draw one frame and return its changed rectangle in pixels.
 fn step(scene: &str, p: &mut Picture, f: usize) -> (usize, usize, usize, usize) {
     let (w, h) = (p.w, p.h);
@@ -62,12 +67,24 @@ fn step(scene: &str, p: &mut Picture, f: usize) -> (usize, usize, usize, usize) 
             p.video(f);
             (0, 0, w, h)
         }
+        "fade" if f % 10 > 3 => {
+            // weighted prediction needs the brightness to move; `held` blocks stay as they are.
+            for (i, luma) in p.y.iter_mut().enumerate() {
+                if !held(i % w / 16, i / w / 16) {
+                    *luma = match f % 10 {
+                        4..7 => luma.saturating_add(12),
+                        _ => luma.saturating_sub(12),
+                    };
+                }
+            }
+            (0, 0, w, h)
+        }
         "reference" if f % 4 == 1 => {
             p.texture(f as u32, 0, 0, w, h, f);
             (0, 0, w, h)
         }
         "quantizer" if f % 6 > 2 => (0, 0, 0, 0),
-        cause if CAUSES.contains(&cause) => {
+        cause if cause == "fade" || CAUSES.contains(&cause) => {
             // one macroblock, at another row and column each time, next to still ones.
             let (x, y) = (f * 7 % w.div_ceil(16) * 16, f * 7 % h.div_ceil(16) * 16);
             let (x1, y1) = ((x + 16).min(w), (y + 16).min(h));
@@ -107,6 +124,11 @@ fn stream(cfg: &EncoderConfig, scene: &str) -> Vec<u8> {
                 for row in y0 / 16..y1.div_ceil(16) {
                     map[row * stride + x0 / 16..row * stride + x1.div_ceil(16)].fill(0);
                 }
+            }
+        }
+        if scene == "fade" && f < FRAMES && f % 10 > 3 {
+            for (i, still) in map.iter_mut().enumerate() {
+                *still = held(i % stride, i / stride) as u8;
             }
         }
         let force_keyframe = mixed && f == 35 || scene == "key" && matches!(f % 9, 4 | 5);
@@ -249,6 +271,63 @@ fn intra_costs(case: &str) -> Vec<u8> {
     bits
 }
 
+// a fade with weighted prediction and without deblocking or CABAC, where still blocks are copied
+// before their analysis unless pictures can be weighted. No preset combines these.
+fn weighted() -> Vec<u8> {
+    const W: usize = 320;
+    const H: usize = 192;
+    let mut p = Picture::new(W, H);
+    p.texture(3, 0, 0, W, H, 0);
+    let mut bits = Vec::new();
+    unsafe {
+        let mut param: ffi::x264_param_t = std::mem::zeroed();
+        let preset = ffi::x264_param_default_preset(
+            &mut param,
+            c"ultrafast".as_ptr(),
+            c"zerolatency".as_ptr(),
+        );
+        assert_eq!(preset, 0);
+        param.i_width = W as i32;
+        param.i_height = H as i32;
+        param.i_csp = ffi::X264_CSP_I420 as i32;
+        param.i_threads = 1;
+        param.b_vfr_input = 0;
+        param.analyse.b_mb_info = 1;
+        param.analyse.i_weighted_pred = ffi::X264_WEIGHTP_SIMPLE as i32;
+        param.i_log_level = ffi::X264_LOG_ERROR as i32;
+        let enc = ffi::x264_encoder_open(&mut param);
+        assert!(!enc.is_null());
+        for f in 0..20 {
+            step("fade", &mut p, f);
+            let fading = f % 10 > 3;
+            let mut map: Vec<u8> = (0..W * H / 256)
+                .map(|i| (fading && held(i % (W / 16), i / (W / 16))) as u8)
+                .collect();
+            let mut pic: ffi::x264_picture_t = std::mem::zeroed();
+            ffi::x264_picture_init(&mut pic);
+            pic.i_pts = f as i64;
+            pic.img.i_csp = ffi::X264_CSP_I420 as i32;
+            pic.img.i_plane = 3;
+            pic.img.plane[0] = p.y.as_mut_ptr();
+            pic.img.plane[1] = p.u.as_mut_ptr();
+            pic.img.plane[2] = p.v.as_mut_ptr();
+            pic.img.i_stride[0] = W as i32;
+            pic.img.i_stride[1] = W as i32 / 2;
+            pic.img.i_stride[2] = W as i32 / 2;
+            pic.prop.mb_info = map.as_mut_ptr();
+            let mut nals = ptr::null_mut();
+            let mut n = 0;
+            let mut out: ffi::x264_picture_t = std::mem::zeroed();
+            let size = ffi::x264_encoder_encode(enc, &mut nals, &mut n, &mut pic, &mut out);
+            assert!(size > 0);
+            let data = (*nals).p_payload;
+            bits.extend_from_slice(std::slice::from_raw_parts(data, size as usize));
+        }
+        ffi::x264_encoder_close(enc);
+    }
+    bits
+}
+
 // sliced threads with vbv can give different streams even on two runs of stock x264.
 #[test]
 #[ignore]
@@ -285,6 +364,30 @@ fn x264_streams() {
             }
         }
     }
+    // with deblocking, stock x264 reads edge strengths it never set, so its streams depend on what
+    // new memory holds. glibc can fill it; with sliced threads two runs differ even then.
+    let presets: &[&str] = if cfg!(target_os = "linux") {
+        let fill = std::env::var("MALLOC_PERTURB_").unwrap_or_default();
+        assert!(!fill.is_empty() && fill != "0", "set MALLOC_PERTURB_=85");
+        &["veryfast", "medium"]
+    } else {
+        &[]
+    };
+    for preset in presets {
+        for scene in ["text", "smallwin", "scroll", "video", "corner", "fade"]
+            .into_iter()
+            .chain(CAUSES)
+        {
+            let mut cfg = config(Backend::X264, 864, 480, 0);
+            cfg.fps = 60;
+            cfg.preset = preset.to_string();
+            let name = format!("864x480-{scene}-{preset}.h264");
+            let bits = stream(&cfg, scene);
+            assert!(!bits.is_empty(), "{name} is empty");
+            std::fs::write(out.join(name), bits).unwrap();
+        }
+    }
+    std::fs::write(out.join("320x192-weighted.h264"), weighted()).unwrap();
     for case in ["capped", "subme", "lookahead"] {
         std::fs::write(out.join(format!("176x48-{case}.h264")), intra_costs(case)).unwrap();
     }
