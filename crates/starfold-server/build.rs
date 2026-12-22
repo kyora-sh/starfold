@@ -132,7 +132,7 @@ fn unix_libs(target: &str) -> X264 {
     let libs: &[&str] = if target == "macos" {
         &["opus"]
     } else {
-        &["libyuv", "opus", "libpulse-simple"]
+        &["libyuv", "opus", "libpulse"]
     };
     let others: Vec<_> = libs
         .iter()
