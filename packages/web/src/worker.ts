@@ -58,7 +58,8 @@ declare const self: DedicatedWorkerGlobalScope & {
 	starfoldDav1d?: Dav1dBundle;
 };
 
-const query = new URLSearchParams(self.location.search);
+/** The page's query, handed on in the fragment: the worker's own query names its version. */
+const query = new URLSearchParams(self.location.hash.slice(1));
 const noDraw = query.has('nodraw');
 /** Test hook: act as a browser with no hardware WebCodecs decoder and no WebCodecs AV1. */
 const noHardware = query.has('nohwdecode');

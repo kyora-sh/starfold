@@ -5,7 +5,7 @@ use crate::hub::{Client, Hub, Out, Phase, Proto};
 use crate::input::InputEvent;
 use crate::negotiate::ClientMsg;
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
-use axum::extract::State;
+use axum::extract::{RawQuery, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
@@ -1119,11 +1119,23 @@ pub fn remove_unix(file: &SocketFile) {
     }
 }
 
+macro_rules! embedded {
+    ($dir:literal, $name:literal) => {
+        Bytes::from_static(include_bytes!(concat!(env!("OUT_DIR"), $dir, $name)))
+    };
+}
+
 /// The web client's page, plain and gzipped.
 #[derive(Clone, Default)]
 pub struct Page {
     plain: Bytes,
     gzip: Bytes,
+}
+
+/// The start of the hash of a script's content, which index.html names it with.
+fn version(body: &[u8]) -> String {
+    let hash = ring::digest::digest(&ring::digest::SHA256, body);
+    crate::quic::hex(&hash.as_ref()[..8])
 }
 
 /// The web client's page, titled `title` (--title): the browser tab, and the name of
@@ -1140,8 +1152,12 @@ pub fn index_html(title: &str) -> Page {
             c => escaped.push(c),
         }
     }
-    let html =
-        include_str!(concat!(env!("OUT_DIR"), "/web/index.html")).replace("{{title}}", &escaped);
+    let client = format!("client.js?v={}", version(&embedded!("/web/", "client.js")));
+    let worker = format!("worker.js?v={}", version(&embedded!("/web/", "worker.js")));
+    let html = include_str!(concat!(env!("OUT_DIR"), "/web/index.html"))
+        .replace("{{client.js}}", &client)
+        .replace("{{worker.js}}", &worker)
+        .replace("{{title}}", &escaped);
     let mut gzip = Vec::new();
     let mut zip = flate2::read::GzEncoder::new(html.as_bytes(), flate2::Compression::best());
     std::io::Read::read_to_end(&mut zip, &mut gzip).expect("compress the page");
@@ -1236,24 +1252,31 @@ async fn index(State(s): State<AppState>, headers: HeaderMap) -> Response {
     page_file(&headers, "text/html; charset=utf-8", plain, Some(gzip))
 }
 
-macro_rules! embedded {
-    ($dir:literal, $name:literal) => {
-        Bytes::from_static(include_bytes!(concat!(env!("OUT_DIR"), $dir, $name)))
-    };
-}
-
 /// The font, which is compressed as it is.
 async fn font(headers: HeaderMap) -> Response {
     let body = embedded!("/web/", "inter.woff2");
     page_file(&headers, "font/woff2", body, None)
 }
 
+/// One of the page's scripts. Under the name with the hash of this very content the browser keeps
+/// it and never asks again. `private`, as a shared cache may ignore the query.
+fn script(query: Option<&str>, headers: &HeaderMap, plain: Bytes, gzip: Bytes) -> Response {
+    let named = format!("v={}", version(&plain));
+    let named = query.is_some_and(|q| q.split('&').any(|p| p == named));
+    let mut res = page_file(headers, "text/javascript", plain, Some(gzip));
+    if named {
+        let keep = HeaderValue::from_static("private, max-age=31536000, immutable");
+        res.headers_mut().insert(header::CACHE_CONTROL, keep);
+    }
+    res
+}
+
 /// Scripts bundled from packages/web/src by build.rs.
 macro_rules! bundled {
     ($name:literal) => {
-        get(|headers: HeaderMap| async move {
-            let gzip = Some(embedded!("/gzip/", $name));
-            page_file(&headers, "text/javascript", embedded!("/web/", $name), gzip)
+        get(|RawQuery(query): RawQuery, headers: HeaderMap| async move {
+            let (plain, gzip) = (embedded!("/web/", $name), embedded!("/gzip/", $name));
+            script(query.as_deref(), &headers, plain, gzip)
         })
     };
 }
@@ -4897,6 +4920,66 @@ mod tests {
             let (_, head, _) = page(port, path, takes).await;
             assert_eq!(value(&head, "content-encoding"), "none", "{path}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_script_is_kept_for_good_only_under_the_hash_of_its_content() {
+        let mut state = app(&Hub::new(), false, None);
+        state.index = index_html("{{client.js}}");
+        let port = serve(state).await;
+        let (_, head, html) = page(port, "/", "").await;
+        let html = String::from_utf8(html).unwrap();
+        assert!(html.contains("<title>{{client.js}}</title>"));
+        assert_eq!(value(&head, "cache-control"), "no-cache");
+        let cache = |head: &str| value(head, "cache-control");
+        let keep = "private, max-age=31536000, immutable";
+        let mut names = Vec::new();
+        for file in ["client.js", "worker.js"] {
+            let (_, _, plain) = page(port, &format!("/{file}"), "").await;
+            let v = version(&plain);
+            let name = format!("{file}?v={v}");
+            for query in [format!("v={v}"), format!("a=b&v={v}"), format!("v={v}&a")] {
+                let path = format!("/{file}?{query}");
+                let (status, head, body) = page(port, &path, "").await;
+                assert_eq!((status, cache(&head).as_str()), (200, keep), "{path}");
+                assert!(body == plain, "{path}");
+                let have = format!("If-None-Match: {}\r\n", value(&head, "etag"));
+                let (status, head, _) = page(port, &path, &have).await;
+                assert_eq!((status, cache(&head).as_str()), (304, keep), "{path}");
+                let takes = "Accept-Encoding: gzip\r\n";
+                let (_, head, _) = page(port, &path, takes).await;
+                assert_eq!(cache(&head), keep, "{path}");
+                assert_eq!(value(&head, "content-encoding"), "gzip", "{path}");
+                assert_eq!(value(&head, "vary"), "accept-encoding", "{path}");
+            }
+            // Another build's name, a query that a proxy has cut or changed, or none.
+            for query in [
+                "?v=0123456789abcdef".to_string(),
+                "?v=".into(),
+                "?".into(),
+                String::new(),
+                format!("?v={}", &v[..15]),
+                format!("?v={v}0"),
+                format!("?V={v}"),
+                format!("?v%3D{v}"),
+                format!("?x=v={v}"),
+            ] {
+                let path = format!("/{file}{query}");
+                let (status, head, body) = page(port, &path, "").await;
+                assert_eq!((status, cache(&head).as_str()), (200, "no-cache"), "{path}");
+                assert!(body == plain, "{path}");
+            }
+            names.push(name);
+        }
+        let (client, worker) = (&names[0], &names[1]);
+        let link = format!("<link id=\"worker\" rel=\"prefetch\" href=\"{worker}\" />");
+        assert!(html.contains(&link), "{link}");
+        let tag = format!("<script src=\"{client}\"></script>");
+        assert!(html.contains(&tag), "{tag}");
+        // Each name fits its own file only.
+        let other = names[0].replace("client.js", "worker.js");
+        let (_, swapped, _) = page(port, &format!("/{other}"), "").await;
+        assert_eq!(cache(&swapped), "no-cache");
     }
 
     #[test]
