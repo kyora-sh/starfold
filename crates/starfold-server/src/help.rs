@@ -55,10 +55,12 @@ Server:
                                 there, each frame on a stream of its own,
                                 encrypted with a self-signed certificate it
                                 pins. Default: the UDP port with --addr and
-                                the TCP port's number, none without a TCP
-                                listener; HOST:PORT moves it, false turns it
-                                off. A port that can't be had leaves the
-                                media on the WebSocket
+                                the TCP port's number, for localhost also on
+                                [::1] beside 0.0.0.0 or 127.0.0.1 and on
+                                127.0.0.1 beside ::1, none without a TCP
+                                listener; HOST:PORT moves it to that address
+                                alone, false turns it off. A port that can't
+                                be had leaves the media on the WebSocket
   --title                       the page's title (default: starfold)
   --favicon                     the page's icon: an .ico, .png, .gif, .webp or .svg
                                 file (default: starfold's own)

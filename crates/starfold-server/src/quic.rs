@@ -3,10 +3,15 @@
 //! frames behind it.
 //!
 //! The listener is on by default, on the UDP port with the TCP listener's address and
-//! number; `--listen-quic HOST:PORT` moves it and `--listen-quic=false` turns it off. A
-//! server without a TCP listener (`--listen-tcp=false`) has none unless `--listen-quic`
-//! names an address. A UDP port that can't be had leaves one log line and the media on the
-//! WebSocket.
+//! number, and on the same port of the other loopback address (`[::1]` beside `0.0.0.0` or
+//! `127.0.0.1`, `127.0.0.1` beside `[::1]`): for a page on localhost a browser falls back
+//! from one loopback address to the other for TCP, but tries only one for QUIC, `::1` in
+//! Chrome and `127.0.0.1` in Firefox. Both share the certificate and the tokens.
+//! `--listen-quic HOST:PORT` moves the listener to that address alone and
+//! `--listen-quic=false` turns it off. A server without a TCP listener
+//! (`--listen-tcp=false`) has none unless `--listen-quic` names an address. A UDP port that
+//! can't be had leaves one log line and the media on the WebSocket; if only the other
+//! loopback address can't be had (no IPv6), one log line says so.
 //!
 //! Before a viewer's valid token the endpoint sends only what QUIC itself must: a Retry to
 //! a first Initial (every address is validated, so a spoofed source gets one packet
@@ -66,7 +71,7 @@ use bytes::Bytes;
 use parking_lot::Mutex;
 use quinn::VarInt;
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::{mpsc, oneshot};
@@ -94,6 +99,8 @@ pub struct Quic {
     port: u16,
     tokens: Tokens,
     endpoint: quinn::Endpoint,
+    /// The same port of the other loopback address.
+    other: Option<quinn::Endpoint>,
     cert: Mutex<Cert>,
 }
 
@@ -169,15 +176,36 @@ fn hex(b: &[u8]) -> String {
 
 impl Quic {
     /// Listens on `at` (UDP) with a new certificate.
+    #[cfg(test)]
     pub fn bind(at: SocketAddr) -> io::Result<Arc<Self>> {
+        Self::bind_with(at, None)
+    }
+
+    /// Listens on `at` (UDP) with a new certificate, and on the same port of `other` with
+    /// the same one, or says in one line why not there.
+    fn bind_with(at: SocketAddr, other: Option<IpAddr>) -> io::Result<Arc<Self>> {
         let (config, cert) = make(SystemTime::now())?;
-        let endpoint = quinn::Endpoint::server(config, at)?;
+        let endpoint = quinn::Endpoint::server(config.clone(), at)?;
+        let port = endpoint.local_addr()?.port();
+        let other = other.and_then(|ip| {
+            let o = SocketAddr::new(ip, port);
+            quinn::Endpoint::server(config, o)
+                .inspect_err(|e| {
+                    log::info!("media on quic: not on udp {o} as well: {e}; a page opened as localhost may keep its video and audio on the WebSocket");
+                })
+                .ok()
+        });
         Ok(Arc::new(Quic {
-            port: endpoint.local_addr()?.port(),
+            port,
             tokens: Tokens::default(),
             endpoint,
+            other,
             cert: Mutex::new(cert),
         }))
+    }
+
+    fn endpoints(&self) -> impl Iterator<Item = &quinn::Endpoint> {
+        std::iter::once(&self.endpoint).chain(&self.other)
     }
 
     /// A new token for `c`, replacing one it was given before, and the offer that carries it.
@@ -191,7 +219,9 @@ impl Quic {
             if now.duration_since(cert.made).unwrap_or_default() >= ROLL {
                 match make(now) {
                     Ok((config, new)) => {
-                        self.endpoint.set_server_config(Some(config));
+                        for e in self.endpoints() {
+                            e.set_server_config(Some(config.clone()));
+                        }
                         *cert = new;
                     }
                     Err(e) => log::warn!("media on quic: a new certificate: {e}"),
@@ -227,25 +257,41 @@ impl Place {
     }
 }
 
+/// The loopback address of the other family, for a TCP listener at `tcp` that a page on
+/// localhost reaches through one family only. `[::]` is left alone: by default Linux and
+/// macOS make it both families, for TCP and UDP alike.
+fn other_loopback(tcp: IpAddr) -> Option<IpAddr> {
+    match tcp {
+        IpAddr::V4(Ipv4Addr::UNSPECIFIED | Ipv4Addr::LOCALHOST) => Some(Ipv6Addr::LOCALHOST.into()),
+        IpAddr::V6(Ipv6Addr::LOCALHOST) => Some(Ipv4Addr::LOCALHOST.into()),
+        _ => None,
+    }
+}
+
 /// Binds the listener at `place` (`tcp` is where the TCP listener is) and serves it, or
 /// says in one line why there is none.
 pub async fn start(place: Place, tcp: Option<SocketAddr>, hub: &Arc<Hub>) -> Option<Arc<Quic>> {
-    let (at, named) = match (place, tcp) {
+    let (at, other, named) = match (place, tcp) {
         (Place::Off, _) | (Place::BesideTcp, None) => return None,
-        (Place::BesideTcp, Some(tcp)) => (Ok(tcp), tcp.to_string()),
+        (Place::BesideTcp, Some(tcp)) => (Ok(tcp), other_loopback(tcp.ip()), tcp.to_string()),
         (Place::At(at), _) => {
             let addr = match tokio::net::lookup_host(at.as_str()).await {
                 Ok(mut a) => a.next().ok_or_else(|| io::Error::other("no address")),
                 Err(e) => Err(e),
             };
-            (addr, at)
+            (addr, None, at)
         }
     };
-    match at.and_then(Quic::bind) {
+    match at.and_then(|at| Quic::bind_with(at, other)) {
         Ok(q) => {
+            let on: Vec<String> = q
+                .endpoints()
+                .filter_map(|e| e.local_addr().ok())
+                .map(|a| a.to_string())
+                .collect();
             log::info!(
                 "media on quic, udp {}: viewers that ask get their video and audio there",
-                q.endpoint.local_addr().map_or(named, |a| a.to_string())
+                on.join(" and ")
             );
             tokio::spawn(serve(q.clone(), hub.clone()));
             Some(q)
@@ -259,7 +305,16 @@ pub async fn start(place: Place, tcp: Option<SocketAddr>, hub: &Arc<Hub>) -> Opt
 
 /// Accepts media connections for as long as the server runs.
 pub async fn serve(q: Arc<Quic>, hub: Arc<Hub>) {
-    while let Some(incoming) = q.endpoint.accept().await {
+    let other = async {
+        if let Some(e) = &q.other {
+            accept(e, &q, &hub).await;
+        }
+    };
+    tokio::join!(accept(&q.endpoint, &q, &hub), other);
+}
+
+async fn accept(on: &quinn::Endpoint, q: &Arc<Quic>, hub: &Arc<Hub>) {
+    while let Some(incoming) = on.accept().await {
         if !incoming.remote_address_validated() {
             let _ = incoming.retry();
             continue;
@@ -714,10 +769,38 @@ pub mod receiver {
         rx: mpsc::UnboundedReceiver<Result<Bytes, quinn::ReadError>>,
     }
 
-    /// A connection to `port` with ALPN `alpn`, pinning `cert`, on which the server may
-    /// open up to `streams` streams at once.
+    /// `port` on 127.0.0.1.
+    pub fn v4(port: u16) -> SocketAddr {
+        (Ipv4Addr::LOCALHOST, port).into()
+    }
+
+    /// `port` on ::1.
+    pub fn v6(port: u16) -> SocketAddr {
+        (Ipv6Addr::LOCALHOST, port).into()
+    }
+
+    /// Whether this machine has ::1.
+    pub fn has_v6() -> bool {
+        std::net::UdpSocket::bind(v6(0)).is_ok()
+    }
+
+    /// A TCP listener at `ip` and the default QUIC listener beside it, on a port that was
+    /// free on both loopback addresses.
+    pub async fn beside(ip: &str, hub: &Arc<Hub>) -> (tokio::net::TcpListener, Arc<Quic>) {
+        for _ in 0..50 {
+            let tcp = tokio::net::TcpListener::bind((ip, 0)).await.unwrap();
+            let q = start(Place::BesideTcp, tcp.local_addr().ok(), hub).await;
+            if let Some(q) = q.filter(|q| q.other.is_some() == has_v6()) {
+                return (tcp, q);
+            }
+        }
+        panic!("no port free on both loopback addresses beside {ip}");
+    }
+
+    /// A connection to `at` with ALPN `alpn`, pinning `cert`, on which the server may open
+    /// up to `streams` streams at once.
     pub async fn dial(
-        port: u16,
+        at: SocketAddr,
         cert: &str,
         alpn: &[u8],
         streams: u32,
@@ -740,25 +823,38 @@ pub mod receiver {
             .max_concurrent_uni_streams(VarInt::from_u32(streams))
             .stream_receive_window(VarInt::from_u32(1 << 20));
         config.transport_config(Arc::new(transport));
-        let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap())?;
+        let mut endpoint = quinn::Endpoint::client(match at {
+            SocketAddr::V4(_) => v4(0),
+            SocketAddr::V6(_) => v6(0),
+        })?;
         endpoint.set_default_client_config(config);
         let conn = endpoint
-            .connect(SocketAddr::from(([127, 0, 0, 1], port)), "localhost")
+            .connect(at, "localhost")
             .map_err(io::Error::other)?
             .await
             .map_err(io::Error::other)?;
         Ok((endpoint, conn))
     }
 
-    /// Connects to `port` pinning `cert`, lets the server open up to `streams` streams at
-    /// once, and sends `token`.
+    /// `connect_at` for `port` on 127.0.0.1.
     pub async fn connect(
         port: u16,
         cert: &str,
         token: &[u8],
         streams: u32,
     ) -> io::Result<Receiver> {
-        let (endpoint, conn) = dial(port, cert, ALPN, streams).await?;
+        connect_at(v4(port), cert, token, streams).await
+    }
+
+    /// Connects to `at` pinning `cert`, lets the server open up to `streams` streams at
+    /// once, and sends `token`.
+    pub async fn connect_at(
+        at: SocketAddr,
+        cert: &str,
+        token: &[u8],
+        streams: u32,
+    ) -> io::Result<Receiver> {
+        let (endpoint, conn) = dial(at, cert, ALPN, streams).await?;
         let mut s = conn.open_uni().await.map_err(io::Error::other)?;
         s.write_all(token).await.map_err(io::Error::other)?;
         s.finish().map_err(io::Error::other)?;
@@ -898,7 +994,8 @@ pub mod browser {
         req: Request<'_>,
         token: &[u8],
     ) -> io::Result<Browser> {
-        let (endpoint, conn) = super::receiver::dial(port, cert, H3, 100).await?;
+        let (endpoint, conn) =
+            super::receiver::dial(super::receiver::v4(port), cert, H3, 100).await?;
         let mut control = conn.open_uni().await.map_err(io::Error::other)?;
         let settings: &[u8] = match req.webtransport {
             true => &[0x33, 0x01, 0xab, 0x60, 0x37, 0x42, 0x01],
@@ -1172,6 +1269,100 @@ mod tests {
             .unwrap()
             .ip()
             .is_loopback());
+    }
+
+    async fn answers(q: &Quic, at: SocketAddr) -> bool {
+        let cert = q.cert.lock().sha256.clone();
+        let dial = receiver::dial(at, &cert, ALPN, 1);
+        matches!(
+            tokio::time::timeout(Duration::from_secs(2), dial).await,
+            Ok(Ok(_))
+        )
+    }
+
+    /// Without IPv6 the server starts all the same, on IPv4 alone.
+    #[tokio::test]
+    async fn by_default_both_loopback_addresses_answer_a_handshake() {
+        let hub = Hub::new();
+        for ip in ["127.0.0.1", "0.0.0.0", "::1"] {
+            if ip == "::1" && !receiver::has_v6() {
+                continue;
+            }
+            let (_tcp, q) = receiver::beside(ip, &hub).await;
+            assert!(answers(&q, receiver::v4(q.port)).await, "{ip}: 127.0.0.1");
+            assert_eq!(
+                answers(&q, receiver::v6(q.port)).await,
+                receiver::has_v6(),
+                "{ip}: ::1"
+            );
+        }
+    }
+
+    #[test]
+    fn only_a_loopback_or_any_ipv4_tcp_listener_gets_the_other_loopback_address() {
+        let other = |ip: &str| other_loopback(ip.parse().unwrap()).map(|a| a.to_string());
+        assert_eq!(other("0.0.0.0").as_deref(), Some("::1"));
+        assert_eq!(other("127.0.0.1").as_deref(), Some("::1"));
+        assert_eq!(other("::1").as_deref(), Some("127.0.0.1"));
+        for alone in ["::", "192.0.2.7", "127.0.0.2", "2001:db8::7"] {
+            assert_eq!(other(alone), None, "{alone}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_address_given_to_listen_quic_is_the_only_one() {
+        let hub = Hub::new();
+        let tcp = Some(receiver::v4(1));
+        let q = start(Place::At("127.0.0.1:0".into()), tcp, &hub)
+            .await
+            .unwrap();
+        assert!(q.other.is_none());
+        assert!(answers(&q, receiver::v4(q.port)).await);
+    }
+
+    #[tokio::test]
+    async fn the_other_loopback_address_taken_leaves_the_first_listening() {
+        if !receiver::has_v6() {
+            return;
+        }
+        let hub = Hub::new();
+        for _ in 0..50 {
+            let taken = std::net::UdpSocket::bind(receiver::v6(0)).unwrap();
+            let at = receiver::v4(taken.local_addr().unwrap().port());
+            if let Some(q) = start(Place::BesideTcp, Some(at), &hub).await {
+                assert!(q.other.is_none());
+                assert!(answers(&q, at).await);
+                return;
+            }
+        }
+        panic!("no port free on 127.0.0.1");
+    }
+
+    #[tokio::test]
+    async fn both_loopback_addresses_present_the_same_certificate_also_after_it_rolls_over() {
+        if !receiver::has_v6() {
+            return;
+        }
+        let hub = Hub::new();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let c = hub.add_client(tx);
+        let (_tcp, q) = receiver::beside("127.0.0.1", &hub).await;
+        let both = [receiver::v4(q.port), receiver::v6(q.port)];
+        for at in both {
+            assert!(answers(&q, at).await, "{at}: the first certificate");
+        }
+        let old = q.cert.lock().sha256.clone();
+        let offer = q.offer_at(&c, SystemTime::now() + ROLL);
+        let new = q.cert.lock().sha256.clone();
+        assert_ne!(new, old);
+        assert!(offer.contains(&new), "{offer}");
+        for at in both {
+            assert!(answers(&q, at).await, "{at}: the new certificate");
+            assert!(
+                receiver::dial(at, &old, ALPN, 1).await.is_err(),
+                "{at}: the old certificate"
+            );
+        }
     }
 
     #[tokio::test]

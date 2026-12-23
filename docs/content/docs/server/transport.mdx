@@ -32,10 +32,20 @@ by its SHA-256.
 
 The server listens for QUIC by default, on the UDP port with the TCP listener's address and
 number: UDP 6901 beside TCP 6901, loopback only for a server on loopback. Open that UDP port
-beside the TCP one to use it from another machine. `--listen-quic HOST:PORT` moves it,
-`--listen-quic=false` turns it off, and a server with `--listen-tcp=false` (a unix socket
-only) has none unless `--listen-quic` names an address. A UDP port that can't be had leaves
-one line in the log, and the server runs on with the media on the WebSocket.
+beside the TCP one to use it from another machine. `--listen-quic HOST:PORT` moves it to
+that address alone, `--listen-quic=false` turns it off, and a server with
+`--listen-tcp=false` (a unix socket only) has none unless `--listen-quic` names an address.
+A UDP port that can't be had leaves one line in the log, and the server runs on with the
+media on the WebSocket.
+
+For the page a browser falls back from one address of a host name to the other, but for QUIC
+it tries only one: for `localhost` that is `::1` in Chrome and `127.0.0.1` in Firefox. So by
+default the server also listens for QUIC on the same port of `[::1]` when `--addr` is
+`0.0.0.0` or `127.0.0.1`, and of `127.0.0.1` when it is `::1`; with any other `--addr` it
+adds none. Only the machine itself can reach these added addresses. On a machine without
+IPv6 there is no `::1`: Chrome then keeps the media of a page on `localhost` on the
+WebSocket, and `http://127.0.0.1:6901` gets QUIC. With a host name that has an IPv4 and an
+IPv6 address, use `--addr ::`, which on Linux listens on both, for the page and for QUIC.
 
 Behind a reverse proxy, an HTTP tunnel or a preview URL only the WebSocket reaches the
 server: a viewer's QUIC handshake gets no answer and its media stays on the WebSocket, where

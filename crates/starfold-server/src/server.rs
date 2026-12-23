@@ -3023,6 +3023,42 @@ mod tests {
             tasks.iter().for_each(|t| t.abort());
         }
 
+        /// The default listener has two sockets where the machine has IPv6: one viewer, one
+        /// token and one media connection across both.
+        #[tokio::test]
+        async fn a_quic_token_is_good_once_across_both_loopback_addresses() {
+            use crate::quic::receiver::{beside, connect_at, has_v6, v4, v6};
+            if !has_v6() {
+                return;
+            }
+            let (hub, _input) = wired();
+            let (l, q) = beside("127.0.0.1", &hub).await;
+            let port = l.local_addr().unwrap().port();
+            let mut state = app(&hub, false, None);
+            state.media_quic = Some(q);
+            let http = tokio::spawn(axum::serve(l, router(state)).into_future());
+            for (first, second) in [(v6(port), v4(port)), (v4(port), v6(port))] {
+                let mut ws = viewer(port).await;
+                let offer = quic_offer(&mut ws).await;
+                let cert = offer["cert"].as_str().unwrap();
+                let token = offer["token"].as_str().unwrap().as_bytes();
+                for at in [first, second] {
+                    refused(&connect_at(at, cert, &[b'0'; 64], 100).await.unwrap()).await;
+                }
+                assert_eq!(route_stats(&hub.clients.lock()[0])["media"], "ws");
+                let mut ok = connect_at(first, cert, token, 100).await.unwrap();
+                assert_eq!(text(&mut ws).await["on"], "quic");
+                for at in [second, first] {
+                    refused(&connect_at(at, cert, token, 100).await.unwrap()).await;
+                }
+                hub.clients.lock()[0].send_media(Bytes::from_static(&[0x05, 3]));
+                assert_eq!(ok.next().await.unwrap(), Bytes::from_static(&[0x05, 3]));
+                ws.close(None).await.unwrap();
+                gone(&hub).await;
+            }
+            http.abort();
+        }
+
         /// A WebSocket to `port` with `query` and `headers`, or the status it was refused with.
         async fn ws_with(
             port: u16,
