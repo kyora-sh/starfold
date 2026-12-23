@@ -927,7 +927,9 @@ AV1 with libaom).
 `--encoder auto` uses a hardware encoder that isn't experimental where it finds one (VideoToolbox on
 macOS). The VA-API, NVENC, Media Foundation and Intel Quick Sync (oneVPL, 64-bit Windows) encoders are
 experimental: start with `--experimental-hw-probes` and name one with `--encoder vaapi`, `nvenc`,
-`mediafoundation` or `qsv`; `/stats` shows what the probe found.
+`mediafoundation` or `qsv`; `/stats` shows what the probe found. VA-API and Quick Sync run in
+helper processes, so a driver that hangs or crashes costs that encoder and the stream goes on in
+software.
 
 **What's the license?** The code is MIT, and so is a default build (libaom); a build with x264
 is GPL-3.0-or-later. See [Licensing](#licensing).

@@ -36,8 +36,10 @@ mod nvenc;
 #[cfg(any(all(windows, target_arch = "x86_64"), all(test, target_os = "linux")))]
 #[cfg_attr(not(windows), allow(dead_code))]
 mod qsv;
-#[cfg(all(windows, target_arch = "x86_64"))]
-pub use qsv::{helper_main, HELPER_FLAG};
+#[cfg(any(target_os = "linux", all(windows, target_arch = "x86_64")))]
+mod remote;
+#[cfg(any(target_os = "linux", all(windows, target_arch = "x86_64")))]
+pub use remote::{helper::main as helper_main, HELPER_FLAG};
 #[cfg(any(feature = "libaom", x264_scroll_hints))]
 mod scroll;
 #[cfg(any(feature = "libaom", feature = "x264"))]
@@ -48,6 +50,9 @@ mod svt;
 mod tests;
 #[cfg(target_os = "linux")]
 mod vaapi;
+#[cfg(target_os = "linux")]
+#[doc(hidden)]
+pub use vaapi::render_nodes_in;
 #[cfg(target_os = "macos")]
 mod videotoolbox;
 #[cfg(feature = "libvpx")]
@@ -459,8 +464,11 @@ impl Backend {
         }
     }
 
-    /// Never run on real hardware: `--encoder auto` leaves it out, only a pinned
-    /// `--encoder` uses it.
+    /// Not proven enough on real hardware: `--encoder auto` leaves it out, only a pinned
+    /// `--encoder` uses it. VA-API has run on one AMD GPU (#55, #57) and two Intel ones (#65,
+    /// #70), one of which it made reset (#60). Quick Sync has run on an Intel GPU, but not
+    /// since its rate changes were fixed (#63). NVENC and Media Foundation have never run on a
+    /// device.
     pub fn experimental(self) -> bool {
         matches!(
             self,
@@ -594,9 +602,13 @@ pub struct EncoderConfig {
     pub preset: String,
 }
 
-/// The backends turned off for this process, and why, as they stand now: Quick Sync after
-/// a give-up, with the helpers that haven't exited yet.
+/// The backends turned off for this process, and why, as they stand now: VA-API or Quick
+/// Sync after a give-up, with the helpers that haven't exited yet.
 pub fn turned_off() -> Vec<(Backend, String)> {
+    #[cfg(target_os = "linux")]
+    if let Some(why) = vaapi::off() {
+        return vec![(Backend::Vaapi, why)];
+    }
     #[cfg(all(windows, target_arch = "x86_64"))]
     if let Some(why) = qsv::off() {
         return vec![(Backend::Qsv, why)];
