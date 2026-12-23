@@ -48,7 +48,7 @@ pub enum Device<'a> {
     /// A DXGI adapter.
     #[cfg(any(windows, test))]
     Luid(u64),
-    /// A render node's path.
+    /// A render node and its driver, as the probe named them.
     #[cfg_attr(windows, allow(dead_code))]
     Node(&'a str),
 }

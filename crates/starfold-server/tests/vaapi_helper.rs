@@ -14,6 +14,7 @@ fn main() {
 
 #[cfg(target_os = "linux")]
 mod linux {
+    use starfold::encoder::caps::{host_providers, Registry, PROBE_TIMEOUT};
     use starfold::encoder::isolate;
     use starfold::encoder::{
         self, AccessUnit, Backend, Codec, EncodeError, EncodeOptions, EncoderConfig, FrameView,
@@ -28,77 +29,128 @@ mod linux {
     const NODES: &str = "FAKE_VA_NODES";
     const SIZE: (u32, u32) = (320, 240);
 
-    /// `fault` is what goes wrong in the processes with `within` on their command line.
+    /// `fault` is what goes wrong in the processes with `within` on their command line, on the
+    /// first of `devices`.
     struct Case {
         name: &'static str,
         fault: &'static str,
         within: &'static str,
+        devices: &'static str,
         run: fn(),
     }
 
     const STREAM: &str = encoder::HELPER_FLAG;
-    const PREFLIGHT: &str = isolate::FLAG;
+    const PREFLIGHT: &str = isolate::SESSION;
+    const PROBE: &str = "--experimental-hw-probes";
+
+    const ONE: &str = "one";
+    const TWO: &str = "two";
 
     const CASES: &[Case] = &[
         Case {
             name: "streams",
             fault: "",
             within: STREAM,
+            devices: ONE,
             run: streams,
         },
         Case {
             name: "a_hang_costs_the_helper",
             fault: "hang@3",
             within: STREAM,
+            devices: ONE,
             run: a_hang_costs_the_helper,
         },
         Case {
             name: "an_abort_costs_the_helper",
             fault: "abort@3",
             within: STREAM,
+            devices: ONE,
             run: a_death_costs_the_helper,
         },
         Case {
             name: "a_crash_costs_the_helper",
             fault: "segv@3",
             within: STREAM,
+            devices: ONE,
             run: a_death_costs_the_helper,
         },
         Case {
             name: "a_hang_while_opening",
             fault: "init@0",
             within: STREAM,
+            devices: ONE,
             run: a_hang_while_opening,
         },
         Case {
             name: "a_hang_in_the_preflight",
             fault: "hang@1",
             within: PREFLIGHT,
+            devices: ONE,
             run: a_hang_in_the_preflight,
         },
         Case {
             name: "a_grey_picture_is_noticed",
             fault: "grey@4",
             within: PREFLIGHT,
+            devices: ONE,
             run: a_wrong_picture_is_noticed,
         },
         Case {
             name: "a_stale_picture_is_noticed",
             fault: "stale@6",
             within: PREFLIGHT,
+            devices: ONE,
             run: a_wrong_picture_is_noticed,
         },
         Case {
             name: "a_refused_rate_change_is_noticed",
             fault: "rate@3",
             within: PREFLIGHT,
+            devices: ONE,
             run: a_refused_rate_change_is_noticed,
+        },
+        Case {
+            name: "a_device_the_probe_refused_is_left_alone",
+            fault: "grey@4",
+            within: PROBE,
+            devices: TWO,
+            run: a_device_the_probe_refused_is_left_alone,
+        },
+        Case {
+            name: "another_driver_than_the_probes_is_refused",
+            fault: "other@0",
+            within: STREAM,
+            devices: ONE,
+            run: another_driver_than_the_probes_is_refused,
+        },
+        Case {
+            name: "nothing_opens_without_a_probe",
+            fault: "",
+            within: STREAM,
+            devices: ONE,
+            run: nothing_opens_without_a_probe,
         },
         Case {
             name: "a_program_without_helpers_has_no_vaapi",
             fault: "",
             within: STREAM,
+            devices: ONE,
             run: a_program_without_helpers_has_no_vaapi,
+        },
+        Case {
+            name: "another_driver_is_left_alone",
+            fault: "other@0",
+            within: PREFLIGHT,
+            devices: TWO,
+            run: another_driver_is_left_alone,
+        },
+        Case {
+            name: "the_first_good_device_is_used",
+            fault: "",
+            within: STREAM,
+            devices: TWO,
+            run: the_first_good_device_is_used,
         },
     ];
 
@@ -125,8 +177,15 @@ mod linux {
     /// Builds the fake and runs the cases the command line names, or all, at once.
     fn all(args: &[String]) {
         let dir = std::env::temp_dir().join(format!("starfold-fake-va-{}", std::process::id()));
-        std::fs::create_dir_all(dir.join("dri")).unwrap();
-        std::fs::write(dir.join("dri/renderD128"), "").unwrap();
+        for (d, nodes) in [
+            (ONE, &["renderD128"][..]),
+            (TWO, &["renderD128", "renderD129"]),
+        ] {
+            std::fs::create_dir_all(dir.join(d)).unwrap();
+            for n in nodes {
+                std::fs::write(dir.join(d).join(n), "").unwrap();
+            }
+        }
         let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fake_va/va.c");
         let lib = dir.join("libva.so.2");
         let cc = Command::new("cc")
@@ -145,7 +204,7 @@ mod linux {
             .iter()
             .filter(|c| wanted(c.name))
             .map(|c| {
-                let mut cmd = case(&dir, c.name, c.fault, c.within);
+                let mut cmd = case(&dir, c.name, c.fault, c.within, c.devices);
                 cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
                 (c.name, cmd.spawn().unwrap())
             })
@@ -169,17 +228,31 @@ mod linux {
         assert!(failed.is_empty(), "failed: {failed:?}");
     }
 
-    fn case(dir: &Path, name: &str, fault: &str, within: &str) -> Command {
+    fn case(dir: &Path, name: &str, fault: &str, within: &str, devices: &str) -> Command {
         let mut cmd = Command::new(std::env::current_exe().unwrap());
         cmd.args([CASE, name])
-            .env(NODES, dir.join("dri"))
+            .env(NODES, dir.join(devices))
             .env("LD_LIBRARY_PATH", dir)
             .env("FAKE_VA", fault)
-            .env("FAKE_VA_IN", within);
+            .env("FAKE_VA_IN", within)
+            .env("FAKE_VA_ON", "renderD128");
         cmd
     }
 
+    /// Probes as the server does when it starts; returns the devices that can stream.
+    fn probe() -> Vec<String> {
+        let vaapi = host_providers(true, true, true)
+            .into_iter()
+            .filter(|p| p.backend() == Backend::Vaapi)
+            .collect();
+        Registry::probe(vaapi, PROBE_TIMEOUT)
+            .eligible(Codec::H264)
+            .map(|c| c.device_id.clone())
+            .collect()
+    }
+
     fn open() -> Result<Box<dyn VideoEncoder>, EncodeError> {
+        probe();
         open_at(SIZE)
     }
 
@@ -345,6 +418,58 @@ mod linux {
         assert_no_driver_here();
     }
 
+    /// Opens a stream and checks that its helper has the device `node` open and no other one.
+    fn streams_from(node: &str) {
+        let mut enc = open_at(SIZE).unwrap();
+        assert_eq!(frame(enc.as_mut(), 1, true).unwrap().len(), 1);
+        let helper = children(std::process::id())[0];
+        let open: Vec<_> = std::fs::read_dir(format!("/proc/{helper}/fd"))
+            .unwrap()
+            .filter_map(|f| std::fs::read_link(f.unwrap().path()).ok())
+            .filter_map(|f| Some(f.file_name()?.to_str()?.to_string()))
+            .filter(|f| f.starts_with("renderD"))
+            .collect();
+        assert!(
+            !open.is_empty() && open.iter().all(|f| f == node),
+            "{open:?}"
+        );
+        assert_eq!(off(), None);
+    }
+
+    fn the_first_good_device_is_used() {
+        assert_eq!(probe().len(), 2);
+        streams_from("renderD128");
+    }
+
+    /// The first device shows garbage in the probe and none later.
+    fn a_device_the_probe_refused_is_left_alone() {
+        assert_eq!(probe().len(), 1);
+        streams_from("renderD129");
+    }
+
+    /// The first device passes the probe and has another driver after it.
+    fn another_driver_is_left_alone() {
+        assert_eq!(probe().len(), 2);
+        streams_from("renderD129");
+    }
+
+    /// The node belongs to another device by the time the stream opens. It isn't tried again.
+    fn another_driver_than_the_probes_is_refused() {
+        let why = open().err().unwrap().0;
+        assert!(why.contains("another driver now"), "{why}");
+        assert!(why.contains("(Another driver)"), "{why}");
+        let why = open_at((640, 480)).err().unwrap().0;
+        assert!(why.contains("still has the same driver"), "{why}");
+        assert_eq!(off(), None);
+        assert_no_driver_here();
+    }
+
+    fn nothing_opens_without_a_probe() {
+        let why = open_at(SIZE).err().unwrap().0;
+        assert!(why.contains("no device passed the VA-API probe"), "{why}");
+        assert_no_driver_here();
+    }
+
     /// An executable that can't be its own helper never calls the driver itself.
     fn a_program_without_helpers_has_no_vaapi() {
         let why = open().err().unwrap().0;
@@ -365,7 +490,7 @@ mod linux {
     /// Killing the server takes a helper with it that is stuck in the driver.
     fn the_helper_leaves_with_the_server(dir: &Path) {
         let hung = dir.join("hung");
-        let mut server = case(dir, "is_killed", "hang@3", STREAM)
+        let mut server = case(dir, "is_killed", "hang@3", STREAM, ONE)
             .env("FAKE_VA_HUNG", &hung)
             .stdout(Stdio::piped())
             .spawn()
