@@ -367,7 +367,7 @@ fn x264_streams() {
         }
     }
     // with deblocking, stock x264 reads edge strengths it never set, so its streams depend on what
-    // new memory holds. glibc can fill it; with sliced threads two runs differ even then.
+    // new memory holds. glibc can fill it.
     let presets: &[&str] = if cfg!(target_os = "linux") {
         let fill = std::env::var("MALLOC_PERTURB_").unwrap_or_default();
         assert!(!fill.is_empty() && fill != "0", "set MALLOC_PERTURB_=85");

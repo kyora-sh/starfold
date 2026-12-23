@@ -58,6 +58,10 @@ pub struct X264 {
     width: u32,
     height: u32,
     sharpness: Sharpness,
+    /// The maps of the last two pictures that had one, the newest first. With sliced threads
+    /// x264 still reads a picture's map while it deblocks, after `x264_encoder_encode` has
+    /// returned. It waits for that in the next call and when it closes.
+    maps: [Vec<u8>; 2],
     #[cfg(x264_scroll_hints)]
     scroll: Option<Box<Scroll>>,
     #[cfg(all(test, x264_scroll_hints))]
@@ -198,6 +202,7 @@ impl X264 {
                     cfg.width.div_ceil(16) as usize * cfg.height.div_ceil(16) as usize,
                     (cfg.best_quality.round() as i32).clamp(12, 51),
                 ),
+                maps: Default::default(),
                 #[cfg(x264_scroll_hints)]
                 scroll: Scroll::enabled(cfg.width as usize, cfg.height as usize)
                     .filter(|_| ffi::x264_encoder_maximum_delayed_frames(h) == 0),
@@ -362,11 +367,14 @@ impl VideoEncoder for X264 {
             };
             self.pic.i_qpplus1 = fixed.map_or(0, |q| q + 1);
             // X264_MBINFO_CONSTANT (1) on unchanged macroblocks lets x264 skip their
-            // analysis; x264 reads the map during this call only.
-            let mut static_mbs = opts.static_mbs.map(|m| &mut m[..mbs]);
-            self.pic.prop.mb_info = static_mbs
-                .as_deref_mut()
-                .map_or(ptr::null_mut(), |m| m.as_mut_ptr());
+            // analysis.
+            let static_mbs = opts.static_mbs.as_deref().map(|m| &m[..mbs]);
+            self.pic.prop.mb_info = static_mbs.map_or(ptr::null_mut(), |m| {
+                self.maps.swap(0, 1);
+                self.maps[0].clear();
+                self.maps[0].extend_from_slice(m);
+                self.maps[0].as_mut_ptr()
+            });
             self.pic.prop.mb_info_free = None;
             // Strictly increasing pts even if the wall clock stalls.
             self.pts = opts.pts_ms.max(self.pts + 1);
@@ -378,7 +386,7 @@ impl VideoEncoder for X264 {
             let mut scrolls = false;
             #[cfg(x264_scroll_hints)]
             if let Some(scroll) = &mut self.scroll {
-                let still = static_mbs.as_deref().filter(|_| !idr);
+                let still = static_mbs.filter(|_| !idr);
                 let rows = scroll.detect(p, still, !idr && refine.is_none());
                 self.pic.prop.scroll_rows = rows.map_or(ptr::null(), |r| r.as_ptr());
                 #[cfg(x264_kept_refs)]
@@ -447,7 +455,7 @@ impl VideoEncoder for X264 {
                     }
                     Some(_) => {}
                     None => {
-                        let map = static_mbs.as_deref().filter(|_| pic_out.b_keyframe == 0);
+                        let map = static_mbs.filter(|_| pic_out.b_keyframe == 0);
                         self.sharpness.moved(MOTION_QP, map);
                     }
                 }
