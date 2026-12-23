@@ -1,7 +1,7 @@
 //! Media Foundation through the windows crate's COM bindings. mfplat.dll is loaded at
 //! runtime (Windows N editions may not have it) and started once per process.
 
-use super::driver::{Api, Driver, Format, Value};
+use super::driver::{Api, Driver, Format, Value, LATE};
 use crate::encoder::hw::write_nv12;
 use crate::encoder::{Codec, EncodeError, FrameView};
 use libloading::Library;
@@ -23,8 +23,9 @@ use windows::Win32::System::Variant::VARIANT;
 
 /// Most MFTs read from one enumeration.
 const MAX_MFTS: usize = 64;
-/// How long one frame may take to go in and come out.
-const FRAME_TIMEOUT: Duration = Duration::from_secs(2);
+/// How long one frame may take to go in and come out: a little less than the server waits for
+/// its helper, so that the helper still says why.
+const FRAME_TIMEOUT: Duration = Duration::from_millis(1800);
 const POLL: Duration = Duration::from_millis(1);
 /// The output buffer for an MFT that doesn't size its own.
 const MIN_OUTPUT: u32 = 1 << 20;
@@ -113,7 +114,7 @@ impl Mf {
         owned(p, what)
     }
 
-    /// The hardware encoder MFTs for `subtype`, best first.
+    /// The hardware encoder MFTs for `subtype`, best first, or [`software`] ones.
     pub unsafe fn encoders(&self, subtype: GUID) -> Result<Vec<IMFActivate>, String> {
         let out = MFT_REGISTER_TYPE_INFO {
             guidMajorType: MFMediaType_Video,
@@ -121,7 +122,11 @@ impl Mf {
         };
         let mut arr: *mut *mut c_void = std::ptr::null_mut();
         let mut n = 0u32;
-        let flags = (MFT_ENUM_FLAG_HARDWARE.0 | MFT_ENUM_FLAG_SORTANDFILTER.0) as u32;
+        let kind = match software() {
+            true => MFT_ENUM_FLAG_SYNCMFT,
+            false => MFT_ENUM_FLAG_HARDWARE,
+        };
+        let flags = (kind.0 | MFT_ENUM_FLAG_SORTANDFILTER.0) as u32;
         (self.enum_ex)(
             MFT_CATEGORY_VIDEO_ENCODER,
             flags,
@@ -145,6 +150,12 @@ impl Mf {
     }
 }
 
+/// Whether to use the software encoders Windows brings along instead: in debug builds, to test
+/// everything around the encoder on a host without a GPU.
+fn software() -> bool {
+    cfg!(debug_assertions) && std::env::var_os("STARFOLD_SOFTWARE_MFT").is_some()
+}
+
 pub fn subtype(codec: Codec) -> Option<GUID> {
     match codec {
         Codec::H264 => Some(MFVideoFormat_H264),
@@ -155,7 +166,7 @@ pub fn subtype(codec: Codec) -> Option<GUID> {
     }
 }
 
-pub unsafe fn string(a: &IMFActivate, key: &GUID) -> Option<String> {
+unsafe fn string(a: &IMFActivate, key: &GUID) -> Option<String> {
     let mut p = PWSTR::null();
     let mut n = 0u32;
     a.GetAllocatedString(key, &mut p, &mut n).ok()?;
@@ -167,16 +178,20 @@ pub unsafe fn string(a: &IMFActivate, key: &GUID) -> Option<String> {
     Some(s)
 }
 
-/// Names one MFT across processes: its CLSID and, when it has one, its adapter's LUID.
-pub unsafe fn device(a: &IMFActivate) -> String {
-    let clsid = a
-        .GetGUID(&MFT_TRANSFORM_CLSID_Attribute)
-        .map(|g| format!("{g:?}"))
-        .unwrap_or_default();
-    match a.GetUINT64(&MFT_ENUM_ADAPTER_LUID) {
-        Ok(luid) => format!("{clsid}@{luid:016x}"),
-        Err(_) => clsid,
+/// One MFT as the probe, the server and the helpers name it: `<name> (<vendor>) <CLSID>@<LUID>`,
+/// without the vendor or its adapter's LUID where it has none.
+pub unsafe fn label(a: &IMFActivate) -> String {
+    let mut s = string(a, &MFT_FRIENDLY_NAME_Attribute).unwrap_or_default();
+    if let Some(vendor) = string(a, &MFT_ENUM_HARDWARE_VENDOR_ID_Attribute) {
+        s += &format!(" ({vendor})");
     }
+    if let Ok(clsid) = a.GetGUID(&MFT_TRANSFORM_CLSID_Attribute) {
+        s += &format!(" {clsid:?}");
+    }
+    if let Ok(luid) = a.GetUINT64(&MFT_ENUM_ADAPTER_LUID) {
+        s += &format!("@{luid:016x}");
+    }
+    s
 }
 
 fn pack(hi: u32, lo: u32) -> u64 {
@@ -256,13 +271,13 @@ unsafe fn d3d(mf: &Mf, luid: Option<u64>) -> Result<IMFDXGIDeviceManager, Encode
 type Output = (Option<i64>, Vec<u8>);
 
 /// One hardware MFT, unlocked for asynchronous use and fed system-memory NV12 samples
-/// one frame at a time.
+/// one frame at a time; or a [`software`] one, without events or a D3D device.
 pub struct MfDriver {
     mf: &'static Mf,
     mft: Mft,
-    events: IMFMediaEventGenerator,
+    events: Option<IMFMediaEventGenerator>,
     codec_api: ICodecAPI,
-    _manager: IMFDXGIDeviceManager,
+    _manager: Option<IMFDXGIDeviceManager>,
     ids: (u32, u32),
     size: (u32, u32),
     fps: u32,
@@ -287,9 +302,9 @@ impl MfDriver {
                 .map_err(|e| err("IMFActivate::ActivateObject", e))?);
             let mut d = MfDriver {
                 mf,
-                events: mft.cast().map_err(|e| err("IMFMediaEventGenerator", e))?,
+                events: None,
                 codec_api: mft.cast().map_err(|e| err("ICodecAPI", e))?,
-                _manager: d3d(mf, luid)?,
+                _manager: None,
                 mft,
                 ids: (0, 0),
                 size: (0, 0),
@@ -298,25 +313,37 @@ impl MfDriver {
                 need_input: 0,
                 streaming: false,
             };
-            let attrs = d
-                .mft
-                .GetAttributes()
-                .map_err(|e| err("IMFTransform::GetAttributes", e))?;
-            if attrs.GetUINT32(&MF_TRANSFORM_ASYNC).unwrap_or(0) == 0 {
-                return Err(EncodeError("not an asynchronous MFT".into()));
+            if !software() {
+                d.unlock(luid)?;
             }
-            attrs
-                .SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1)
-                .map_err(|e| err("MF_TRANSFORM_ASYNC_UNLOCK", e))?;
-            d.mft
-                .ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, d._manager.as_raw() as usize)
-                .map_err(|e| err("MFT_MESSAGE_SET_D3D_MANAGER", e))?;
             let (mut i, mut o) = ([0u32], [0u32]);
             if d.mft.GetStreamIDs(&mut i, &mut o).is_ok() {
                 d.ids = (i[0], o[0]);
             }
             Ok(d)
         }
+    }
+
+    /// Makes a hardware MFT ready: asynchronous, on a D3D device of its adapter.
+    unsafe fn unlock(&mut self, luid: Option<u64>) -> Result<(), EncodeError> {
+        let events = self.mft.cast();
+        self.events = Some(events.map_err(|e| err("IMFMediaEventGenerator", e))?);
+        let manager = d3d(self.mf, luid)?;
+        let attrs = self
+            .mft
+            .GetAttributes()
+            .map_err(|e| err("IMFTransform::GetAttributes", e))?;
+        if attrs.GetUINT32(&MF_TRANSFORM_ASYNC).unwrap_or(0) == 0 {
+            return Err(EncodeError("not an asynchronous MFT".into()));
+        }
+        attrs
+            .SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1)
+            .map_err(|e| err("MF_TRANSFORM_ASYNC_UNLOCK", e))?;
+        let raw = manager.as_raw() as usize;
+        self._manager = Some(manager);
+        self.mft
+            .ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, raw)
+            .map_err(|e| err("MFT_MESSAGE_SET_D3D_MANAGER", e))
     }
 
     unsafe fn video_type(&self, subtype: &GUID, f: &Format) -> Result<IMFMediaType, EncodeError> {
@@ -336,15 +363,17 @@ impl MfDriver {
     }
 
     /// Handles the next transform event: a need-input credit, or the output one
-    /// announces with its sample time. An error once `deadline` passes.
+    /// announces with its sample time. An error once `deadline` passes. A [`software`] MFT has
+    /// its output ready once it was fed.
     unsafe fn pump(&mut self, deadline: Instant) -> Result<Option<Output>, EncodeError> {
         loop {
             if Instant::now() >= deadline {
-                return Err(EncodeError(format!(
-                    "Media Foundation MFT took longer than {FRAME_TIMEOUT:?} for a frame"
-                )));
+                return Err(EncodeError(format!("{LATE} {FRAME_TIMEOUT:?} for a frame")));
             }
-            let ev = match self.events.GetEvent(MF_EVENT_FLAG_NO_WAIT) {
+            let Some(events) = &self.events else {
+                return self.output().map(Some);
+            };
+            let ev = match events.GetEvent(MF_EVENT_FLAG_NO_WAIT) {
                 Ok(ev) => ev,
                 Err(e) if e.code() == MF_E_NO_EVENTS_AVAILABLE => {
                     std::thread::sleep(POLL);
@@ -484,7 +513,9 @@ impl Drop for MfDriver {
                 let _ = self.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
                 let _ = self.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
             }
-            let _ = self.mft.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, 0);
+            if self._manager.is_some() {
+                let _ = self.mft.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, 0);
+            }
         }
     }
 }
@@ -582,13 +613,13 @@ impl Driver for MfDriver {
             let time = sample
                 .GetSampleTime()
                 .map_err(|e| err("IMFSample::GetSampleTime", e))?;
-            while self.need_input == 0 {
+            while self.need_input == 0 && self.events.is_some() {
                 self.pump(deadline)?;
             }
             self.mft
                 .ProcessInput(self.ids.0, &sample, 0)
                 .map_err(|e| err("IMFTransform::ProcessInput", e))?;
-            self.need_input -= 1;
+            self.need_input = self.need_input.saturating_sub(1);
             self.frame += 1;
             loop {
                 if let Some((t, d)) = self.pump(deadline)? {

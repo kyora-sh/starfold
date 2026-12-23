@@ -610,6 +610,8 @@ pub fn turned_off() -> Vec<(Backend, String)> {
         (Backend::Vaapi, vaapi::off()),
         #[cfg(any(target_os = "linux", windows))]
         (Backend::Nvenc, nvenc::off()),
+        #[cfg(windows)]
+        (Backend::MediaFoundation, mf::off()),
         #[cfg(all(windows, target_arch = "x86_64"))]
         (Backend::Qsv, qsv::off()),
     ];

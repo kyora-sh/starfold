@@ -1,8 +1,8 @@
 //! A hardware encoder in a helper process, from the server's side: every call into the
 //! driver happens in the helper, one per encoder, and the server only talks to it
 //! ([`proto`]) and kills it. A call already inside the driver can't be stopped in the process
-//! that made it, nor a crash there survived; a process can be ended. VA-API on Linux,
-//! Quick Sync on Windows and NVENC on both run this way.
+//! that made it, nor a crash there survived; a process can be ended. VA-API on Linux, Quick
+//! Sync and Media Foundation on Windows and NVENC on both run this way.
 //!
 //! - Every request has a deadline: opening 10 s, a frame or a rate change 2 s. The caller
 //!   waits for the reply until then, and a watchdog thread holds the server to it as well;
@@ -22,7 +22,7 @@ pub mod helper;
 pub mod proc;
 pub mod proto;
 
-use crate::encoder::caps::{EncoderCapability, Probe, PROBE_TIMEOUT};
+use crate::encoder::caps::{EncoderCapability, Probe, ProbeProvider, PROBE_TIMEOUT};
 use crate::encoder::{
     hw, isolate, AccessUnit, Backend, Codec, ColorInfo, EncodeError, EncodeOptions, EncoderConfig,
     FrameView, RateConfig, VideoEncoder,
@@ -51,7 +51,7 @@ pub enum Device<'a> {
     #[cfg(any(windows, test))]
     Luid(u64),
     /// What the backend's probe calls it: for VA-API a render node and its driver, for NVENC a
-    /// CUDA device's number and its GPU.
+    /// CUDA device's number and its GPU, for Media Foundation an encoder and its adapter.
     Named(&'a str),
 }
 
@@ -200,6 +200,12 @@ impl Policy {
             .map(|c| (c.codec, c.device_id))
             .collect();
         *self.devices() = devices;
+    }
+
+    /// The probe in a process of its own, for [`Policy::open`] to keep to the devices it
+    /// verifies.
+    pub fn provider(&'static self, child: isolate::Child) -> Box<dyn ProbeProvider> {
+        Box::new(Remembered(self, child))
     }
 
     /// Opens a session for `cfg` on the first device that takes it of those the probe verified
@@ -433,6 +439,24 @@ impl Policy {
             self.missed(&proc, what);
         }
         self.lock().off.is_some()
+    }
+}
+
+struct Remembered(&'static Policy, isolate::Child);
+
+impl ProbeProvider for Remembered {
+    fn backend(&self) -> Backend {
+        self.1.backend()
+    }
+
+    fn probe(&self) -> Probe {
+        let found = self.1.probe();
+        self.0.remember(&found.caps);
+        found
+    }
+
+    fn bounded(&self) -> bool {
+        self.1.bounded()
     }
 }
 
