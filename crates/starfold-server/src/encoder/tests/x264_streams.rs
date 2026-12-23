@@ -1,4 +1,4 @@
-use super::super::x264::ffi;
+use super::super::x264::{ffi, X264};
 use super::*;
 use std::ptr;
 
@@ -96,7 +96,9 @@ fn step(scene: &str, p: &mut Picture, f: usize) -> (usize, usize, usize, usize) 
 }
 
 fn stream(cfg: &EncoderConfig, scene: &str) -> Vec<u8> {
-    let mut enc = open(cfg).unwrap();
+    let mut enc = X264::new(cfg).unwrap();
+    #[cfg(x264_scroll_hints)]
+    enc.scroll_hints(false, false);
     let mut p = Picture::new(cfg.width as usize, cfg.height as usize);
     let stride = p.w.div_ceil(16);
     let mut bits = Vec::new();
