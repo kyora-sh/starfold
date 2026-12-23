@@ -1754,6 +1754,7 @@ dependencies = [
  "bytes",
  "dispatch2",
  "env_logger",
+ "flate2",
  "futures-util",
  "getrandom 0.4.4",
  "h3",

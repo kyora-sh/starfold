@@ -287,6 +287,22 @@ fn web(out: &std::path::Path) {
         }
         println!("cargo:rerun-if-changed={STAGED}");
     }
+    gzip(&dir, &out.join("gzip"));
+}
+
+/// The scripts and dav1d.wasm gzipped, for browsers that take it (server.rs). The page itself is
+/// compressed when the server starts, with its title.
+fn gzip(web: &std::path::Path, to: &std::path::Path) {
+    use flate2::{write::GzEncoder, Compression};
+    use std::io::Write;
+    std::fs::create_dir_all(to).expect("create OUT_DIR/gzip");
+    for f in BUNDLED.iter().chain(&["dav1d.wasm"]) {
+        let body = std::fs::read(web.join(f)).expect("read a web file");
+        let mut gz = GzEncoder::new(Vec::new(), Compression::best());
+        gz.write_all(&body).expect("compress a web file");
+        let gz = gz.finish().expect("compress a web file");
+        std::fs::write(to.join(f), gz).expect("write a compressed web file");
+    }
 }
 
 /// docs.rs builds without network, esbuild, cmake or the native libraries; it reads only the API.

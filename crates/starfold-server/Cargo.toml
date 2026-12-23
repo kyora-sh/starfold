@@ -76,6 +76,8 @@ getrandom = "0.4"
 zip = { version = "9.0.5", default-features = false, features = [
 	"deflate-flate2-zlib-rs",
 ] }
+# The page and its scripts are sent gzipped.
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 starfold-aom-sys = { path = "../starfold-aom-sys", version = "=0.1.4", optional = true }
 quinn = { version = "0.11.12", default-features = false, features = [
 	"runtime-tokio",
@@ -168,6 +170,7 @@ tokio-tungstenite = { version = "0.29", default-features = false, features = [
 
 [build-dependencies]
 bindgen = { version = "0.73", optional = true }
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 pkg-config = "0.3"
 vcpkg = "0.2"
 
