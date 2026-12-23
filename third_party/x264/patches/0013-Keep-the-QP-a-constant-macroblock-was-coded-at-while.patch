@@ -1,4 +1,4 @@
-From 462e757be7b3e2692b95d4656edd2371977af150 Mon Sep 17 00:00:00 2001
+From 1f7ccff056c942036a6ad0aab8d0d4d2ff145f06 Mon Sep 17 00:00:00 2001
 From: Elia <83713217+eliahilse@users.noreply.github.com>
 Date: Tue, 22 Dec 2026 22:00:00 +0100
 Subject: [PATCH 13/13] Keep the QP a constant macroblock was coded at while it
@@ -17,10 +17,10 @@ Without b_mb_info_true_qp the stream is unchanged.
 ---
  encoder/analyse.c     |  9 ++++++---
  encoder/encoder.c     | 23 +++++++++++++++++++----
- encoder/ratecontrol.c | 14 +++++++++++++-
+ encoder/ratecontrol.c | 15 ++++++++++++++-
  encoder/ratecontrol.h |  5 ++++-
  x264.h                |  4 +++-
- 5 files changed, 45 insertions(+), 10 deletions(-)
+ 5 files changed, 46 insertions(+), 10 deletions(-)
 
 diff --git a/encoder/analyse.c b/encoder/analyse.c
 index 9b0dcac..682df5a 100644
@@ -128,7 +128,7 @@ index a386547..8670f37 100644
                  }
              }
 diff --git a/encoder/ratecontrol.c b/encoder/ratecontrol.c
-index 30731ea..d13d55c 100644
+index 30731ea..0f96704 100644
 --- a/encoder/ratecontrol.c
 +++ b/encoder/ratecontrol.c
 @@ -3,7 +3,8 @@
@@ -141,17 +141,18 @@ index 30731ea..d13d55c 100644
   *
   * Copyright (C) 2005-2025 x264 project
   *
-@@ -1761,6 +1762,17 @@ void x264_ratecontrol_mb_skips( x264_t *h, int count )
+@@ -1761,6 +1762,18 @@ void x264_ratecontrol_mb_skips( x264_t *h, int count )
      h->rc->qpa_aq += count * h->mb.i_qp;
  }
  
 +/* The highest QP a constant macroblock of the reference may have to be copied at qp.
 + * With b_mb_info_true_qp a picture at a forced QP is there to sharpen: it codes every one again,
-+ * unless the previous picture was as fine already. */
++ * unless the previous picture was as fine already. The average of equal QPs can be a rounding
++ * error above them, where the compiler multiplies by a reciprocal. */
 +int x264_ratecontrol_constant_max_qp( x264_t *h, int qp )
 +{
 +    if( h->param.analyse.b_mb_info_true_qp && h->fenc->i_qpplus1 != X264_QP_AUTO &&
-+        h->fref[0][0]->f_qp_avg_rc > h->fdec->i_qpplus1 - 1 )
++        h->fref[0][0]->f_qp_avg_rc > h->fdec->i_qpplus1 - 1 + .001f )
 +        return -1;
 +    return X264_MIN( qp, QP_MAX_SPEC );
 +}
