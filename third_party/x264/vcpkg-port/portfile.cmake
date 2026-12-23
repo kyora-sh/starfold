@@ -38,6 +38,7 @@ vcpkg_from_gitlab(
         0012-Let-the-caller-choose-which-references-to-retain.patch
         0013-Keep-the-QP-a-constant-macroblock-was-coded-at-while.patch
         0014-Report-the-QP-each-macroblock-was-coded-at.patch
+        0015-Copy-still-macroblocks-that-a-forced-QP-cannot-impro.patch
 )
 
 function(mark_modified path)

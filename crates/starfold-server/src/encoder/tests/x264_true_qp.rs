@@ -12,6 +12,10 @@ enum Edit {
     Shift,
     /// Flat blocks in a checkerboard: coefficients too large for CAVLC at a low QP.
     Board,
+    /// Rows of still blocks in equal pairs, below rows that have moved left by this many blocks.
+    /// That motion points x264 from the first of a pair at the second. With `true` their chroma is
+    /// as far apart as it can be, too far for CAVLC at a low QP; else noisy in the left half.
+    Pairs(usize, bool),
 }
 
 /// A step's CRF, the QP of a paint-over pass, and what changes before it.
@@ -22,9 +26,13 @@ struct Coded {
     sizes: Vec<usize>,
     /// Of the last picture against its input.
     psnr: f64,
+    /// The same as squared errors per block, with chroma.
+    errors: Vec<u64>,
     last: Vec<u8>,
     /// Whether the opened encoder keeps the true QP.
     keeps: bool,
+    /// Per picture, the blocks not copied; only with `b_mb_info_update`.
+    coded: Vec<Vec<usize>>,
 }
 
 /// A picture that stays still but for the edits, coded at each step.
@@ -49,6 +57,7 @@ fn code_with(
     let mut y: Vec<u8> = (0..W * H).map(|_| noise()).collect();
     let mut uv = vec![128u8; W * H / 2];
     let (mut stream, mut sizes, mut last) = (Vec::new(), Vec::new(), Vec::new());
+    let mut errors = Vec::new();
     let mut maps: Vec<_> = (0..steps.len())
         .map(|n| vec![(n > 0) as u8 * ffi::X264_MBINFO_CONSTANT as u8; W * H / 256])
         .collect();
@@ -108,6 +117,24 @@ fn code_with(
                         };
                     }
                 }
+                Some(Edit::Pairs(moved, colours)) => {
+                    for i in 0..W * H {
+                        let (x, bx, by) = (i % W, i % W / 16, i / W / 16);
+                        if by % 2 == 0 {
+                            map[by * (W / 16) + bx] = 0;
+                            y[i] = 48 + 2 * ((x + 16 * moved) % 160).abs_diff(80) as u8;
+                        } else if moved == 0 {
+                            y[i] = if bx % 2 == 0 { noise() } else { y[i - 16] };
+                        }
+                    }
+                    for (i, p) in uv.iter_mut().enumerate().filter(|_| moved == 0) {
+                        let (bx, by) = (i % (W / 2) / 8, i % (W * H / 4) / (W / 2) / 8);
+                        *p = match colours {
+                            true => 255 * (bx % 2 * (by % 2)) as u8,
+                            false => 128 + noise() % 4 * (bx < W / 32) as u8,
+                        };
+                    }
+                }
                 None => {}
             }
             let mut pic: ffi::x264_picture_t = std::mem::zeroed();
@@ -134,6 +161,16 @@ fn code_with(
             let stride = out.img.i_stride[0] as usize;
             let row = |r| std::slice::from_raw_parts(out.img.plane[0].add(r * stride), W);
             last = (0..H).map(row).collect::<Vec<_>>().concat();
+            errors = vec![0; W * H / 256];
+            for (i, (&a, &b)) in y.iter().zip(&last).enumerate() {
+                errors[i / W / 16 * (W / 16) + i % W / 16] += (a.abs_diff(b) as u64).pow(2);
+            }
+            for (i, &a) in uv.iter().enumerate() {
+                let (plane, x, row) = (i / (W * H / 4), i % (W / 2), i % (W * H / 4) / (W / 2));
+                // x264's own pictures have both in one plane, in turn.
+                let b = *out.img.plane[1].add(row * out.img.i_stride[1] as usize + 2 * x + plane);
+                errors[row / 8 * (W / 16) + x / 8] += (a.abs_diff(b) as u64).pow(2);
+            }
         }
         ffi::x264_encoder_close(enc);
     }
@@ -146,8 +183,13 @@ fn code_with(
         stream,
         sizes,
         psnr: 10.0 * (255.0 * 255.0 * (W * H) as f64 / error).log10(),
+        errors,
         last,
         keeps,
+        coded: maps
+            .iter()
+            .map(|map| (0..map.len()).filter(|&b| map[b] == 0).collect())
+            .collect(),
     }
 }
 
@@ -172,6 +214,107 @@ fn a_paint_over_codes_still_blocks_again_at_their_own_qp() {
     ];
     let sizes = code(true, 1, &steps).sizes;
     assert!(sizes[1] < 20 && sizes[2] > 50 && sizes[3] < 20, "{sizes:?}");
+}
+
+/// Another look at a block that needed no residual the last time gains nothing.
+#[test]
+fn a_paint_over_codes_only_blocks_with_a_residual_again() {
+    let mut steps = vec![(24.0, Some(12), None)];
+    for _ in 0..3 {
+        steps.extend([(30.0, None, None), (24.0, Some(12), None)]);
+    }
+    let update = |param: &mut ffi::x264_param_t| param.analyse.b_mb_info_update = 1;
+    let kept = code_with(c"ultrafast", update, true, 1, &steps);
+    let (coded, all) = (kept.coded.iter().map(Vec::len), W * H / 256);
+    let coded: Vec<_> = coded.collect();
+    assert_eq!((coded[1], coded[2], coded[3]), (0, all, 0));
+    assert!((1..all / 4).contains(&coded[4]), "{coded:?}");
+    assert!(coded[6] <= coded[4], "{coded:?}");
+}
+
+/// Some blocks have two equally good versions at a QP, which would take turns in every pass. The
+/// passes at QP 20 have nothing to do after one at QP 12.
+#[test]
+fn passes_over_a_still_picture_come_to_rest() {
+    let mut steps = vec![(24.0, Some(12), None)];
+    for _ in 0..8 {
+        steps.extend([
+            (30.0, None, None),
+            (24.0, Some(20), None),
+            (24.0, Some(12), None),
+        ]);
+    }
+    let update = |param: &mut ffi::x264_param_t| param.analyse.b_mb_info_update = 1;
+    let coded = code_with(c"ultrafast", update, true, 1, &steps).coded;
+    let coded: Vec<_> = coded.iter().map(Vec::len).collect();
+    assert!(
+        coded.iter().skip(2).step_by(3).all(|&n| n == 0),
+        "{coded:?}"
+    );
+    assert_eq!(coded.last(), Some(&0), "{coded:?}");
+    let settled: Vec<f64> = (4..=steps.len())
+        .step_by(3)
+        .map(|n| code(true, 1, &steps[..n]).psnr)
+        .collect();
+    assert!(settled.is_sorted(), "{settled:?}");
+}
+
+/// The block beside it can stand for a still block without a residual and still be further from the
+/// source than the copy, in luma or in chroma.
+#[test]
+fn a_pass_leaves_no_still_block_further_from_the_source() {
+    let pairs = |moved| Some(Edit::Pairs(moved, false));
+    let steps = [
+        (24.0, Some(12), pairs(0)),
+        (30.0, None, None),
+        (24.0, Some(12), pairs(1)),
+    ];
+    let errors = |n| code(true, 1, &steps[..n]).errors;
+    let (before, after) = (errors(2), errors(3));
+    let still = (0..before.len()).filter(|b| b / (W / 16) % 2 == 1);
+    let worse: Vec<_> = still.filter(|&b| after[b] > before[b]).collect();
+    assert!(worse.is_empty(), "blocks {worse:?}");
+}
+
+/// CAVLC raises the QP of a block pointed at the other colour. The copy kept in its place is as fine
+/// as before, so the next pass has nothing to do there.
+#[test]
+fn a_copy_kept_after_cavlc_raised_the_qp_is_not_coded_again() {
+    let pairs = |moved| Some(Edit::Pairs(moved, true));
+    let steps = [
+        (24.0, Some(3), pairs(0)),
+        (30.0, None, None),
+        (24.0, Some(3), pairs(1)),
+        (30.0, None, None),
+        (24.0, Some(3), None),
+    ];
+    let update = |param: &mut ffi::x264_param_t| param.analyse.b_mb_info_update = 1;
+    let run = |n| code_with(c"ultrafast", update, true, 1, &steps[..n]);
+    let (before, after, next) = (run(2), run(3), run(5));
+    let kept = |b: &usize| {
+        let (x, row) = (b % (W / 16) * 16, b / (W / 16) * 16);
+        (row..row + 16).all(|r| before.last[r * W + x..][..16] == after.last[r * W + x..][..16])
+    };
+    let still = (0..W * H / 256).filter(|b| (b % (W / 16) % 2, b / (W / 16) % 2) == (0, 1));
+    let kept: Vec<_> = still.filter(kept).collect();
+    let again: Vec<_> = kept.iter().filter(|b| next.coded[4].contains(b)).collect();
+    assert!(kept.len() > 20 && again.is_empty(), "{again:?} of {kept:?}");
+}
+
+/// Between moving blocks a skip would take their motion, so it cannot stand for a copy.
+#[test]
+fn a_still_block_between_moving_ones_decodes_to_the_encoders_picture() {
+    if without_ffmpeg("still blocks between moving ones") {
+        return;
+    }
+    let mut steps = vec![(24.0, Some(12), None)];
+    for n in 1..=8 {
+        steps.extend([(30.0, None, None), (24.0, Some(12), Some(Edit::Shift))]);
+        let coded = code(true, 1, &steps);
+        let (_, frames, shown) = decode_as(&coded.stream, Codec::H264);
+        assert_eq!(frames, steps.len());
+        assert!(shown[..W * H] == coded.last, "after {n} passes");
+    }
 }
 
 /// A still block among moving ones is coded with a residual, so its old QP no longer holds.
