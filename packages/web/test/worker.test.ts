@@ -12,6 +12,7 @@ const WORKER = new URL('../src/worker.ts', import.meta.url).href;
 const PRELOAD = new URL('./worker-preload.ts', import.meta.url).href;
 const NO_TIMERS = new URL('./worker-no-timers.ts', import.meta.url).href;
 const SLOW_DECODER = new URL('./worker-slow-decoder.ts', import.meta.url).href;
+const LATE_DECODER = new URL('./worker-late-decoder.ts', import.meta.url).href;
 
 let cleanup: (() => void)[] = [];
 afterEach(() => {
@@ -58,6 +59,36 @@ function start(
 	);
 	cleanup.push(s.stop, () => worker.terminate());
 	return { s, page, seen, worker };
+}
+
+function video(codec: string) {
+	const config = { codec, codedWidth: 640, codedHeight: 360 };
+	return { codec: 'h264', stripes: [{ y: 0, h: 360, config }] };
+}
+
+/** A worker that has answered an H.264 offer: what it sent, and an epoch's `codec` and keyframe. */
+async function agreed(decoder: string) {
+	const { s, page, seen } = start({ preamble: () => 'ticket' }, undefined, [
+		decoder,
+	]);
+	page.connect();
+	await until(() => !!s.conns[0]?.ws && seen.status.includes('open'), 5000);
+	const { ws, got } = s.conns[0] as Required<(typeof s.conns)[0]>;
+	const json = () => got.filter((m) => m[0] === '{').map((m) => JSON.parse(m));
+	const size = { w: 640, h: 360 };
+	const codec = (epoch: number, name = 'avc1.640028') =>
+		ws.send(JSON.stringify({ t: 'codec', epoch, ...size, ...video(name) }));
+	const key = (epoch: number) => {
+		const b = new Uint8Array(24);
+		b.set([5, 1, 0, 0, 0, 9]);
+		b[12] = 1;
+		b[19] = epoch;
+		ws.send(b);
+	};
+	const videoOffers = [video('avc1.640028')];
+	ws.send(JSON.stringify({ t: 'hello', protocol: 2, ...size, videoOffers }));
+	await until(() => json().some((m) => m.t === 'hello'), 5000);
+	return { json, codec, key };
 }
 
 describe('the production worker', () => {
@@ -160,6 +191,55 @@ describe('the production worker', () => {
 		await sleep(1000);
 		expect(seen.closes).toEqual([[4401, 'ticket expired']]);
 		expect(s.conns[1].closed).toBe(false);
+	});
+
+	test('shows a keyframe that comes before its decoders are set up', async () => {
+		const { json, codec, key } = await agreed(LATE_DECODER);
+		codec(1);
+		key(1);
+		expect(json()[0].early).toBe(true);
+		await until(() => json().some((m) => m.t === 'ack'), 5000);
+		expect(json().slice(1)).toEqual([
+			{ t: 'codec-ready', epoch: 1 },
+			{ t: 'ack', epoch: 1, frame: 9 },
+		]);
+	});
+
+	test('drops such a keyframe when the decoders cannot be set up', async () => {
+		const { json, codec, key } = await agreed(SLOW_DECODER);
+		codec(1);
+		key(1);
+		await until(() => json().length > 1, 5000);
+		await sleep(100);
+		expect(json().slice(1)).toEqual([
+			{ t: 'codec-error', epoch: 1, reason: 'unsupported' },
+		]);
+	});
+
+	test('keeps a keyframe that comes before the `codec` messages of its epoch and of the one before', async () => {
+		const { json, codec, key } = await agreed(LATE_DECODER);
+		key(2);
+		codec(1);
+		codec(2);
+		await until(() => json().some((m) => m.t === 'ack'), 5000);
+		expect(json().slice(1)).toEqual([
+			{ t: 'codec-ready', epoch: 2 },
+			{ t: 'ack', epoch: 2, frame: 9 },
+		]);
+	});
+
+	test("keeps the next epoch's keyframe when this one's decoders cannot be set up", async () => {
+		const { json, codec, key } = await agreed(LATE_DECODER);
+		codec(1, 'avc1.f40028');
+		key(2);
+		await until(() => json().some((m) => m.t === 'codec-error'), 5000);
+		codec(2);
+		await until(() => json().some((m) => m.t === 'ack'), 5000);
+		expect(json().slice(1)).toEqual([
+			{ t: 'codec-error', epoch: 1, reason: 'unsupported' },
+			{ t: 'codec-ready', epoch: 2 },
+			{ t: 'ack', epoch: 2, frame: 9 },
+		]);
 	});
 
 	test('the hello does not wait for the display rate, which follows once', async () => {

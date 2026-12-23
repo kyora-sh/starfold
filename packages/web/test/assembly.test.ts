@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 import { FrameQueue, KeyRequests, Percentiles } from '../src/assembly';
-import { Bin, isCurrent, parseVideoHeader } from '../src/protocol';
+import { Bin, isCurrent, isEarly, parseVideoHeader } from '../src/protocol';
 import { sleep } from './server';
 import { yuvToRgb } from '../src/dav1d/yuv';
 
@@ -216,6 +216,15 @@ describe('epochs', () => {
 		expect(isCurrent(video(Bin.VideoV2, 1, 6), 2, 7, true)).toBe(false);
 		expect(isCurrent(video(Bin.VideoV2, 1, 8), 2, 7, true)).toBe(false);
 		expect(isCurrent(video(Bin.Video, 1), 2, 7, true)).toBe(false);
+	});
+
+	test("early video is this epoch's while its decoders are set up, or a later one's", () => {
+		expect(isEarly(video(Bin.VideoV2, 1, 7), 2, 7, true)).toBe(true);
+		expect(isEarly(video(Bin.VideoV2, 1, 7), 2, 7, false)).toBe(false);
+		expect(isEarly(video(Bin.VideoV2, 1, 6), 2, 7, true)).toBe(false);
+		expect(isEarly(video(Bin.VideoV2, 1, 8), 2, 7, false)).toBe(true);
+		expect(isEarly(video(Bin.VideoV2, 1, 8), 1, 7, true)).toBe(false);
+		expect(isEarly(video(Bin.Video, 1), 2, 7, true)).toBe(false);
 	});
 
 	test('protocol 1 takes only protocol 1 video', () => {

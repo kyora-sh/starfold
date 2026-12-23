@@ -34,6 +34,7 @@ import {
 	Bin,
 	cmd,
 	isCurrent,
+	isEarly,
 	msg,
 	parseVideoHeader,
 	VIDEO_HEADER_BYTES,
@@ -115,6 +116,9 @@ let openedAt: number | null = null;
 /** Protocol 2: the epoch announced last, and whether the decoders are set up for it. */
 let epoch = 0;
 let ready = false;
+/** Protocol 2: the decoders for this epoch are being set up, and the pictures that came before. */
+let settingUp = false;
+let early: Uint8Array[] = [];
 /** Protocol 2: each stripe's decoder in this epoch. */
 let plans: StripePlan[] = [];
 /** Protocol 2: the server's encoder in this epoch. */
@@ -233,6 +237,8 @@ function makeLink(mode: LinkMode) {
 			mediaOnWs();
 			epoch = 0;
 			ready = false;
+			settingUp = false;
+			early = [];
 			encoder = null;
 			resetDecoder();
 		},
@@ -449,6 +455,10 @@ function onCodec(m: CodecMessage) {
 	if (proto !== 2 || m.epoch <= epoch) return;
 	epoch = m.epoch;
 	ready = false;
+	settingUp = m.error === undefined;
+	early = early.filter((b) =>
+		isEarly(parseVideoHeader(b), proto, epoch, settingUp)
+	);
 	encoder = null;
 	errors = [];
 	resetDecoder();
@@ -488,7 +498,13 @@ async function plan(m: Extract<CodecMessage, { w: number }>) {
 async function configure(c: number, m: Extract<CodecMessage, { w: number }>) {
 	const list = await plan(m);
 	if (c !== conn || m.epoch !== epoch) return;
+	settingUp = false;
+	const held = early;
+	early = [];
 	if (!list.every((p) => p !== null)) {
+		early = held.filter((b) =>
+			isEarly(parseVideoHeader(b), proto, epoch, settingUp)
+		);
 		send(msg.error(m.epoch, 'unsupported'));
 		return;
 	}
@@ -502,6 +518,7 @@ async function configure(c: number, m: Extract<CodecMessage, { w: number }>) {
 	ready = true;
 	send(msg.ready(m.epoch));
 	post(m);
+	for (const b of held) onVideo(b);
 }
 
 function closeDecoders() {
@@ -660,6 +677,10 @@ function keyConfig(i: number, data: Uint8Array): StripePlan {
 
 function onVideo(b: Uint8Array) {
 	const h = parseVideoHeader(b);
+	if (isEarly(h, proto, epoch, settingUp)) {
+		early.push(b);
+		return;
+	}
 	if (!isCurrent(h, proto, epoch, ready) || (proto === 2 && !plans[h.stripe]))
 		return;
 	if (proto !== 2 && typeof VideoDecoder === 'undefined') return;

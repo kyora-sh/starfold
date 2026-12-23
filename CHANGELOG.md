@@ -40,6 +40,7 @@
 - The page, its scripts and `dav1d.wasm` are sent gzipped to browsers that take it (all do). The first visit downloads 28 kB instead of 143, and the first picture comes sooner on slow links. The font (68 kB) is only fetched when the files panel or the drop area is opened. A proxy that edits the page has to ask for it uncompressed (nginx: `proxy_set_header Accept-Encoding "";`)
 - On a repeated visit the browser only asks whether the page and the files it uses have changed, instead of downloading them again. After an upgrade of the server it gets the changed files on the next load, as before
 - With libaom AV1, a still screen gets sharp sooner after a key picture, such as the one a new viewer gets. Sharpening now continues from the key's own quality. Before, it first sent up to 23 updates with next to nothing in them. In our recordings at 8 Mbit/s the picture is final 0.27 s after the key instead of 0.6 s at 1080p, and 0.37 s instead of 1.03 s at 1440p (without the time to encode and send), and the encoder needs 45 and 59 % fewer instructions for it
+- When nobody else is watching or recording, a new viewer's first picture leaves the server together with the choice of codec, one round trip earlier. In our tests over a WebSocket the desktop showed about 40 ms sooner on a link with 40 ms round trips and about 100 ms sooner with 100 ms
 
 ### Changes
 

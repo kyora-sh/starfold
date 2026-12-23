@@ -691,6 +691,21 @@ fn client_messages() {
 }
 
 #[test]
+fn a_hello_says_whether_early_pictures_are_kept() {
+    for (field, want) in [
+        ("", None),
+        (r#","early":true"#, Some(true)),
+        (r#","early":"yes""#, Some(false)),
+    ] {
+        let hello = format!(r#"{{"t":"hello","v":2,"decode":[]{field}}}"#);
+        let Some(ClientMsg::Hello { early, .. }) = ClientMsg::parse(&hello) else {
+            panic!("not a hello: {hello}");
+        };
+        assert_eq!(early.map(|e| e == true), want);
+    }
+}
+
+#[test]
 fn server_messages() {
     let o = offer(HEVC, "hvc1.1.6.L153.B0", &[(0, 1600)], 2560);
     let m: serde_json::Value = serde_json::from_str(&o.announce(7, 2560, 1600)).unwrap();

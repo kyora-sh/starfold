@@ -33,6 +33,8 @@ pub struct Inflight {
     pub id: u32,
     pub sent: Instant,
     pub bytes: usize,
+    /// It waited in the page for the decoders, so its ack says nothing about the link.
+    pub held: bool,
 }
 
 /// The protocol a client speaks: unknown until it sends `v,0|1` (protocol 1) or a
@@ -75,6 +77,9 @@ pub struct Route {
     pub phase: Phase,
     /// Choices that failed on this client (codec-error or no codec-ready in time).
     pub rejected: Vec<Choice>,
+    /// Protocol 2: the client keeps pictures that come before its codec-ready, so they
+    /// follow the `codec` message at once.
+    pub early: bool,
 }
 
 impl Route {
@@ -83,6 +88,15 @@ impl Route {
         self.cohort = None;
         self.choice = None;
         self.phase = Phase::Idle;
+    }
+
+    /// Whether the cohort's frames can go to this client (see [`Hub::cohort_clients`]).
+    pub fn gets_frames(&self) -> bool {
+        match (self.proto, self.phase) {
+            (Proto::Legacy, _) | (Proto::V2, Phase::Ready) => true,
+            (Proto::V2, Phase::Announced(_)) => self.early,
+            _ => false,
+        }
     }
 
     fn current(&self, epoch: u32) -> bool {
@@ -161,7 +175,7 @@ impl Client {
                     serde_json::json!({"e": "ack", "c": self.id, "f": f.id,
                         "sent": sent, "at": now, "own": f.id == id})
                 });
-                if f.id == id {
+                if f.id == id && !f.held {
                     sample = Some(f.sent.elapsed().as_secs_f64() * 1000.0);
                 }
                 q.pop_front();
@@ -247,13 +261,26 @@ impl Client {
         (hz > 0 && !self.slow.load(Ordering::Relaxed)).then_some(hz)
     }
 
-    /// codec-ready for `epoch`: false unless it is the epoch announced last.
+    /// Setting up its decoders: what it was sent waits in the page, and it can't ack yet.
+    pub fn sets_up(&self) -> bool {
+        matches!(self.route.lock().phase, Phase::Announced(_))
+    }
+
+    /// codec-ready for `epoch`: false unless it is the epoch announced last. An early viewer
+    /// goes on from the pictures it holds, and their time in flight starts now.
     pub fn codec_ready(&self, epoch: u32) -> bool {
         let mut r = self.route.lock();
         if !r.current(epoch) || !matches!(r.phase, Phase::Announced(_)) {
             return false;
         }
         r.phase = Phase::Ready;
+        if r.early && self.started.load(Ordering::Relaxed) {
+            for f in self.inflight.lock().iter_mut() {
+                f.sent = Instant::now();
+                f.held = true;
+            }
+            return true;
+        }
         self.inflight.lock().clear();
         self.started.store(false, Ordering::Relaxed);
         self.needs_keyframe.store(true, Ordering::Relaxed);
@@ -742,15 +769,20 @@ impl Hub {
         offer.is_none_or(|o| o == gen)
     }
 
-    /// Video clients on cohort `id` that get its frames.
+    /// Video clients on cohort `id` that get its frames. Early viewers still setting up
+    /// their decoders are among them only while nobody else takes the cohort: beside a
+    /// viewer or a recording they wait for their codec-ready, so they can't hold it up.
     pub fn cohort_clients(&self, id: u64) -> Vec<Arc<Client>> {
-        self.video_clients()
-            .into_iter()
-            .filter(|c| {
-                let r = c.route.lock();
-                r.cohort == Some(id) && (r.proto == Proto::Legacy || r.phase == Phase::Ready)
-            })
-            .collect()
+        let mut all = self.video_clients();
+        all.retain(|c| {
+            let r = c.route.lock();
+            r.cohort == Some(id) && r.gets_frames()
+        });
+        let recorded = self.taps.any() && self.taps.cohort() == id;
+        if recorded || all.iter().any(|c| !c.sets_up()) {
+            all.retain(|c| !c.sets_up());
+        }
+        all
     }
 
     /// After the stream restarts (new size): every client needs the new geometry and

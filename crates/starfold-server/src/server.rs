@@ -1691,6 +1691,7 @@ fn handle_json(s: &AppState, c: &Arc<Client>, m: ClientMsg) {
             offer,
             decode,
             hz,
+            early,
         } if v >= crate::negotiate::PROTOCOL => {
             set_hz(c, hz);
             let gen = s.hub.offer_gen.load(Ordering::Relaxed);
@@ -1701,6 +1702,7 @@ fn handle_json(s: &AppState, c: &Arc<Client>, m: ClientMsg) {
                 }
                 return;
             }
+            c.route.lock().early = early == Some(true.into());
             c.caps_hello(crate::negotiate::decode_caps(&decode), gen);
             s.hub.replan();
         }
@@ -2193,6 +2195,24 @@ mod tests {
         assert_eq!(c.display_hz(), None);
     }
 
+    #[test]
+    fn the_hello_says_whether_early_pictures_are_kept() {
+        let hub = Hub::new();
+        let s = app(&hub, true, None);
+        for (early, kept) in [
+            ("", false),
+            (r#","early":true"#, true),
+            (r#","early":"yes""#, false),
+        ] {
+            let (tx, _rx) = mpsc::unbounded_channel();
+            let c = hub.add_client(tx);
+            let hello = format!(r#"{{"t":"hello","v":2,"offer":0,"decode":[]{early}}}"#);
+            handle_text(&s, &c, &hello, &mut Default::default());
+            let r = c.route.lock();
+            assert_eq!((r.proto, r.early), (Proto::V2, kept), "{hello}");
+        }
+    }
+
     /// A protocol 2 message the server drops (an answer to offers that have since changed,
     /// JSON it cannot read, or a message for an epoch it has not announced) still tells
     /// protocol 2: a `v,1` after it does not make the
@@ -2261,6 +2281,7 @@ mod tests {
             id: 1,
             sent: Instant::now(),
             bytes: 1,
+            held: false,
         });
         handle_text(&s, &old, r#"{"t":"ack","epoch":0,"frame":1}"#, &mut rtts);
         assert_eq!(old.inflight.lock().len(), 1);
@@ -2270,6 +2291,7 @@ mod tests {
             id: 1,
             sent: Instant::now(),
             bytes: 1,
+            held: false,
         });
         handle_text(&s, &new, "a,1", &mut rtts);
         assert_eq!(new.inflight.lock().len(), 1);
@@ -2804,6 +2826,7 @@ mod tests {
                 id: 1,
                 sent: Instant::now(),
                 bytes: 10,
+                held: false,
             });
         }
 
