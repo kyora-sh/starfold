@@ -1,0 +1,75 @@
+From 34b0551441e81457ac3e295943bce9f353032457 Mon Sep 17 00:00:00 2001
+From: Elia <83713217+eliahilse@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 06:00:00 +0100
+Subject: [PATCH 14/14] Report the QP each macroblock was coded at
+
+A picture's i_qpplus1 is the QP it was planned at, plus one, set before its macroblocks
+are coded. With VBV, rate control may then move the rows far from it. A caller that wants
+to sharpen the picture next needs the QP each macroblock has. The field is the last one
+of x264_picture_t: no other moves. It is set with b_mb_info_true_qp, where nothing changes
+the values once the picture is out. No stream changes.
+---
+ encoder/encoder.c |  7 +++++--
+ x264.h            | 11 +++++++++--
+ 2 files changed, 14 insertions(+), 4 deletions(-)
+
+diff --git a/encoder/encoder.c b/encoder/encoder.c
+index 8670f37..842f45d 100644
+--- a/encoder/encoder.c
++++ b/encoder/encoder.c
+@@ -2,9 +2,11 @@
+  * encoder.c: top-level encoder functions
+  *****************************************************************************
+  * modified by the starfold project (https://github.com/kyora-sh/starfold)
+- * and contributors, 2026-11-04, 2026-11-19, 2026-12-21, 2026-12-22:
++ * and contributors, 2026-11-04, 2026-11-19, 2026-12-21, 2026-12-22,
++ * 2026-12-23:
+  * unchanged macroblocks are skipped; the caller can choose which
+- * references to retain; see its third_party/x264/patches
++ * references to retain; each macroblock's QP is an output; see its
++ * third_party/x264/patches
+  *
+  * Copyright (C) 2003-2025 x264 project
+  *
+@@ -4265,6 +4267,7 @@ static int encoder_frame_end( x264_t *h, x264_t *thread_current,
+ 
+     pic_out->hrd_timing = h->fenc->hrd_timing;
+     pic_out->prop.f_crf_avg = h->fdec->f_crf_avg;
++    pic_out->mb_qp = h->param.analyse.b_mb_info_true_qp ? h->fdec->effective_qp : NULL;
+ 
+     /* Filler in AVC-Intra mode is written as zero bytes to the last slice
+      * We don't know the size of the last slice until encapsulation so we add filler to the encapsulated NAL */
+diff --git a/x264.h b/x264.h
+index a8389c1..d8e871c 100644
+--- a/x264.h
++++ b/x264.h
+@@ -2,10 +2,11 @@
+  * x264.h: x264 public header
+  *****************************************************************************
+  * modified by the starfold project (https://github.com/kyora-sh/starfold)
+- * and contributors, 2026-12-21, 2026-12-22:
++ * and contributors, 2026-12-21, 2026-12-22, 2026-12-23:
+  * optional vertical scroll hints; the caller can choose which
+  * references to retain; constant macroblocks can keep the QP they
+- * were coded at; see its third_party/x264/patches
++ * were coded at; each macroblock's QP is an output; see its
++ * third_party/x264/patches
+  *
+  * Copyright (C) 2003-2025 x264 project
+  *
+@@ -931,6 +932,12 @@ typedef struct x264_picture_t
+     x264_sei_t extra_sei;
+     /* private user data. copied from input to output frames. */
+     void *opaque;
++    /* Out: with analyse.b_mb_info_true_qp, the QP each macroblock was coded at, in the low 7 bits.
++     *      Rate control can move it far from the planned one (i_qpplus1 - 1); at 8 bits above 51
++     *      in emergencies, where the stream says 51. A P_SKIP has the QP it was tried at, not that
++     *      of what it copies; a constant macroblock that is copied keeps the value it had. Valid
++     *      until the next call to x264_encoder_encode. */
++    const uint8_t *mb_qp;
+ } x264_picture_t;
+ 
+ /* x264_picture_init:
+-- 
+2.43.0
+

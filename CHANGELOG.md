@@ -31,6 +31,7 @@
 
 - The combined x264 build is now labelled GPL-3.0-or-later. x264 stays GPL-2.0-or-later. starfold's source and default build stay MIT
 - Releases now attach libaom, its patch and the locked Rust crates, adding about 35 MB per release
+- With starfold's patched x264 at the default preset and with a bitrate cap (the default), sharpening a still screen after a key picture no longer starts with a row of empty updates. In our recordings at 1 to 8 Mbit/s there were up to 13, each waiting for the viewer's answer to the last, and now there is at most one
 - The x264 builds use less CPU when little of the screen changes. On a 4 vCPU Linux VM, typing and small windows took 19 to 39 % less encode time and CPU. Scrolling, video and games were unchanged within the noise
 - The x264 builds do less work for the parts of the screen that stay still, with the same stream byte for byte: in our 1080p recordings 41 % fewer instructions in the encoder while typing, 29 % on text, 16 % while dragging a window, about the same on full-screen scrolling and games
 - At the default preset, `ultrafast`, the x264 builds no longer code still parts of the screen again after each swing of the quality setting, only when that makes them sharper: in our 1080p recordings 26 % fewer encoder instructions while typing, 29 % on text, 13 to 17 % while dragging a window and 10 % on menus, at the same picture quality and the same size or slightly smaller

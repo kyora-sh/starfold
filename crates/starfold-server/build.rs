@@ -2,6 +2,7 @@ fn main() {
     println!("cargo:rustc-check-cfg=cfg(x264_scroll_hints)");
     println!("cargo:rustc-check-cfg=cfg(x264_kept_refs)");
     println!("cargo:rustc-check-cfg=cfg(x264_true_qp)");
+    println!("cargo:rustc-check-cfg=cfg(x264_coded_qp)");
     let target = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     let out = std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap());
     println!("cargo:rerun-if-changed=build.rs");
@@ -50,6 +51,9 @@ fn x264_bindings(include_paths: &[std::path::PathBuf], out: &std::path::Path) {
     }
     if code.contains("b_mb_info_true_qp") {
         println!("cargo:rustc-cfg=x264_true_qp");
+    }
+    if code.contains("pub mb_qp:") {
+        println!("cargo:rustc-cfg=x264_coded_qp");
     }
     // x264.h renames x264_encoder_open after the library's build number (a macro
     // bindgen can't follow); alias whichever version this x264 has.
