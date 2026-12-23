@@ -25,6 +25,8 @@ pub trait Driver: Send {
 
 /// An encode session on its own CUDA context.
 pub struct NvDriver {
+    /// The device, as the probe names it.
+    pub name: String,
     api: Api,
     cuda: Cuda,
     ctx: *mut c_void,
@@ -46,6 +48,7 @@ impl NvDriver {
         }
         let ctx = cuda.context(device).map_err(EncodeError)?;
         let mut d = NvDriver {
+            name: cuda.label(device),
             api,
             cuda,
             ctx,

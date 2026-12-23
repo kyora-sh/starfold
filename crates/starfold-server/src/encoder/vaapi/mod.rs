@@ -29,7 +29,7 @@ use super::caps::{
     Acceleration, Chroma, EncoderCapability, EncoderLimits, PixelFormat, Probe as Found,
     ProbeProvider, ProbeStatus, ProfileCapability,
 };
-use super::remote::{self, proc, Device, Kind, Policy, Remote, TIMING};
+use super::remote::{self, Kind, Policy, TIMING};
 use super::{
     hw, isolate, AccessUnit, Backend, Codec, EncodeError, EncodeOptions, EncoderConfig, FrameView,
     RateConfig, VideoEncoder,
@@ -52,6 +52,7 @@ static KIND: Kind = Kind {
     backend: Backend::Vaapi,
     name: "VA-API",
     codecs: &[Codec::H264, Codec::Hevc, Codec::Av1],
+    low_power: true,
 };
 
 /// This process's VA-API.
@@ -627,28 +628,14 @@ fn open_on(node: &Path, cfg: &EncoderConfig) -> Result<Box<dyn VideoEncoder>, En
 /// hangs there turns VA-API off, as while streaming. The server itself never loads or calls the
 /// driver.
 pub fn open(cfg: &EncoderConfig) -> Result<Box<dyn VideoEncoder>, EncodeError> {
-    if !isolate::self_exec() {
-        return Err(EncodeError(
-            "VA-API needs the helper process: this program doesn't run starfold's helpers".into(),
-        ));
-    }
+    POLICY.has_helpers()?;
     let mut why = Vec::new();
     for device in verified(cfg.codec) {
         if off().is_some() {
             break;
         }
-        let r = hw::preflight(cfg, &device, |spec| {
-            isolate::session(Backend::Vaapi, spec, super::caps::PROBE_TIMEOUT)
-        })
-        .and_then(|()| {
-            let spawn = |s: &proc::Section| proc::spawn_helper(Backend::Vaapi, s);
-            Remote::start(&POLICY, spawn, cfg, Device::Node(&device))
-        });
-        match r {
+        match POLICY.open(cfg, &device) {
             Ok(e) => return Ok(Box::new(e)),
-            Err(e) if e.0.contains(isolate::LATE) && off().is_none() => {
-                POLICY.give_up(&format!("{device}: {e}"), None);
-            }
             Err(e) => {
                 if e.0.contains(MOVED) {
                     forget(&device);
@@ -670,8 +657,8 @@ pub fn open(cfg: &EncoderConfig) -> Result<Box<dyn VideoEncoder>, EncodeError> {
 /// The helper's side of [`open`]: serves the session the server asks for, on its device.
 pub fn helper_main() -> i32 {
     remote::helper::serve_here(|cfg, o| {
-        let drv = driver_on(&o.node)?;
-        Ok((served(Box::new(drv), cfg)?, o.node.clone()))
+        let drv = driver_on(&o.device)?;
+        Ok((served(Box::new(drv), cfg)?, o.device.clone()))
     })
 }
 

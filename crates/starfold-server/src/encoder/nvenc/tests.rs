@@ -1,3 +1,4 @@
+use super::driver::Driver;
 use super::ffi::{self, Config, InitParams};
 use super::*;
 use crate::encoder::hw::sample_config;
@@ -768,7 +769,7 @@ fn hardware_smoke() {
         let c = cfg(codec, 1280, 720, 4000);
         match open_on(DEVICE, &c) {
             Ok(mut enc) => {
-                hw::sample(enc.as_mut(), 1280, 720).unwrap();
+                hw::sample(&mut enc, 1280, 720).unwrap();
                 eprintln!("{codec:?}: ok");
             }
             Err(e) => eprintln!("{codec:?}: {e}"),

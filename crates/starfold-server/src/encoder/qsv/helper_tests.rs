@@ -30,7 +30,7 @@ fn open(codec: Codec, w: u32, h: u32) -> Open {
         slots: 2,
         section: 7,
         luid: 0x1234,
-        node: String::new(),
+        device: String::new(),
     }
 }
 
@@ -51,7 +51,7 @@ fn requests_and_replies_round_trip() {
         Request::Open(open(Codec::Hevc, 1920, 1080)),
         Request::Open(Open {
             luid: 0,
-            node: "/dev/dri/renderD129".into(),
+            device: "/dev/dri/renderD129".into(),
             ..open(Codec::Av1, 1280, 720)
         }),
         Request::Frame {

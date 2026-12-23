@@ -3,6 +3,10 @@
 //! formats and limits), and EXPERIMENTAL H.264, HEVC and AV1 encoders (8-bit 4:2:0,
 //! IDR + P, one reference, ultra-low-latency tuning). None of this has run on real
 //! hardware yet: `--encoder auto` never picks it, only `--encoder nvenc` does.
+//!
+//! The driver is only ever loaded and called in another process: the probe's child, and for
+//! streaming one helper per encoder ([`remote`]), which the server kills when it stops
+//! answering. A driver that hangs or crashes costs its helper, not the server.
 
 mod driver;
 mod ffi;
@@ -14,8 +18,9 @@ use super::caps::{
     Acceleration, Chroma, EncoderCapability, EncoderLimits, PixelFormat, Probe as Found,
     ProbeProvider, ProbeStatus, ProfileCapability,
 };
+use super::remote::{self, Kind, Policy, TIMING};
 use super::{hw, Backend, Codec, EncodeError, EncoderConfig, VideoEncoder};
-use driver::{Driver, NvDriver};
+use driver::NvDriver;
 use ffi::guid;
 use ffi::{
     Api, CapsParam, Cuda, Enc, FunctionList, Status, CAPS_PARAM_VER, FMT_IYUV, FMT_NV12,
@@ -24,6 +29,22 @@ use ffi::{
 pub use ffi::{Guid, CODEC_AV1, CODEC_H264, CODEC_HEVC};
 use session::Session;
 use std::ffi::c_int;
+
+/// NVENC as its helpers run it.
+static KIND: Kind = Kind {
+    backend: Backend::Nvenc,
+    name: "NVENC",
+    codecs: &[Codec::H264, Codec::Hevc, Codec::Av1],
+    low_power: false,
+};
+
+/// This process's NVENC.
+static POLICY: Policy = Policy::new(&KIND, TIMING);
+
+/// Why NVENC is off in this process, as it stands now.
+pub fn off() -> Option<String> {
+    POLICY.off()
+}
 
 /// More than any driver reports; bounds what we allocate for its lists.
 const MAX_LIST: u32 = 64;
@@ -335,7 +356,7 @@ unsafe fn probe() -> Result<Found, String> {
         found.note(Backend::Nvenc, None, "no CUDA devices");
     }
     for i in 0..n.min(MAX_DEVICES) {
-        let id = format!("cuda:{i} {}", cuda.name(i));
+        let id = cuda.label(i);
         let ctx = match cuda.context(i) {
             Ok(c) => c,
             Err(e) => {
@@ -376,8 +397,8 @@ fn verify(c: &mut EncoderCapability, device: c_int) {
         return;
     }
     let cfg = hw::sample_config(Backend::Nvenc, c.codec, SAMPLE_SIDE, SAMPLE_SIDE, 30);
-    let r = open_on(device, &cfg)
-        .and_then(|mut enc| hw::sample(enc.as_mut(), SAMPLE_SIDE, SAMPLE_SIDE));
+    let r =
+        open_on(device, &cfg).and_then(|mut enc| hw::sample(&mut enc, SAMPLE_SIDE, SAMPLE_SIDE));
     match r {
         Ok(()) => {
             c.status = ProbeStatus::Verified;
@@ -389,37 +410,59 @@ fn verify(c: &mut EncoderCapability, device: c_int) {
 }
 
 /// A session for `cfg` on `drv`.
-pub(super) fn session(
-    drv: Box<dyn Driver>,
+#[cfg(test)]
+fn session(
+    drv: Box<dyn driver::Driver>,
     cfg: &EncoderConfig,
 ) -> Result<Box<dyn VideoEncoder>, EncodeError> {
     Ok(Box::new(Session::new(drv, cfg)?))
 }
 
-fn open_on(device: c_int, cfg: &EncoderConfig) -> Result<Box<dyn VideoEncoder>, EncodeError> {
-    NvDriver::open(device).and_then(|d| session(Box::new(d), cfg))
+impl remote::helper::Served for Session {
+    const BACKEND: Backend = Backend::Nvenc;
+
+    fn low_power(&self) -> Option<bool> {
+        None
+    }
+}
+
+fn open_on(device: c_int, cfg: &EncoderConfig) -> Result<Session, EncodeError> {
+    NvDriver::open(device).and_then(|d| Session::new(Box::new(d), cfg))
 }
 
 /// The CUDA device sessions open on.
 const DEVICE: c_int = 0;
 
-/// Opens an NVENC encoder for `cfg` on the first CUDA device. Each new session is first
-/// opened and run in a child process (when this executable takes `--probe-encoders`);
-/// one that crashes, hangs or fails there is never opened here, and the caller falls back
-/// to its next encoder.
+/// The CUDA device a session is asked for on.
+fn ordinal(device: &str) -> Option<c_int> {
+    device.parse().ok().filter(|&d| d >= 0)
+}
+
+/// Opens an NVENC encoder for `cfg` in a helper process, on the first CUDA device. Each new
+/// session is first opened and run in a child process; one that crashes or fails there is
+/// never streamed from, and the caller falls back to its next encoder; one that hangs there
+/// turns NVENC off, as while streaming. The server itself never loads or calls the driver.
 pub fn open(cfg: &EncoderConfig) -> Result<Box<dyn VideoEncoder>, EncodeError> {
-    hw::preflight(cfg, &DEVICE.to_string(), |spec| {
-        super::isolate::session(Backend::Nvenc, spec, super::caps::PROBE_TIMEOUT)
-    })?;
-    open_on(DEVICE, cfg)
+    Ok(Box::new(POLICY.open(cfg, &DEVICE.to_string())?))
+}
+
+/// The helper's side of [`open`]: serves the session the server asks for, on its device.
+pub fn helper_main() -> i32 {
+    remote::helper::serve_here(|cfg, o| {
+        let device = ordinal(&o.device)
+            .ok_or_else(|| EncodeError(format!("no CUDA device {:?}", o.device)))?;
+        let drv = NvDriver::open(device)?;
+        let name = drv.name.clone();
+        Ok((Session::new(Box::new(drv), cfg)?, name))
+    })
 }
 
 /// The child's side of [`open`]: opens the session `spec` names on its device and
 /// encodes a sample, in-process.
 pub fn child_session(spec: &str) -> Result<(), String> {
     let (cfg, device) = hw::parse_spec(Backend::Nvenc, spec)
-        .and_then(|(c, d)| Some((c, d.parse::<c_int>().ok().filter(|&d| d >= 0)?)))
+        .and_then(|(c, d)| Some((c, ordinal(&d)?)))
         .ok_or_else(|| format!("bad session {spec:?}"))?;
     let mut enc = open_on(device, &cfg)?;
-    hw::sample(enc.as_mut(), cfg.width, cfg.height).map_err(String::from)
+    hw::sample(&mut enc, cfg.width, cfg.height).map_err(String::from)
 }

@@ -160,7 +160,7 @@ windows-core = "0.101"
 
 # Runs itself again as the server's helpers, so it has a main of its own.
 [[test]]
-name = "vaapi_helper"
+name = "driver_helpers"
 harness = false
 
 [dev-dependencies]

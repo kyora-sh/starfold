@@ -1,8 +1,8 @@
 //! A hardware encoder in a helper process, from the server's side: every call into the
 //! driver happens in the helper, one per encoder, and the server only talks to it
 //! ([`proto`]) and kills it. A call already inside the driver can't be stopped in the process
-//! that made it, nor a crash there survived; a process can be ended. VA-API on Linux and
-//! Quick Sync on Windows run this way.
+//! that made it, nor a crash there survived; a process can be ended. VA-API on Linux,
+//! Quick Sync on Windows and NVENC on both run this way.
 //!
 //! - Every request has a deadline: opening 10 s, a frame or a rate change 2 s. The caller
 //!   waits for the reply until then, and a watchdog thread holds the server to it as well;
@@ -22,10 +22,10 @@ pub mod helper;
 pub mod proc;
 pub mod proto;
 
-use crate::encoder::hw;
+use crate::encoder::caps::{Probe, PROBE_TIMEOUT};
 use crate::encoder::{
-    AccessUnit, Backend, Codec, ColorInfo, EncodeError, EncodeOptions, EncoderConfig, FrameView,
-    RateConfig, VideoEncoder,
+    hw, isolate, AccessUnit, Backend, Codec, ColorInfo, EncodeError, EncodeOptions, EncoderConfig,
+    FrameView, RateConfig, VideoEncoder,
 };
 use proc::{end_all, write_by, NotStarted, Pipes, Proc, Section, Unwritten};
 use proto::{Decoder, Open, Rate, Reply, Request};
@@ -41,6 +41,8 @@ pub struct Kind {
     /// Its name in prose.
     pub name: &'static str,
     pub codecs: &'static [Codec],
+    /// Whether it has a LowPower mode to say something about.
+    pub low_power: bool,
 }
 
 /// The device a session opens on.
@@ -48,9 +50,9 @@ pub enum Device<'a> {
     /// A DXGI adapter.
     #[cfg(any(windows, test))]
     Luid(u64),
-    /// A render node and its driver, as the probe named them.
-    #[cfg_attr(windows, allow(dead_code))]
-    Node(&'a str),
+    /// What the backend calls it: for VA-API a render node and its driver, as the probe named
+    /// them, for NVENC the number of a CUDA device.
+    Named(&'a str),
 }
 
 /// How long a helper may take.
@@ -156,6 +158,45 @@ impl Policy {
             0 => o,
             n => format!("{o}; {n} helper(s) did not exit"),
         })
+    }
+
+    /// Refuses where this executable can't be its own helper: the server never loads a driver.
+    pub fn has_helpers(&self) -> Result<(), EncodeError> {
+        if isolate::self_exec() {
+            return Ok(());
+        }
+        Err(EncodeError(format!(
+            "{} needs the helper process: this program doesn't run starfold's helpers",
+            self.kind.name
+        )))
+    }
+
+    /// Opens a session for `cfg` on `device` in a helper, once a child process has opened and
+    /// checked one like it there. A child that hangs gives the backend up, as a helper does,
+    /// before the next one waiting for its turn starts another.
+    pub fn open(&'static self, cfg: &EncoderConfig, device: &str) -> Result<Remote, EncodeError> {
+        self.has_helpers()?;
+        if let Some(off) = self.off() {
+            return Err(EncodeError(off));
+        }
+        let backend = self.kind.backend;
+        #[cfg(unix)]
+        let spawn = |s: &Section| proc::spawn_helper(backend, s);
+        #[cfg(windows)]
+        let spawn = |_: &Section| proc::spawn_helper(backend, &[]);
+        hw::preflight(cfg, device, |spec| {
+            if let Some(off) = self.off() {
+                return Some(Probe::failed(backend, off));
+            }
+            let found = isolate::session(backend, spec, PROBE_TIMEOUT)?;
+            let mut why = found.diagnostics.iter().map(|d| &d.reason);
+            if let Some(why) = why.find(|r| r.contains(isolate::LATE)) {
+                self.give_up(&format!("{device}: {why}"), None);
+            }
+            Some(found)
+        })
+        .and_then(|()| Remote::start(self, spawn, cfg, Device::Named(device)))
+        .map_err(|e| self.off().map_or(e, EncodeError))
     }
 
     /// Helpers started so far.
@@ -476,10 +517,10 @@ impl Remote {
             opened: String::new(),
         };
         let shared = r.section.share(&r.proc).map_err(EncodeError)?;
-        let (luid, node) = match device {
+        let (luid, device) = match device {
             #[cfg(any(windows, test))]
             Device::Luid(l) => (l, String::new()),
-            Device::Node(n) => (0, n.to_string()),
+            Device::Named(n) => (0, n.to_string()),
         };
         let open = Request::Open(Open {
             codec: cfg.codec,
@@ -491,7 +532,7 @@ impl Remote {
             slots: 1,
             section: shared,
             luid,
-            node,
+            device,
         });
         match r.request(&open, "opening", policy.timing.open)? {
             Reply::Opened {
@@ -505,12 +546,13 @@ impl Remote {
                     _ => "H.264",
                 };
                 let mode = match low_power {
-                    Some(true) => "on",
-                    Some(false) => "off",
-                    None => "unknown",
+                    Some(true) => ", LowPower on",
+                    Some(false) => ", LowPower off",
+                    None if kind.low_power => ", LowPower unknown",
+                    None => "",
                 };
                 let line = format!(
-                    "{} helper {}: opened {name} for {codec}, LowPower {mode}",
+                    "{} helper {}: opened {name} for {codec}{mode}",
                     kind.backend.name(),
                     r.proc.id()
                 );

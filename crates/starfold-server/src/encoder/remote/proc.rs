@@ -520,6 +520,7 @@ mod win {
         thread_id: u32,
     }
 
+    #[cfg(target_pointer_width = "64")]
     const _: () = {
         assert!(std::mem::size_of::<SecurityAttributes>() == 24);
         assert!(std::mem::size_of::<StartupInfoW>() == 104);
@@ -726,7 +727,7 @@ mod win {
     }
 
     /// Forwards the helper's stderr to the log, a line at a time and bounded.
-    fn forward(stderr: std::fs::File, pid: u32) {
+    fn forward(stderr: std::fs::File, backend: &'static str, pid: u32) {
         let _ = std::thread::Builder::new()
             .name("encoder-helper-log".into())
             .spawn(move || {
@@ -738,16 +739,20 @@ mod win {
                         .rev()
                         .find(|&i| line.is_char_boundary(i))
                         .unwrap_or(0);
-                    log::warn!("qsv helper {pid}: {}", &line[..end]);
+                    log::warn!("{backend} helper {pid}: {}", &line[..end]);
                 }
             });
     }
 
-    /// Starts this executable as a Quick Sync helper with `args` after the helper flag,
+    /// Starts this executable as a helper for `backend` with `args` after its name,
     /// created inside a kill-on-close job (see [`super::attributes`]) and inheriting only
     /// its three pipe ends. Where Windows can't create a process in a job, there is no
     /// helper: it [`super::NEEDS`] a newer Windows.
-    pub fn spawn_helper(args: &[&str]) -> Result<(Proc, Pipes), NotStarted> {
+    pub fn spawn_helper(
+        backend: crate::encoder::Backend,
+        args: &[&str],
+    ) -> Result<(Proc, Pipes), NotStarted> {
+        let backend = backend.name();
         let exe =
             std::env::current_exe().map_err(|e| format!("no path to this executable: {e}"))?;
         let exe = exe.to_string_lossy().into_owned();
@@ -841,7 +846,7 @@ mod win {
             attribute_list: attrs,
         };
         let app: Vec<u16> = exe.encode_utf16().chain([0]).collect();
-        let mut line = format!("\"{exe}\" {} qsv", super::super::HELPER_FLAG);
+        let mut line = format!("\"{exe}\" {} {backend}", super::super::HELPER_FLAG);
         for a in args {
             line.push(' ');
             line.push_str(a);
@@ -890,7 +895,7 @@ mod win {
             }),
             pid: pi.process_id,
         };
-        forward(std::fs::File::from(err_r), pi.process_id);
+        forward(std::fs::File::from(err_r), backend, pi.process_id);
         let pipes = Pipes {
             tx: Box::new(Tx(std::fs::File::from(in_w))),
             rx: Box::new(Rx(std::fs::File::from(out_r))),

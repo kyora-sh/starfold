@@ -169,7 +169,7 @@ pub fn main() {
     if args.first().map(String::as_str) == Some(encoder::isolate::FLAG) {
         encoder::isolate::exit(encoder::isolate::child_main(&args[1..]));
     }
-    #[cfg(any(target_os = "linux", all(windows, target_arch = "x86_64")))]
+    #[cfg(any(target_os = "linux", windows))]
     if args.first().map(String::as_str) == Some(encoder::HELPER_FLAG) {
         std::process::exit(encoder::helper_main(&args[1..]));
     }

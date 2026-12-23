@@ -1,5 +1,5 @@
-//! VA-API streams from a helper process, with a libva of our own (`fake_va/va.c`) that hangs,
-//! aborts or crashes on cue: what a driver does wrong costs the helper, never the server.
+//! VA-API and NVENC stream from a helper process, with drivers of our own (`fake_drivers/`)
+//! that hang, abort or crash on cue: what a driver does wrong costs the helper, never the server.
 //! This program stands in for the server and, run again by it with starfold's own flags, for
 //! its probe children and helpers. A backend is given up for the whole process, so every
 //! case runs in one of its own.
@@ -22,10 +22,11 @@ mod linux {
     };
     use std::path::Path;
     use std::process::{Command, Stdio};
+    use std::sync::OnceLock;
     use std::time::{Duration, Instant};
 
     const CASE: &str = "--case";
-    const NODES: &str = "FAKE_VA_NODES";
+    const NODES: &str = "FAKE_NODES";
     const SIZE: (u32, u32) = (320, 240);
 
     /// `fault` is what goes wrong in the processes with `within` on their command line, on the
@@ -45,7 +46,84 @@ mod linux {
     const ONE: &str = "one";
     const TWO: &str = "two";
 
-    const CASES: &[Case] = &[
+    const CASES: &[(Backend, &[Case])] = &[(Backend::Vaapi, VAAPI), (Backend::Nvenc, NVENC)];
+
+    /// The backend of the case this process runs.
+    static BACKEND: OnceLock<Backend> = OnceLock::new();
+
+    fn backend() -> Backend {
+        *BACKEND.get().unwrap()
+    }
+
+    const NVENC: &[Case] = &[
+        Case {
+            name: "streams",
+            fault: "",
+            within: STREAM,
+            devices: ONE,
+            run: streams,
+        },
+        Case {
+            name: "a_hang_costs_the_helper",
+            fault: "hang@3",
+            within: STREAM,
+            devices: ONE,
+            run: a_hang_costs_the_helper,
+        },
+        Case {
+            name: "an_abort_costs_the_helper",
+            fault: "abort@3",
+            within: STREAM,
+            devices: ONE,
+            run: a_death_costs_the_helper,
+        },
+        Case {
+            name: "a_crash_costs_the_helper",
+            fault: "segv@3",
+            within: STREAM,
+            devices: ONE,
+            run: a_death_costs_the_helper,
+        },
+        Case {
+            name: "a_hang_while_opening",
+            fault: "init@0",
+            within: STREAM,
+            devices: ONE,
+            run: a_hang_while_opening,
+        },
+        Case {
+            name: "a_hang_in_the_preflight",
+            fault: "hang@1",
+            within: PREFLIGHT,
+            devices: ONE,
+            run: a_hang_in_the_preflight,
+        },
+        Case {
+            name: "a_crash_in_the_preflight",
+            fault: "segv@1",
+            within: PREFLIGHT,
+            devices: ONE,
+            run: a_crash_in_the_preflight,
+        },
+        Case {
+            name: "a_hang_at_exit_costs_nothing",
+            fault: "exit@0",
+            within: isolate::FLAG,
+            devices: ONE,
+            run: a_hang_at_exit_costs_nothing,
+        },
+        Case {
+            name: WITHOUT_HELPERS,
+            fault: "",
+            within: STREAM,
+            devices: ONE,
+            run: a_program_without_helpers_has_none,
+        },
+    ];
+
+    const WITHOUT_HELPERS: &str = "a_program_without_helpers_has_none";
+
+    const VAAPI: &[Case] = &[
         Case {
             name: "streams",
             fault: "",
@@ -131,11 +209,11 @@ mod linux {
             run: nothing_opens_without_a_probe,
         },
         Case {
-            name: "a_program_without_helpers_has_no_vaapi",
+            name: WITHOUT_HELPERS,
             fault: "",
             within: STREAM,
             devices: ONE,
-            run: a_program_without_helpers_has_no_vaapi,
+            run: a_program_without_helpers_has_none,
         },
         Case {
             name: "another_driver_is_left_alone",
@@ -182,10 +260,12 @@ mod linux {
         match args.first().map(String::as_str) {
             Some(isolate::FLAG | encoder::HELPER_FLAG) => starfold::main(),
             Some(CASE) => {
-                if args[1] != "a_program_without_helpers_has_no_vaapi" {
+                if args[2] != WITHOUT_HELPERS {
                     isolate::enable();
                 }
-                match CASES.iter().find(|c| c.name == args[1]) {
+                let (backend, cases) = CASES.iter().find(|(b, _)| b.name() == args[1]).unwrap();
+                BACKEND.set(*backend).unwrap();
+                match cases.iter().find(|c| c.name == args[2]) {
                     Some(c) => (c.run)(),
                     None => is_killed(),
                 }
@@ -194,9 +274,10 @@ mod linux {
         }
     }
 
-    /// Builds the fake and runs the cases the command line names, or all, at once.
+    /// Builds the fakes and runs the cases the command line names, or all, at once.
     fn all(args: &[String]) {
-        let dir = std::env::temp_dir().join(format!("starfold-fake-va-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("starfold-fake-drivers-{}", std::process::id()));
         for (d, nodes) in [
             (ONE, &["renderD128"][..]),
             (TWO, &["renderD128", "renderD129"]),
@@ -206,14 +287,19 @@ mod linux {
                 std::fs::write(dir.join(d).join(n), "").unwrap();
             }
         }
-        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fake_va/va.c");
-        let lib = dir.join("libva.so.2");
-        let cc = Command::new("cc")
-            .args(["-shared", "-fPIC", "-O1", "-w", "-o"])
-            .args([&lib, &src])
-            .status();
-        assert!(cc.expect("a C compiler").success());
-        std::fs::copy(&lib, dir.join("libva-drm.so.2")).unwrap();
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fake_drivers");
+        for (src, libs) in [
+            (src.join("va.c"), ["libva.so.2", "libva-drm.so.2"]),
+            (src.join("nv.c"), ["libcuda.so.1", "libnvidia-encode.so.1"]),
+        ] {
+            let lib = dir.join(libs[0]);
+            let cc = Command::new("cc")
+                .args(["-shared", "-fPIC", "-O1", "-w", "-o"])
+                .args([&lib, &src])
+                .status();
+            assert!(cc.expect("a C compiler").success());
+            std::fs::copy(&lib, dir.join(libs[1])).unwrap();
+        }
 
         let wanted = |name: &str| {
             let mut names = args.iter().filter(|a| !a.starts_with('-')).peekable();
@@ -222,18 +308,20 @@ mod linux {
         let mut failed = Vec::new();
         let running: Vec<_> = CASES
             .iter()
-            .filter(|c| wanted(c.name))
-            .map(|c| {
-                let mut cmd = case(&dir, c.name, c.fault, c.within, c.devices);
+            .flat_map(|(b, cases)| cases.iter().map(|c| (*b, c)))
+            .map(|(b, c)| (b, c, format!("{}_{}", b.name(), c.name)))
+            .filter(|(.., name)| wanted(name))
+            .map(|(b, c, name)| {
+                let mut cmd = case(&dir, b, c.name, c.fault, c.within, c.devices);
                 cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-                (c.name, cmd.spawn().unwrap())
+                (name, cmd.spawn().unwrap())
             })
             .collect();
         const LAST: &str = "children_leave_with_the_server";
         if wanted(LAST) {
             let ok = std::panic::catch_unwind(|| children_leave_with_the_server(&dir)).is_ok();
             println!("test {LAST} ... {}", if ok { "ok" } else { "FAILED" });
-            failed.extend((!ok).then_some(LAST));
+            failed.extend((!ok).then(|| LAST.to_string()));
         }
         for (name, child) in running {
             let out = child.wait_with_output().unwrap();
@@ -248,24 +336,35 @@ mod linux {
         assert!(failed.is_empty(), "failed: {failed:?}");
     }
 
-    fn case(dir: &Path, name: &str, fault: &str, within: &str, devices: &str) -> Command {
+    fn case(
+        dir: &Path,
+        backend: Backend,
+        name: &str,
+        fault: &str,
+        within: &str,
+        devices: &str,
+    ) -> Command {
+        let first = match backend {
+            Backend::Nvenc => "cuda:0",
+            _ => "renderD128",
+        };
         let mut cmd = Command::new(std::env::current_exe().unwrap());
-        cmd.args([CASE, name])
+        cmd.args([CASE, backend.name(), name])
             .env(NODES, dir.join(devices))
             .env("LD_LIBRARY_PATH", dir)
-            .env("FAKE_VA", fault)
-            .env("FAKE_VA_IN", within)
-            .env("FAKE_VA_ON", "renderD128");
+            .env("FAKE_DRIVER", fault)
+            .env("FAKE_DRIVER_IN", within)
+            .env("FAKE_DRIVER_ON", first);
         cmd
     }
 
     /// Probes as the server does when it starts.
     fn registry() -> Registry {
-        let vaapi = host_providers(true, true, true)
+        let probes = host_providers(true, true, true)
             .into_iter()
-            .filter(|p| p.backend() == Backend::Vaapi)
+            .filter(|p| p.backend() == backend())
             .collect();
-        Registry::probe(vaapi, PROBE_TIMEOUT)
+        Registry::probe(probes, PROBE_TIMEOUT)
     }
 
     /// Probes and returns the devices that can stream.
@@ -283,7 +382,7 @@ mod linux {
 
     fn open_at((width, height): (u32, u32)) -> Result<Box<dyn VideoEncoder>, EncodeError> {
         encoder::open(&EncoderConfig {
-            backend: Backend::Vaapi,
+            backend: backend(),
             codec: Codec::H264,
             width,
             height,
@@ -350,14 +449,16 @@ mod linux {
 
     fn assert_no_driver_here() {
         let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
-        assert!(!maps.contains("libva"), "the server loaded libva");
+        for lib in ["libva", "libcuda", "libnvidia"] {
+            assert!(!maps.contains(lib), "the server loaded {lib}");
+        }
         assert_eq!(children(std::process::id()), Vec::<u32>::new());
     }
 
     fn off() -> Option<String> {
         let off = encoder::turned_off();
         off.into_iter()
-            .find(|(b, _)| *b == Backend::Vaapi)
+            .find(|(b, _)| *b == backend())
             .map(|(_, why)| why)
     }
 
@@ -393,7 +494,7 @@ mod linux {
     }
 
     /// The stream that lost its helper fails at once; one more may start, and a second
-    /// death turns VA-API off.
+    /// death turns the backend off.
     fn a_death_costs_the_helper() {
         for death in 1..=2 {
             let mut enc = open().unwrap();
@@ -416,14 +517,30 @@ mod linux {
         assert_no_driver_here();
     }
 
-    /// Only the first new size waits for a driver that hangs before it streams.
+    /// Only the first new size waits for a driver that hangs before it streams, also when
+    /// two open at the same moment.
     fn a_hang_in_the_preflight() {
-        assert!(open().is_err());
+        probe();
+        let t = Instant::now();
+        std::thread::scope(|s| {
+            for size in [SIZE, (800, 600)] {
+                s.spawn(move || assert!(open_at(size).is_err()));
+            }
+        });
+        assert!(t.elapsed() < PROBE_TIMEOUT * 3 / 2);
         let off = off().expect("off");
         assert!(off.contains("did not finish"), "{off}");
         let t = Instant::now();
         assert!(open_at((640, 480)).is_err());
         assert!(t.elapsed() < Duration::from_secs(1));
+        assert_no_driver_here();
+    }
+
+    /// A driver that crashes before it streams is not used for that size; NVENC stays on.
+    fn a_crash_in_the_preflight() {
+        let why = open().err().unwrap().0;
+        assert!(why.contains("signal"), "{why}");
+        assert_eq!(off(), None);
         assert_no_driver_here();
     }
 
@@ -480,7 +597,13 @@ mod linux {
     /// Neither the probe nor the check before a stream waits for the driver to be unloaded.
     fn a_hang_at_exit_costs_nothing() {
         assert_eq!(probe().len(), 1);
-        streams_from("renderD128");
+        assert_eq!(
+            frame(open_at(SIZE).unwrap().as_mut(), 1, true)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(off(), None);
     }
 
     /// The first device shows garbage in the probe and none later.
@@ -513,7 +636,7 @@ mod linux {
     }
 
     /// An executable that can't be its own helper never calls the driver itself.
-    fn a_program_without_helpers_has_no_vaapi() {
+    fn a_program_without_helpers_has_none() {
         let why = open().err().unwrap().0;
         assert!(why.contains("helper"), "{why}");
         assert_no_driver_here();
@@ -529,8 +652,9 @@ mod linux {
     fn children_leave_with_the_server(dir: &Path) {
         for (n, within) in [(0, PROBE), (0, PREFLIGHT), (3, STREAM)] {
             let hung = dir.join(format!("hung{within}"));
-            let mut server = case(dir, "is_killed", &format!("hang@{n}"), within, ONE)
-                .env("FAKE_VA_HUNG", &hung)
+            let fault = format!("hang@{n}");
+            let mut server = case(dir, Backend::Vaapi, "is_killed", &fault, within, ONE)
+                .env("FAKE_DRIVER_HUNG", &hung)
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .spawn()
