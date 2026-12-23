@@ -4,6 +4,7 @@
 
 use libloading::Library;
 use std::ffi::{c_char, c_int, c_uint, c_void};
+use std::mem::ManuallyDrop;
 
 pub type VADisplay = *mut c_void;
 pub type VAStatus = c_int;
@@ -684,8 +685,6 @@ pub fn read<T: Copy>(b: &[u8]) -> T {
 
 /// libva's entry points.
 pub struct Va {
-    _va: Library,
-    _drm: Library,
     pub get_display_drm: unsafe extern "C" fn(c_int) -> VADisplay,
     pub initialize: unsafe extern "C" fn(VADisplay, *mut c_int, *mut c_int) -> VAStatus,
     pub terminate: unsafe extern "C" fn(VADisplay) -> VAStatus,
@@ -769,14 +768,20 @@ pub struct Va {
 }
 
 impl Va {
+    /// Loads libva for as long as this process lives: unloading it would run exit handlers,
+    /// which may hang, while a probe still has to report.
     #[allow(
         clippy::disallowed_methods,
         reason = "Linux sonames resolve through the system linker path, not a DLL search order"
     )]
     pub fn load() -> Result<Va, String> {
         unsafe {
-            let va = Library::new("libva.so.2").map_err(|e| format!("libva.so.2: {e}"))?;
-            let drm = Library::new("libva-drm.so.2").map_err(|e| format!("libva-drm.so.2: {e}"))?;
+            let open = |name: &str| match Library::new(name) {
+                Ok(l) => Ok(ManuallyDrop::new(l)),
+                Err(e) => Err(format!("{name}: {e}")),
+            };
+            let va = open("libva.so.2")?;
+            let drm = open("libva-drm.so.2")?;
             macro_rules! sym {
                 ($lib:expr, $name:literal) => {
                     *$lib
@@ -815,8 +820,6 @@ impl Va {
                 get_image: sym!(va, "vaGetImage"),
                 put_image: sym!(va, "vaPutImage"),
                 destroy_image: sym!(va, "vaDestroyImage"),
-                _va: va,
-                _drm: drm,
             })
         }
     }

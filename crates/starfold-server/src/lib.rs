@@ -167,7 +167,7 @@ pub fn main() {
         std::process::exit(attach::main(&args[1..]));
     }
     if args.first().map(String::as_str) == Some(encoder::isolate::FLAG) {
-        std::process::exit(encoder::isolate::child_main(&args[1..]));
+        encoder::isolate::exit(encoder::isolate::child_main(&args[1..]));
     }
     #[cfg(any(target_os = "linux", all(windows, target_arch = "x86_64")))]
     if args.first().map(String::as_str) == Some(encoder::HELPER_FLAG) {
