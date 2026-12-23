@@ -5,6 +5,7 @@ use super::super::aom::{
     as_qp, quantizer, references, screen_hash, Aom, Plan, Screen, Screens, SCREENS,
 };
 use super::*;
+use std::os::raw::c_int;
 
 const W: usize = 640;
 const H: usize = 384;
@@ -394,6 +395,7 @@ fn small_return(patches: bool, keep: bool) -> (Stream, usize) {
     let (w, h) = (960, 576);
     let mut s = Stream::open(w, h, if patches { 1500 } else { 2000 }, 4);
     s.enc.stored_screens(keep);
+    s.enc.photo_keys = !patches;
     s.pic.video(0);
     s.frame(None);
     let mut still = vec![1; w * h / 256];
@@ -515,6 +517,113 @@ fn a_return_to_a_stored_screen_costs_a_fraction_of_the_page() {
         b
     });
     assert!(bytes[1] * 4 < bytes[0], "{bytes:?}");
+}
+
+/// Text with moving noise over its first `rows` rows.
+fn partly_photo(rows: usize) -> Picture {
+    let (mut p, mut noise) = (Picture::new(W, H), Picture::new(W, H));
+    noise.video(0);
+    p.y[..rows * W].copy_from_slice(&noise.y[..rows * W]);
+    p
+}
+
+#[test]
+fn a_partly_photo_key_picture_takes_the_finer_quantizer_for_itself_alone() {
+    let mut s = Stream::open(W, H, 4000, 1);
+    let lowest = config(Backend::Libaom, W as u32, H as u32, 4000)
+        .rate
+        .quality as c_int;
+    s.pic = partly_photo(H / 3);
+    s.frame(None);
+    assert_eq!(s.enc.last_quantizer().unwrap(), lowest * 13 / 24);
+    s.pic = partly_photo(H / 4);
+    s.frame(None);
+    assert!(s.enc.last_quantizer().unwrap() >= lowest);
+}
+
+#[test]
+fn a_requested_partly_photo_key_is_coded_at_its_own_speed_and_the_next_at_the_streams() {
+    let keys = |photo_keys: bool| {
+        let mut enc = Stream::open(W, H, 0, 1).enc;
+        enc.photo_keys = photo_keys;
+        let mut pts_ms = 0;
+        let mut code = |enc: &mut Aom, rows: usize| {
+            pts_ms += 33;
+            let opts = EncodeOptions {
+                pts_ms,
+                force_keyframe: true,
+                ..Default::default()
+            };
+            let units = enc.encode(&partly_photo(rows).view(), opts).unwrap();
+            (units[0].data.to_vec(), enc.last_quantizer().unwrap())
+        };
+        code(&mut enc, 0);
+        if !photo_keys {
+            enc.cap_quantizer(13).unwrap();
+        }
+        let photo = code(&mut enc, H / 3);
+        enc.cap_quantizer(63).unwrap();
+        enc.set_rate(RateConfig::new(63.0, 0, 30)).unwrap();
+        (photo, code(&mut enc, 0))
+    };
+    let ((fast, q), after) = keys(true);
+    let ((plain, plain_q), plain_after) = keys(false);
+    assert_eq!((q, plain_q), (13, 13));
+    assert!(fast != plain);
+    assert!(after == plain_after);
+}
+
+#[test]
+fn a_partly_photo_key_at_quality_0_is_not_lossless() {
+    let mut s = Stream::open(W, H, 0, 1);
+    s.enc.set_rate(RateConfig::new(0.0, 0, 30)).unwrap();
+    s.pic = partly_photo(H / 3);
+    s.frame(None);
+    assert_eq!(s.enc.last_quantizer().unwrap(), 13);
+}
+
+#[test]
+fn text_and_full_screen_photo_keep_their_key_picture() {
+    for rows in [0, H] {
+        let key = |photo_keys: bool| {
+            let mut enc = Stream::open(W, H, 4000, 1).enc;
+            enc.photo_keys = photo_keys;
+            let opts = EncodeOptions::default();
+            let units = enc.encode(&partly_photo(rows).view(), opts).unwrap();
+            units[0].data.to_vec()
+        };
+        assert!(key(true) == key(false), "{rows} rows of photo");
+    }
+}
+
+#[test]
+fn a_partly_photo_key_picture_too_large_for_its_rate_stays_as_it_is() {
+    let key = |photo_keys: bool, kbps: u32| {
+        let mut enc = Stream::open(W, H, 4000, 1).enc;
+        enc.photo_keys = photo_keys;
+        enc.set_target(kbps, (W * H) as u64);
+        let opts = EncodeOptions::default();
+        let units = enc.encode(&partly_photo(H / 3).view(), opts).unwrap();
+        units[0].data.to_vec()
+    };
+    let enough = (W * H).div_ceil(2100) as u32;
+    assert!(key(true, enough - 1) == key(false, enough - 1));
+    assert!(key(true, enough) != key(false, enough));
+}
+
+/// With the key's sharpness unknown, a small budget buys a pass coarser than the key.
+#[test]
+fn a_pass_after_a_partly_photo_key_is_finer_than_the_key() {
+    let mut s = Stream::open(W, H, 4000, 1);
+    s.pic = partly_photo(H / 3);
+    s.frame(None);
+    let key = s.enc.last_quantizer().unwrap();
+    s.frame(Some(Refine {
+        max_bytes: Some(12_000),
+        ..FINE
+    }));
+    let pass = s.enc.last_quantizer().unwrap();
+    assert!(pass < key, "{pass} after {key}");
 }
 
 #[test]
