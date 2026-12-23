@@ -134,7 +134,8 @@ method, its caveats and the raw cells. The harness is in [`bench/vs/`](bench/vs)
 
 ## Build from source
 
-Rust (CI builds with 1.93), a C++ compiler, clang and the native libraries. On Ubuntu 24.04:
+Rust (CI builds with the version pinned in [`.github/pins.env`](.github/pins.env)), a C++ compiler,
+clang and the native libraries. On Ubuntu 24.04:
 
 ```sh
 sudo apt install build-essential git clang libclang-dev pkg-config esbuild cmake perl nasm \

@@ -63,7 +63,7 @@ Windows; libyuv, the MinGW-w64 runtime and GCC's runtime libraries on Windows). 
 
 ## From source
 
-Rust (CI builds with 1.93), a C++ compiler, clang, pkg-config and the native libraries. libaom is built from source and linked statically, which also needs cmake 3.16 or newer, perl and, on x86_64, nasm. On Ubuntu 24.04:
+Rust (CI builds with the version pinned in [`.github/pins.env`](https://github.com/kyora-sh/starfold/blob/main/.github/pins.env)), a C++ compiler, clang, pkg-config and the native libraries. libaom is built from source and linked statically, which also needs cmake 3.16 or newer, perl and, on x86_64, nasm. On Ubuntu 24.04:
 
 ```sh
 sudo apt install build-essential clang libclang-dev pkg-config esbuild cmake perl nasm \
