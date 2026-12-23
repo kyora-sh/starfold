@@ -345,6 +345,21 @@ fn fake_child() {
         std::fs::write(dir.join("went"), "").unwrap();
         std::process::exit(0);
     }
+    if mode == "noisy" {
+        let mut out = report_sink();
+        writeln!(out).unwrap();
+        let caps = vec![good(Backend::Vaapi)];
+        let diagnostics = Vec::new();
+        print_report(&mut out, Backend::Vaapi, Probe { caps, diagnostics });
+        let words = b"\na driver's last words\n";
+        let mut stdout = std::io::stdout();
+        stdout
+            .write_all(words)
+            .and_then(|_| stdout.flush())
+            .unwrap();
+        unsafe { libc::write(1, words.as_ptr().cast(), words.len() as _) };
+        exit(0);
+    }
     let _held = fake("sleep", &dir).stdin(Stdio::null()).spawn().unwrap();
     while !dir.join("pid").exists() {
         std::thread::sleep(Duration::from_millis(10));
@@ -448,6 +463,16 @@ fn output_is_read_to_its_end() {
     drop(w);
     let out = Output::new(Some(r)).unwrap();
     assert_eq!(out.finish(Duration::from_secs(5)).unwrap(), b"one\ntwo");
+}
+
+/// What a driver prints isn't taken for the report, whether it goes through the system or the
+/// C runtime.
+#[test]
+fn a_drivers_output_is_not_the_report() {
+    let dir = scratch("probe-noisy");
+    let p = run(fake("noisy", &dir), Backend::Vaapi, Duration::from_secs(20));
+    assert_eq!(p.caps.len(), 1, "{:?}", p.diagnostics);
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 /// The child gets [`GO`] only after it was confined, and runs on once it has.

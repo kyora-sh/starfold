@@ -1,0 +1,98 @@
+name: Windows helpers
+
+# Runs the encoder helper processes on a real Windows; everywhere else that code is only compiled.
+# Started by hand.
+#
+# It proves: a helper starts inside its job object, ends with its stream and with the server, the
+# pipes and the shared pictures work, and a Media Foundation encoder streams from a helper: the
+# software H.264 encoder that comes with Windows.
+# It proves nothing about a graphics card or its driver: the runner has none.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-helpers-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build the tests (cross-compiled on Linux)
+    runs-on: kyora-8x16
+    timeout-minutes: 45
+    env:
+      VCPKG_ROOT: ${{ github.workspace }}/.vcpkg
+      VCPKG_DOWNLOADS: ${{ github.workspace }}/.vcpkg-downloads
+      VCPKGRS_TRIPLET: x64-mingw-static
+      VCPKG_BINARY_SOURCES: clear;files,${{ github.workspace }}/.vcpkg-cache,readwrite
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: true
+          persist-credentials: false
+      - run: cat .github/pins.env >> "$GITHUB_ENV"
+      - name: MinGW, NASM and vcpkg's build tools
+        run: |
+          aptq() { local limit=$1; shift; sudo timeout -k 10 "$limit" env DEBIAN_FRONTEND=noninteractive apt-get -q -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 "$@"; }
+          deps() { aptq 180 update && aptq 720 install -y mingw-w64 nasm cmake ninja-build perl pkg-config libclang-dev esbuild zip unzip jq; }
+          deps || { echo "::warning::package install failed or stalled; repairing and retrying once"; sudo timeout -k 10 180 env DEBIAN_FRONTEND=noninteractive dpkg --configure -a || true; deps; }
+      - uses: actions/cache/restore@v6
+        with:
+          path: .vcpkg-cache
+          key: vcpkg-x64-mingw-static-${{ env.VCPKG_BASELINE }}-x264-libyuv-opus-${{ hashFiles('third_party/x264/**') }}
+      - uses: actions/cache/restore@v6
+        with:
+          path: .vcpkg-downloads
+          key: vcpkg-downloads-${{ env.VCPKG_BASELINE }}-v1
+      - name: libyuv and Opus (vcpkg)
+        run: |
+          mkdir -p .vcpkg-cache .vcpkg-downloads
+          retry() { for i in 1 2 3; do "$@" && return; [ "$i" = 3 ] || sleep $((i * 30)); done; return 1; }
+          retry git clone --quiet --depth 1 --branch "$VCPKG_BASELINE" https://github.com/microsoft/vcpkg "$VCPKG_ROOT"
+          retry "$VCPKG_ROOT/bootstrap-vcpkg.sh" -disableMetrics
+          retry "$VCPKG_ROOT/vcpkg" install libyuv opus --triplet "$VCPKGRS_TRIPLET"
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          targets: x86_64-pc-windows-gnu
+      - name: Build
+        run: |
+          mkdir tests
+          cargo test -p starfold --target x86_64-pc-windows-gnu --locked --no-run --lib --test windows_helpers --message-format=json > build.json
+          jq -r 'select(.executable and .profile.test) | "\(.target.name) \(.executable)"' build.json |
+            while read -r name exe; do cp "$exe" "tests/$name.exe"; done
+          ls -l tests/starfold.exe tests/windows_helpers.exe
+          x86_64-w64-mingw32-objdump -p tests/starfold.exe tests/windows_helpers.exe | grep 'DLL Name' > dlls.txt
+          sort -u dlls.txt
+          if grep -iE 'DLL Name: lib(stdc|gcc|winpthread)' dlls.txt; then
+            echo "::error::the tests need a DLL of MinGW's that Windows doesn't have"
+            exit 1
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-tests
+          path: tests
+          retention-days: 3
+
+  run:
+    name: Run them on Windows
+    needs: build
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows-tests
+      - name: Media Foundation
+        shell: pwsh
+        run: |
+          $dll = "$env:SystemRoot\System32\mfplat.dll"
+          if (-not (Test-Path $dll)) { Install-WindowsFeature Server-Media-Foundation | Format-List }
+          if (-not (Test-Path $dll)) { throw "this runner has no Media Foundation" }
+      - name: Helpers with Windows' own H.264 encoder
+        run: .\windows_helpers.exe
+      - name: Unit tests of the probe children and helpers
+        if: ${{ !cancelled() }}
+        run: .\starfold.exe encoder::isolate encoder::mf encoder::qsv

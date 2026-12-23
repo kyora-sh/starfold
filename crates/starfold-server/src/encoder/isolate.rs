@@ -128,12 +128,17 @@ pub fn child_main(args: &[String]) -> i32 {
     probe_main(args)
 }
 
-/// Ends a child whose report is out, without the exit handlers of the libraries a driver
+/// Ends a child or a helper that is done, without the exit handlers of the libraries a driver
 /// loaded: one that hangs there would hold the child until its deadline.
 pub(crate) fn exit(code: i32) -> ! {
     #[cfg(unix)]
     unsafe {
         libc::_exit(code)
+    }
+    #[cfg(windows)]
+    unsafe {
+        use windows::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+        let _ = TerminateProcess(GetCurrentProcess(), code as u32);
     }
     #[cfg(not(unix))]
     std::process::exit(code)
@@ -284,9 +289,23 @@ pub(super) fn report_sink() -> Box<dyn Write> {
     }
 }
 
-#[cfg(not(unix))]
+/// As on Unix, for Windows' own standard handle and the C runtime's fd 1.
+#[cfg(windows)]
 pub(super) fn report_sink() -> Box<dyn Write> {
-    Box::new(std::io::stdout())
+    use std::os::windows::io::{AsHandle, AsRawHandle};
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::Console::{SetStdHandle, STD_OUTPUT_HANDLE};
+    let (out, err) = (std::io::stdout(), std::io::stderr());
+    let Ok(ours) = out.as_handle().try_clone_to_owned() else {
+        return Box::new(out);
+    };
+    unsafe {
+        if SetStdHandle(STD_OUTPUT_HANDLE, HANDLE(err.as_raw_handle())).is_err() {
+            return Box::new(out);
+        }
+        libc::dup2(2, 1);
+    }
+    Box::new(std::fs::File::from(ours))
 }
 
 /// A backend probed by [`run`]ning a child.

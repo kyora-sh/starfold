@@ -1,7 +1,11 @@
 //! Media Foundation: discovery of the hardware encoder MFTs for each output format, and
 //! EXPERIMENTAL H.264, HEVC and AV1 encoders on them (8-bit 4:2:0, low-latency mode,
-//! IDR + P, an IDR on request). None of this has run on real hardware or on Windows yet:
-//! `--encoder auto` never picks it, only `--encoder mediafoundation` does.
+//! IDR + P, an IDR on request). None of this has run on real hardware yet: `--encoder auto`
+//! never picks it, only `--encoder mediafoundation` does.
+//!
+//! An MFT is the vendor's code, so it only ever runs in another process: the probe's child,
+//! and for streaming one helper per encoder ([`super::remote`]), which the server kills when
+//! it stops answering. The server itself never loads Media Foundation.
 
 #[cfg(windows)]
 mod com;
@@ -10,16 +14,32 @@ mod session;
 #[cfg(test)]
 mod tests;
 
-#[cfg(windows)]
-pub use windows_impl::{child_session, open, Probe};
+use super::remote::{helper::Served, HUNG};
 
-/// A session for `cfg` on `drv`.
-pub(super) fn session(
-    drv: Box<dyn driver::Driver>,
-    cfg: &super::EncoderConfig,
-) -> Result<Box<dyn super::VideoEncoder>, super::EncodeError> {
-    Ok(Box::new(session::Session::new(drv, cfg)?))
+/// Tells encoders with the same label apart by the order Windows lists them in: the second one
+/// is `<label> #2`.
+fn numbered(labels: &[String]) -> Vec<String> {
+    let number = |i: usize| labels[..=i].iter().filter(|l| **l == labels[i]).count();
+    let name = |(i, l): (usize, &String)| match number(i) {
+        1 => l.clone(),
+        n => format!("{l} #{n}"),
+    };
+    labels.iter().enumerate().map(name).collect()
 }
+
+/// Codes a sample on `enc`. An encoder that took too long isn't closed, as it may still be at
+/// work, and the error says that it [`HUNG`].
+fn sample(mut enc: session::Session, width: u32, height: u32) -> Result<(), super::EncodeError> {
+    let r = super::hw::sample_with(&mut enc, width, height, true);
+    if !enc.stopped() {
+        return r;
+    }
+    std::mem::forget(enc);
+    r.map_err(|e| super::EncodeError(format!("{HUNG}: {e}")))
+}
+
+#[cfg(windows)]
+pub use windows_impl::{child_session, helper_main, off, open, provider, Probe};
 
 #[cfg(windows)]
 mod windows_impl {
@@ -27,33 +47,63 @@ mod windows_impl {
         Acceleration, Chroma, EncoderCapability, Probe as Found, ProbeProvider, ProbeStatus,
         ProfileCapability,
     };
-    use super::super::{hw, Backend, Codec, EncodeError, EncoderConfig, VideoEncoder};
+    use super::super::remote::{helper, Kind, Policy, MOVED, TIMING};
+    use super::super::{hw, isolate, Backend, Codec, EncodeError, EncoderConfig, VideoEncoder};
     use super::com::{self, MfDriver};
-    use windows::Win32::Media::MediaFoundation::{
-        IMFActivate, MFT_ENUM_HARDWARE_VENDOR_ID_Attribute, MFT_FRIENDLY_NAME_Attribute,
-    };
+    use super::session::Session;
+    use super::{numbered, sample};
+    use windows::Win32::Media::MediaFoundation::IMFActivate;
 
     /// The side of the picture a probe encodes: the smallest `open` codes.
     const SAMPLE_SIDE: u32 = 128;
 
     const CODECS: [Codec; 3] = [Codec::H264, Codec::Hevc, Codec::Av1];
 
-    /// The hardware MFTs that encode `codec`, best first, each with its device name.
+    /// Media Foundation as its helpers run it.
+    static KIND: Kind = Kind {
+        backend: Backend::MediaFoundation,
+        name: "Media Foundation",
+        codecs: &CODECS,
+        low_power: false,
+    };
+
+    /// This process's Media Foundation.
+    static POLICY: Policy = Policy::new(&KIND, TIMING);
+
+    /// Why Media Foundation is off in this process, as it stands now.
+    pub fn off() -> Option<String> {
+        POLICY.off()
+    }
+
+    /// The MFTs that encode `codec`, best first, each with its [`com::label`], [`numbered`].
     fn encoders(codec: Codec) -> Result<Vec<(String, IMFActivate)>, String> {
         com::com()?;
         let mf = com::mf()?;
         let subtype = com::subtype(codec).ok_or_else(|| format!("no {codec:?} subtype"))?;
         let all = unsafe { mf.encoders(subtype) }?;
-        Ok(all
-            .into_iter()
-            .map(|a| (unsafe { com::device(&a) }, a))
-            .collect())
+        let labels: Vec<_> = all.iter().map(|a| unsafe { com::label(a) }).collect();
+        Ok(numbered(&labels).into_iter().zip(all).collect())
     }
 
-    fn open_on(a: &IMFActivate, cfg: &EncoderConfig) -> Result<Box<dyn VideoEncoder>, EncodeError> {
-        super::session(Box::new(MfDriver::open(a)?), cfg)
+    fn open_on(a: &IMFActivate, cfg: &EncoderConfig) -> Result<Session, EncodeError> {
+        Session::new(Box::new(MfDriver::open(a)?), cfg)
     }
 
+    /// A session for `cfg` on the MFT the probe called `device`.
+    fn open_named(device: &str, cfg: &EncoderConfig) -> Result<Session, EncodeError> {
+        let all = encoders(cfg.codec).map_err(EncodeError)?;
+        match all.iter().find(|(d, _)| d == device) {
+            Some((_, a)) => open_on(a, cfg),
+            None => Err(EncodeError(format!("{MOVED}: no such encoder"))),
+        }
+    }
+
+    /// The probe in a process of its own, for [`open`] to keep to the encoders it verifies.
+    pub fn provider(child: isolate::Child) -> Box<dyn ProbeProvider> {
+        POLICY.provider(child)
+    }
+
+    /// Every encoder in this process, one after the other.
     pub struct Probe;
 
     impl ProbeProvider for Probe {
@@ -72,14 +122,7 @@ mod windows_impl {
                     }
                     Err(e) => return Found::failed(Backend::MediaFoundation, e),
                 };
-                for (_, a) in mfts {
-                    let name = unsafe { com::string(&a, &MFT_FRIENDLY_NAME_Attribute) }
-                        .unwrap_or_default();
-                    let id =
-                        match unsafe { com::string(&a, &MFT_ENUM_HARDWARE_VENDOR_ID_Attribute) } {
-                            Some(v) => format!("{name} ({v})"),
-                            None => name,
-                        };
+                for (id, a) in mfts {
                     let mut c = EncoderCapability::new(
                         codec,
                         Backend::MediaFoundation,
@@ -103,8 +146,7 @@ mod windows_impl {
             SAMPLE_SIDE,
             30,
         );
-        let r = open_on(a, &cfg)
-            .and_then(|mut enc| hw::sample_with(enc.as_mut(), SAMPLE_SIDE, SAMPLE_SIDE, true));
+        let r = open_on(a, &cfg).and_then(|enc| sample(enc, SAMPLE_SIDE, SAMPLE_SIDE));
         match r {
             Ok(()) => {
                 let profile = if c.codec == Codec::H264 {
@@ -121,41 +163,25 @@ mod windows_impl {
         }
     }
 
-    /// Opens a Media Foundation encoder for `cfg` on the first hardware MFT that takes
-    /// it. Each MFT's session is first opened and run in a child process (when this
-    /// executable takes `--probe-encoders`); one that crashes, hangs or fails there is
-    /// never opened here.
+    /// Opens a Media Foundation encoder for `cfg` in a helper process, on the first MFT that
+    /// takes it of those the probe verified its codec on. On each, each new session is first
+    /// opened and run in a child process; one that crashes or fails there is never streamed
+    /// from, one that hangs there turns Media Foundation off.
     pub fn open(cfg: &EncoderConfig) -> Result<Box<dyn VideoEncoder>, EncodeError> {
-        let mut last = EncodeError(format!(
-            "no hardware Media Foundation {:?} encoder",
-            cfg.codec
-        ));
-        for (device, a) in encoders(cfg.codec).map_err(EncodeError)? {
-            let pre = hw::preflight(cfg, &device, |spec| {
-                super::super::isolate::session(
-                    Backend::MediaFoundation,
-                    spec,
-                    super::super::caps::PROBE_TIMEOUT,
-                )
-            });
-            match pre.and_then(|()| open_on(&a, cfg)) {
-                Ok(enc) => return Ok(enc),
-                Err(e) => last = EncodeError(format!("{device}: {}", e.0)),
-            }
-        }
-        Err(last)
+        Ok(Box::new(POLICY.open(cfg)?))
     }
 
-    /// The child's side of [`open`]: opens the session `spec` names on its MFT and
-    /// encodes a sample, in-process.
+    /// The helper's side of [`open`]: serves the session the server asks for, on its MFT.
+    pub fn helper_main() -> i32 {
+        helper::serve_here(|cfg, o| Ok((open_named(&o.device, cfg)?, o.device.clone())))
+    }
+
+    /// The child's side of [`open`]: opens the session `spec` names on its MFT and encodes a
+    /// sample, in-process.
     pub fn child_session(spec: &str) -> Result<(), String> {
         let (cfg, device) = hw::parse_spec(Backend::MediaFoundation, spec)
             .ok_or_else(|| format!("bad session {spec:?}"))?;
-        let (_, a) = encoders(cfg.codec)?
-            .into_iter()
-            .find(|(d, _)| *d == device)
-            .ok_or_else(|| format!("no MFT {device}"))?;
-        let mut enc = open_on(&a, &cfg)?;
-        hw::sample_with(enc.as_mut(), cfg.width, cfg.height, true).map_err(String::from)
+        let enc = open_named(&device, &cfg)?;
+        sample(enc, cfg.width, cfg.height).map_err(String::from)
     }
 }

@@ -1,6 +1,10 @@
-use super::driver::{Api, Driver, Format, Value, RC_CBR, RC_QUALITY};
-use super::session;
+use super::driver::{Api, Driver, Format, Value, LATE, RC_CBR, RC_QUALITY};
+use super::session::Session;
+use crate::encoder::caps::Probe;
 use crate::encoder::hw::sample_config;
+use crate::encoder::remote::helper::{serve, Frames, Served, DONE, STOPPED_EXIT};
+use crate::encoder::remote::proto::{Decoder, Open, Rate, Reply, Request};
+use crate::encoder::remote::{Kind, Policy, TIMING};
 use crate::encoder::{
     AccessUnit, Backend, Codec, EncodeError, EncodeOptions, EncoderConfig, FrameView, RateConfig,
     VideoEncoder,
@@ -47,6 +51,7 @@ enum Call {
     Set(Api, Value),
     Begin,
     Encode,
+    Closed,
 }
 
 struct Fake {
@@ -54,6 +59,8 @@ struct Fake {
     codec: Codec,
     refuse: Vec<Api>,
     fail_encode: Option<usize>,
+    /// What that failure says.
+    says: &'static str,
     /// Codes this frame (0-based) as a key frame unasked.
     own_key: Option<usize>,
     /// Ignores forced key frames.
@@ -70,6 +77,7 @@ impl Fake {
             codec,
             refuse: Vec::new(),
             fail_encode: None,
+            says: "injected",
             own_key: None,
             no_idr: false,
             key_asked: false,
@@ -108,11 +116,21 @@ impl Driver for Fake {
         self.frames += 1;
         let asked = std::mem::take(&mut self.key_asked);
         if self.fail_encode == Some(n) {
-            return Err(EncodeError("injected".into()));
+            return Err(EncodeError(self.says.into()));
         }
         let key = (asked && !self.no_idr) || self.own_key == Some(n);
         Ok(bitstream(self.codec, key))
     }
+}
+
+impl Drop for Fake {
+    fn drop(&mut self) {
+        self.log.lock().unwrap().push(Call::Closed);
+    }
+}
+
+fn session(drv: Box<dyn Driver>, c: &EncoderConfig) -> Result<Box<dyn VideoEncoder>, EncodeError> {
+    Ok(Box::new(Session::new(drv, c)?))
 }
 
 fn cfg(codec: Codec, w: u32, h: u32, kbps: u32) -> EncoderConfig {
@@ -428,4 +446,152 @@ fn a_key_frame_missing_parameter_sets_is_an_error() {
         .unit(annexb(&[H264_SPS, &[0x65, 0x88, 0x84]]), 0, true)
         .is_err());
     assert!(s.unit(bitstream(Codec::H264, true), 1, true).is_ok());
+}
+
+/// What a helper answers to an H.264 session on `fake` that gets `requests`, and how it exits.
+fn served(fake: Fake, requests: &[Request]) -> (Vec<Reply>, i32) {
+    struct Grey(Vec<u8>);
+    impl Frames for Grey {
+        fn bytes(&self) -> &[u8] {
+            &self.0
+        }
+    }
+    let rate = Rate {
+        max_kbps: 4000,
+        buf_kbit: 0,
+        fps: 30,
+        quality: 24.0,
+    };
+    let open = Open {
+        codec: Codec::H264,
+        width: 320,
+        height: 240,
+        fps: 30,
+        rate,
+        slot_size: 320 * 240 * 3 / 2,
+        slots: 1,
+        section: 0,
+        luid: 0,
+        device: "an encoder".into(),
+    };
+    let mut input = Request::Open(open).bytes();
+    input.extend(requests.iter().flat_map(Request::bytes));
+    let mut out = Vec::new();
+    let code = serve(
+        input.as_slice(),
+        &mut out,
+        |o| Ok(Box::new(Grey(vec![128; o.slot_size as usize])) as Box<dyn Frames>),
+        |cfg, o| Ok((Session::new(Box::new(fake), cfg)?, o.device.clone())),
+    );
+    let mut dec = Decoder::default();
+    dec.push(&out);
+    let replies = std::iter::from_fn(|| dec.next().unwrap())
+        .map(|b| Reply::parse(&b).unwrap())
+        .collect();
+    (replies, code)
+}
+
+fn a_frame(key: bool) -> Request {
+    Request::Frame {
+        slot: 0,
+        pts: 0,
+        key,
+    }
+}
+
+#[test]
+fn a_helper_serves_a_session() {
+    let (fake, log) = Fake::new(Codec::H264);
+    let faster = Request::Rate(Rate {
+        max_kbps: 9000,
+        buf_kbit: 0,
+        fps: 30,
+        quality: 24.0,
+    });
+    let asked = [a_frame(false), a_frame(false), faster, a_frame(true)];
+    let (replies, code) = served(fake, &asked);
+    assert_eq!(code, DONE);
+    assert!(matches!(&replies[0], Reply::Opened { name, .. } if name == "an encoder"));
+    let keys: Vec<_> = replies[1..]
+        .iter()
+        .map(|r| match r {
+            Reply::Done { units, .. } => Some(units[0].key),
+            Reply::RateSet => None,
+            r => panic!("{r:?}"),
+        })
+        .collect();
+    assert_eq!(keys, [Some(true), Some(false), None, Some(true)]);
+    let calls = take(&log);
+    assert!(calls.contains(&Call::Set(Api::MeanBitRate, Value::U32(9_000_000))));
+    assert_eq!(calls.last(), Some(&Call::Closed));
+}
+
+/// An encoder that takes too long may still write into the session's buffers: the helper says
+/// so and leaves without closing it. After any other error it goes on.
+#[test]
+fn a_late_frame_ends_the_helper_and_an_error_does_not() {
+    let (mut fake, log) = Fake::new(Codec::H264);
+    (fake.fail_encode, fake.says) = (Some(1), LATE);
+    let (replies, code) = served(fake, &[a_frame(false), a_frame(false), a_frame(false)]);
+    assert_eq!(code, STOPPED_EXIT);
+    assert_eq!(replies.len(), 3, "{replies:?}");
+    assert!(matches!(&replies[2], Reply::Error { stopped: true, reason } if reason == LATE));
+    assert!(!take(&log).contains(&Call::Closed));
+
+    let (mut fake, _) = Fake::new(Codec::H264);
+    fake.fail_encode = Some(1);
+    let (replies, code) = served(fake, &[a_frame(false), a_frame(false), a_frame(false)]);
+    assert_eq!(code, DONE);
+    assert!(matches!(&replies[2], Reply::Error { stopped: false, .. }));
+    assert!(matches!(&replies[3], Reply::Done { units, .. } if units[0].key));
+    assert_eq!(<Session as Served>::BACKEND, Backend::MediaFoundation);
+}
+
+#[test]
+fn a_late_trial_leaves_the_encoder_open() {
+    for (says, closed) in [(LATE, false), ("injected", true)] {
+        let (mut fake, log) = Fake::new(Codec::H264);
+        (fake.fail_encode, fake.says) = (Some(0), says);
+        let enc = Session::new(Box::new(fake), &cfg(Codec::H264, 160, 160, 2000)).unwrap();
+        assert!(super::sample(enc, 160, 160).is_err());
+        assert_eq!(take(&log).contains(&Call::Closed), closed, "{says}");
+    }
+}
+
+/// An encoder that hangs while a stream is tried out turns the backend off, so that no other
+/// size waits for it again. One that only fails costs that size.
+#[test]
+fn a_hang_in_the_trial_turns_the_backend_off() {
+    static KIND: Kind = Kind {
+        backend: Backend::MediaFoundation,
+        name: "Media Foundation",
+        codecs: &[Codec::H264],
+        low_power: false,
+    };
+    for (says, off) in [(LATE, true), ("injected", false)] {
+        let policy = Policy::new(&KIND, TIMING);
+        let device = format!("an encoder: {says}");
+        let c = cfg(Codec::H264, 160, 160, 2000);
+        let r = policy.trial(&c, &device, |_| {
+            let (mut fake, _) = Fake::new(Codec::H264);
+            (fake.fail_encode, fake.says) = (Some(1), says);
+            let enc = Session::new(Box::new(fake), &c).unwrap();
+            let e = super::sample(enc, 160, 160).unwrap_err();
+            Some(Probe::failed(Backend::MediaFoundation, String::from(e)))
+        });
+        assert!(r.unwrap_err().0.contains(says));
+        assert_eq!(policy.off().is_some(), off, "{says}: {:?}", policy.off());
+        let mut tried = false;
+        let r = policy.trial(&cfg(Codec::H264, 320, 160, 2000), &device, |_| {
+            tried = true;
+            Some(Probe::default())
+        });
+        assert_eq!((tried, r.is_err()), (!off, off), "{says}");
+    }
+}
+
+#[test]
+fn encoders_with_the_same_label_are_told_apart() {
+    let labels = ["a", "b", "a", "a"].map(String::from);
+    assert_eq!(super::numbered(&labels), ["a", "b", "a #2", "a #3"]);
 }

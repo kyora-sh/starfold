@@ -262,7 +262,7 @@ pub fn serve_here<S: Served>(
         open,
     );
     if code == STOPPED_EXIT {
-        std::process::exit(code);
+        crate::encoder::isolate::exit(code);
     }
     code
 }
@@ -294,6 +294,8 @@ pub fn main(args: &[String]) -> i32 {
         #[cfg(target_os = "linux")]
         [b] if b == Backend::Vaapi.name() => crate::encoder::vaapi::helper_main(),
         [b] if b == Backend::Nvenc.name() => crate::encoder::nvenc::helper_main(),
+        #[cfg(windows)]
+        [b] if b == Backend::MediaFoundation.name() => crate::encoder::mf::helper_main(),
         #[cfg(all(windows, target_arch = "x86_64"))]
         [b, rest @ ..] if b == Backend::Qsv.name() => crate::encoder::qsv::helper_main(rest),
         _ => {

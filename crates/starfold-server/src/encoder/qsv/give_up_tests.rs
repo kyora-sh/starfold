@@ -21,7 +21,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const T: Timing = Timing {
-    open: Duration::from_millis(300),
+    open: Duration::from_secs(2),
     frame: Duration::from_millis(300),
     grace: Duration::from_secs(1),
 };

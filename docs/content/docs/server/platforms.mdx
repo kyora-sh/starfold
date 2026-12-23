@@ -113,7 +113,7 @@ For the microphone, install a virtual audio cable such as [VB-CABLE](https://vb-
 
 Dynamic resolution picks the largest display mode that fits the viewer's window, and Windows restores the original mode when starfold exits. `--microphone-fifo` and the rounded-corner flags don't apply, and `--listen-unix` and `starfold attach` are Linux-only.
 
-The experimental NVENC and Intel Quick Sync encoders (`--encoder nvenc`, and `--encoder qsv`, 64-bit only) run in helper processes that are created inside a job object, which needs Windows 10 1607 / Server 2016 or later; on an older system they are unavailable.
+The experimental NVENC, Media Foundation and Intel Quick Sync encoders (`--encoder nvenc`, `mediafoundation`, and `qsv`, 64-bit only) run in helper processes that are created inside a job object, which needs Windows 10 1607 / Server 2016 or later; on an older system they are unavailable.
 
 To build on Windows, use Rust, [vcpkg](https://vcpkg.io), cmake, perl, nasm and esbuild (add `x264` to the `vcpkg install` for `--features x264`):
 

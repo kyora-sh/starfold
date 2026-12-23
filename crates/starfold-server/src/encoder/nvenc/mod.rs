@@ -333,25 +333,7 @@ impl Probing<'_> {
 
 /// The probe in a process of its own, for [`open`] to keep to the devices it verifies.
 pub fn provider(child: isolate::Child) -> Box<dyn ProbeProvider> {
-    Box::new(Remembered(child))
-}
-
-struct Remembered(isolate::Child);
-
-impl ProbeProvider for Remembered {
-    fn backend(&self) -> Backend {
-        self.0.backend()
-    }
-
-    fn probe(&self) -> Found {
-        let found = self.0.probe();
-        POLICY.remember(&found.caps);
-        found
-    }
-
-    fn bounded(&self) -> bool {
-        self.0.bounded()
-    }
+    POLICY.provider(child)
 }
 
 /// Every device in this process, one after the other.

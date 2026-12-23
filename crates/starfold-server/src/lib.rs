@@ -171,7 +171,7 @@ pub fn main() {
     }
     #[cfg(any(target_os = "linux", windows))]
     if args.first().map(String::as_str) == Some(encoder::HELPER_FLAG) {
-        std::process::exit(encoder::helper_main(&args[1..]));
+        encoder::isolate::exit(encoder::helper_main(&args[1..]));
     }
     let prebound = prebind(&args);
     encoder::isolate::enable();
@@ -273,9 +273,10 @@ fn unblock_shutdown_signals(blocked: &libc::sigset_t) {
 
 /// Runs the server with these command-line flags (without the program name) until it's
 /// told to stop. Takes over the calling thread, which on macOS has to be the main thread.
-/// Called directly (not through [`main`]), it probes the hardware encoders in-process, so
-/// a driver that crashes there takes the server with it; and it refuses --listen-unix,
-/// which binds before any thread starts, something only [`main`] can promise.
+/// Called directly (not through [`main`]), it has no helper processes: the experimental
+/// hardware encoders are unavailable, and VideoToolbox is probed in-process, so a driver that
+/// crashes there takes the server with it. It also refuses --listen-unix, which binds before
+/// any thread starts, something only [`main`] can promise.
 pub fn run(args: impl IntoIterator<Item = String>) {
     run_with(args.into_iter().collect(), None);
 }

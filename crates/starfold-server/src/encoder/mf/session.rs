@@ -1,11 +1,12 @@
 //! One Media Foundation session: low-latency mode, no B frames, one reference, an IDR on
 //! request through `CODECAPI_AVEncVideoForceKeyFrame`, CBR or constant QP.
 
-use super::driver::{Api, Driver, Format, Value, RC_CBR, RC_QUALITY};
+use super::driver::{Api, Driver, Format, Value, LATE, RC_CBR, RC_QUALITY};
 use crate::encoder::hw::{self, Rc};
+use crate::encoder::remote::helper::Served;
 use crate::encoder::{
-    AccessUnit, Codec, ColorInfo, EncodeError, EncodeOptions, EncoderConfig, FrameView, RateConfig,
-    VideoEncoder,
+    AccessUnit, Backend, Codec, ColorInfo, EncodeError, EncodeOptions, EncoderConfig, FrameView,
+    RateConfig, VideoEncoder,
 };
 
 /// `MF_MT_AVG_BITRATE` of a constant-QP session, which still needs one to pick a level.
@@ -18,6 +19,8 @@ pub struct Session {
     rc: Rc,
     /// The next picture must be an IDR: first frame, or the last encode failed.
     need_idr: bool,
+    /// A frame took too long.
+    late: bool,
     stream: hw::Stream,
 }
 
@@ -75,6 +78,7 @@ impl Session {
             size,
             rc,
             need_idr: true,
+            late: false,
             stream: hw::Stream::new(
                 "Media Foundation",
                 cfg.codec,
@@ -115,7 +119,9 @@ impl VideoEncoder for Session {
         if idr {
             set(self.drv.as_mut(), Api::ForceKeyFrame, Value::U32(1))?;
         }
-        let data = self.drv.encode(f)?;
+        let data = self.drv.encode(f);
+        self.late |= data.as_ref().is_err_and(|e| e.0.starts_with(LATE));
+        let data = data?;
         let au = self.stream.unit(data, opts.pts_ms, idr)?;
         self.need_idr = false;
         Ok(au.into_iter().collect())
@@ -123,5 +129,17 @@ impl VideoEncoder for Session {
 
     fn drain(&mut self) -> Result<Vec<AccessUnit>, EncodeError> {
         Ok(Vec::new())
+    }
+}
+
+impl Served for Session {
+    const BACKEND: Backend = Backend::MediaFoundation;
+
+    fn low_power(&self) -> Option<bool> {
+        None
+    }
+
+    fn stopped(&self) -> bool {
+        self.late
     }
 }

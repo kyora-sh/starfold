@@ -1,8 +1,8 @@
 //! A hardware encoder in a helper process, from the server's side: every call into the
 //! driver happens in the helper, one per encoder, and the server only talks to it
 //! ([`proto`]) and kills it. A call already inside the driver can't be stopped in the process
-//! that made it, nor a crash there survived; a process can be ended. VA-API on Linux,
-//! Quick Sync on Windows and NVENC on both run this way.
+//! that made it, nor a crash there survived; a process can be ended. VA-API on Linux, Quick
+//! Sync and Media Foundation on Windows and NVENC on both run this way.
 //!
 //! - Every request has a deadline: opening 10 s, a frame or a rate change 2 s. The caller
 //!   waits for the reply until then, and a watchdog thread holds the server to it as well;
@@ -22,7 +22,7 @@ pub mod helper;
 pub mod proc;
 pub mod proto;
 
-use crate::encoder::caps::{EncoderCapability, Probe, PROBE_TIMEOUT};
+use crate::encoder::caps::{EncoderCapability, Probe, ProbeProvider, PROBE_TIMEOUT};
 use crate::encoder::{
     hw, isolate, AccessUnit, Backend, Codec, ColorInfo, EncodeError, EncodeOptions, EncoderConfig,
     FrameView, RateConfig, VideoEncoder,
@@ -51,7 +51,7 @@ pub enum Device<'a> {
     #[cfg(any(windows, test))]
     Luid(u64),
     /// What the backend's probe calls it: for VA-API a render node and its driver, for NVENC a
-    /// CUDA device's number and its GPU.
+    /// CUDA device's number and its GPU, for Media Foundation an encoder and its adapter.
     Named(&'a str),
 }
 
@@ -72,6 +72,10 @@ pub const TIMING: Timing = Timing {
 
 /// How the refusal of a device starts that isn't the one the probe found under its name.
 pub const MOVED: &str = "it changed since the probe";
+
+/// How the report of a child starts whose driver took too long for a picture, though the child
+/// itself was done in time.
+pub const HUNG: &str = "the driver hung";
 
 /// How often the watchdog looks.
 const WATCH: Duration = Duration::from_millis(20);
@@ -202,6 +206,12 @@ impl Policy {
         *self.devices() = devices;
     }
 
+    /// The probe in a process of its own, for [`Policy::open`] to keep to the devices it
+    /// verifies.
+    pub fn provider(&'static self, child: isolate::Child) -> Box<dyn ProbeProvider> {
+        Box::new(Remembered(self, child))
+    }
+
     /// Opens a session for `cfg` on the first device that takes it of those the probe verified
     /// its codec on. One that changed since is left alone until the next probe, so that no other
     /// size starts its new driver.
@@ -233,26 +243,38 @@ impl Policy {
     }
 
     /// Opens a session for `cfg` on `device` in a helper, once a child process has opened and
-    /// checked one like it there. A child that hangs gives the backend up, as a helper does,
-    /// before the next one waiting for its turn starts another.
+    /// checked one like it there.
     fn open_on(&'static self, cfg: &EncoderConfig, device: &str) -> Result<Remote, EncodeError> {
         let backend = self.kind.backend;
         #[cfg(unix)]
         let spawn = |s: &Section| proc::spawn_helper(backend, s);
         #[cfg(windows)]
         let spawn = |_: &Section| proc::spawn_helper(backend, &[]);
+        self.trial(cfg, device, |spec| {
+            isolate::session(backend, spec, PROBE_TIMEOUT)
+        })
+        .and_then(|()| Remote::start(self, spawn, cfg, Device::Named(device)))
+    }
+
+    /// Tries `cfg` on `device` in `child`, once per session. A hang there gives the backend up,
+    /// as a helper's does, before the next one waiting for its turn starts another child.
+    pub fn trial(
+        &self,
+        cfg: &EncoderConfig,
+        device: &str,
+        child: impl FnOnce(&str) -> Option<Probe>,
+    ) -> Result<(), EncodeError> {
         hw::preflight(cfg, device, |spec| {
             if let Some(off) = self.off() {
-                return Some(Probe::failed(backend, off));
+                return Some(Probe::failed(self.kind.backend, off));
             }
-            let found = isolate::session(backend, spec, PROBE_TIMEOUT)?;
+            let found = child(spec)?;
             let mut why = found.diagnostics.iter().map(|d| &d.reason);
-            if let Some(why) = why.find(|r| r.contains(isolate::LATE)) {
+            if let Some(why) = why.find(|r| r.contains(isolate::LATE) || r.starts_with(HUNG)) {
                 self.give_up(&format!("{device}: {why}"), None);
             }
             Some(found)
         })
-        .and_then(|()| Remote::start(self, spawn, cfg, Device::Named(device)))
     }
 
     /// Helpers started so far.
@@ -433,6 +455,24 @@ impl Policy {
             self.missed(&proc, what);
         }
         self.lock().off.is_some()
+    }
+}
+
+struct Remembered(&'static Policy, isolate::Child);
+
+impl ProbeProvider for Remembered {
+    fn backend(&self) -> Backend {
+        self.1.backend()
+    }
+
+    fn probe(&self) -> Probe {
+        let found = self.1.probe();
+        self.0.remember(&found.caps);
+        found
+    }
+
+    fn bounded(&self) -> bool {
+        self.1.bounded()
     }
 }
 

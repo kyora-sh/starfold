@@ -40,6 +40,9 @@ pub struct Format {
     pub bps: u32,
 }
 
+/// How the error starts of a frame that took too long: the encoder may still be at it.
+pub const LATE: &str = "Media Foundation took longer than";
+
 pub trait Driver: Send {
     /// Sets the output type, then the NV12 input type.
     fn set_types(&mut self, f: &Format) -> Result<(), EncodeError>;
