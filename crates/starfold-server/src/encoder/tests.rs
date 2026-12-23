@@ -11,6 +11,8 @@ mod scroll;
 #[cfg(x264_kept_refs)]
 mod x264_kept;
 #[cfg(feature = "x264")]
+mod x264_map;
+#[cfg(feature = "x264")]
 mod x264_streams;
 #[cfg(x264_true_qp)]
 mod x264_true_qp;

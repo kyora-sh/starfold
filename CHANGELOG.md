@@ -9,6 +9,7 @@
 - With `--enable-resize`, the server no longer drops a request for the size the desktop had when a restart of the capture began
 - The Python client's source archive on PyPI uses POSIX (pax) tar headers. PyPI is going to require them and warned about 0.5.0's GNU-style ones
 - x264 with `--crf` below 1 no longer switches silently to lossless coding in a profile browsers don't decode. The encoder refuses to open with a message, and the automatic choice falls back to another encoder
+- x264 with `--preset superfast` or slower and two or more encoder threads no longer reads memory that starfold has already freed, which could change the stream slightly from run to run. This affects 0.3.2 to 0.5.0, where two or more threads are the default from 8 CPUs up. The default preset, `ultrafast`, was never affected
 - When libaom chooses intra block copy over a palette in an AV1 key picture, it now encodes the block with the transform its cost estimate assumes (fix from upstream libaom)
 
 ### Features
