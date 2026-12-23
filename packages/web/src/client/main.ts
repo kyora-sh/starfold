@@ -92,14 +92,18 @@ function main() {
 	const useVideo =
 		params.get('present') !== 'canvas' &&
 		typeof MediaStreamTrackGenerator !== 'undefined';
+	/** opening audio holds the page's thread, so the browser draws the first picture before it. */
+	const startAudio = () => {
+		clearTimeout(audioTimer);
+		setTimeout(audio.start);
+	};
 	let firstFrame = false;
 	const onFirstPaint = () => {
 		if (firstFrame) return;
 		firstFrame = true;
 		window.starfoldFirstFrame = performance.now();
 		window.dispatchEvent(new Event('starfold:firstframe'));
-		clearTimeout(audioTimer);
-		audio.start();
+		requestAnimationFrame(startAudio);
 	};
 	const video = createVideo(app, canvas, useVideo, cursor.apply, onFirstPaint);
 	const clipboard = createClipboard(app);
