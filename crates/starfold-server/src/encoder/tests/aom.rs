@@ -1216,3 +1216,31 @@ fn a_failed_return_restores_rate_control_and_forgets_the_pictures() {
         assert!(q > 50, "resize {resize}, q {q}");
     }
 }
+
+fn changed(s: &Switches) -> [bool; 2] {
+    let [.., before, after] = s.frames.as_slice() else {
+        unreachable!()
+    };
+    [0..80 * W, 80 * W..H * W].map(|rows| before[rows.clone()] != after[rows])
+}
+
+#[test]
+fn an_active_map_holds_until_it_is_cleared() {
+    for threads in [1, 2, 4] {
+        let mut s = Switches::with_threads(33, threads);
+        s.show(&page(1, 0));
+        let mut map = vec![1; W * H / 256];
+        map[80 / 16 * W / 16..].fill(0);
+        s.enc.set_active_map(Some(&mut map)).unwrap();
+        let mut p = page(1, 0);
+        p.y.fill(90);
+        for _ in 0..2 {
+            s.show(&p);
+            assert!(!changed(&s)[1], "{threads} threads");
+        }
+        s.enc.set_active_map(None).unwrap();
+        s.show(&p);
+        assert!(changed(&s)[1], "{threads} threads");
+        s.check();
+    }
+}

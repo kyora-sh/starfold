@@ -358,6 +358,23 @@ impl Aom {
         }
     }
 
+    /// The blocks the next pictures leave out (0), or none again. They keep the last picture's
+    /// pixels.
+    pub(super) fn set_active_map(&mut self, map: Option<&mut [u8]>) -> Result<(), EncodeError> {
+        let mut m = ffi::aom_active_map_t {
+            active_map: map.map_or(ptr::null_mut(), |m| m.as_mut_ptr()),
+            rows: self.cfg.g_h.div_ceil(16),
+            cols: self.cfg.g_w.div_ceil(16),
+        };
+        let id = ffi::aome_enc_control_id_AOME_SET_ACTIVEMAP as c_int;
+        let r = unsafe { ffi::aom_codec_control(&mut *self.ctx, id, &mut m as *mut _) };
+        if r == ffi::aom_codec_err_t_AOM_CODEC_OK {
+            Ok(())
+        } else {
+            Err(self.error("active map"))
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn stored_screens(&mut self, on: bool) {
         self.kept = on.then(|| Box::new(Kept::new(self.sharpness.qp.len())));

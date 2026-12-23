@@ -109,7 +109,7 @@ Check them there with sha256sum -c *.sha256 (macOS: shasum -a 256 -c *.sha256).
 
 Native Linux build
 Install Rust and the native dependencies in README.md. From the archive root,
-restore libaom and unpack its patch and the locked Rust crates.
+restore libaom and unpack its patches and the locked Rust crates.
   mkdir -p crates/starfold-aom-sys/aom
   tar -xzf ../${aom#*/} -C crates/starfold-aom-sys/aom
   tar -xzf ../starfold-aom-sys-patches.tar.gz -C crates/starfold-aom-sys

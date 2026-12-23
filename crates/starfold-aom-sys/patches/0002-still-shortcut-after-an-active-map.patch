@@ -1,0 +1,20 @@
+libaom's shortcut for still blocks back on right after an active map, on libaom main
+d55148739ff4b10542a3d4ec080170d5cf08caf8. starfold's own; not upstream.
+
+starfold gives the pictures that sharpen a still screen an active map (AOME_SET_ACTIVEMAP) and
+clears it after each. Clearing it leaves active_map.enabled set until the next picture's
+av1_apply_active_map(), but the speed features are chosen before that, so the next picture, which
+has no map, still lost set_zeromv_skip_based_on_source_sad: 5.8 million more instructions for a
+small change on a still 1080p screen. A map that leaves nothing out no longer turns it off.
+
+--- a/av1/encoder/speed_features.c
++++ b/av1/encoder/speed_features.c
+@@ -2206,7 +2206,7 @@
+ 
+   // This speed feature is causing artifacts with active_maps enabled, so
+   // disable for now.
+-  if (cpi->active_map.enabled)
++  if (cpi->active_map.enabled && cpi->rc.percent_blocks_inactive > 0)
+     sf->rt_sf.set_zeromv_skip_based_on_source_sad = 0;
+ 
+   if (is_one_pass_rt_lag_params(cpi)) {

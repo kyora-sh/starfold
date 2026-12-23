@@ -1150,7 +1150,7 @@ jobs:
           - `x264-starfold-${{ env.X264_REV }}-patches.tar.gz` contains the patches, build script, checksums and README.
           - `x264-starfold-${{ env.X264_REV }}-vcpkg-port.tar.gz` contains the Windows overlay port with the patches.
           - `libaom-<commit>.tar.gz` is the pinned libaom submodule.
-          - `starfold-aom-sys-patches.tar.gz` contains its patch, checksums and README.
+          - `starfold-aom-sys-patches.tar.gz` contains its patches, checksums and README.
           - `starfold-<version>-crates.tar.xz` contains the locked Rust crates and Cargo configuration.
           - `opus-<version>.tar.gz` is Homebrew's Opus source for macOS.
           - `opus-<version>-vcpkg.tar.gz` is vcpkg's Opus source for Windows.

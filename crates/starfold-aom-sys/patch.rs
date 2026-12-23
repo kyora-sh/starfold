@@ -3,10 +3,16 @@
 use std::path::Path;
 
 /// starfold's changes to libaom.
-pub const PATCHES: &[(&str, &str)] = &[(
-    "0001-scroll-hints.patch",
-    include_str!("patches/0001-scroll-hints.patch"),
-)];
+pub const PATCHES: &[(&str, &str)] = &[
+    (
+        "0001-scroll-hints.patch",
+        include_str!("patches/0001-scroll-hints.patch"),
+    ),
+    (
+        "0002-still-shortcut-after-an-active-map.patch",
+        include_str!("patches/0002-still-shortcut-after-an-active-map.patch"),
+    ),
+];
 
 /// Applies `diff` to the files under `root`. Every context and removed line must be in the file
 /// at the line the hunk names; there is no fuzz.
