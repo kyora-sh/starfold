@@ -32,10 +32,10 @@ On Linux the stream is encoded on the CPU by default.
 
 ## Quality and bitrate
 
-- `--crf` (default 24) is x264's base quality, libaom's lowest quantizer, and a hardware encoder's constant QP when it runs one.
+- `--crf` (default 24) is x264's base quality, libaom's lowest quantizer, and a hardware encoder's constant QP when it runs one. With libaom, a key picture that is between a tenth and a half photos or video goes to about half of it (13 for 24 and below) when the bitrate leaves room to sharpen the picture afterwards (1080p from 1 Mbit/s, 1440p from about 1.8; never above 2560x1440).
 - `--max-kbps` and `--min-kbps` (default 30000 and 2000) bound the adaptive bitrate.
 - `--paintover-crf`, `--paintover-burst` and `--paintover-delay-ms` (default 16, 3, 150) sharpen the picture once the screen goes still.
-- `--preset` is the preset or speed of the encoder `--encoder` names (under `auto`, of the software base one): libaom takes a speed, 9 by default; x264 a preset name, `ultrafast` by default. `starfold --help` lists what each encoder built into that binary takes.
+- `--preset` is the preset or speed of the encoder `--encoder` names (under `auto`, of the software base one): libaom takes a speed, 9 by default (10 for the key pictures named under `--crf`, unless you set another speed); x264 a preset name, `ultrafast` by default. `starfold --help` lists what each encoder built into that binary takes.
 
 ## Threads
 

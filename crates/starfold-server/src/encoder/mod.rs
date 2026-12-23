@@ -227,6 +227,9 @@ pub trait VideoEncoder: Send {
     fn refinable(&self, _r: Refine) -> bool {
         false
     }
+    /// The target rate in kbit/s (0 = uncapped) and the pixels of the whole picture, of which
+    /// this stream may be one stripe. The rate set for a keyframe is raised and hides it.
+    fn set_target(&mut self, _kbps: u32, _pixels: u64) {}
     /// Runs at its cap whatever the picture (constant bitrate, padded): seen on Quick Sync
     /// and on Intel's VA-API driver. Such an encoder gets exactly its area share of the
     /// budget, not the headroom one that stays under its cap gets.
@@ -787,6 +790,10 @@ impl VideoEncoder for Pad {
 
     fn refinable(&self, r: Refine) -> bool {
         self.inner.refinable(r)
+    }
+
+    fn set_target(&mut self, kbps: u32, pixels: u64) {
+        self.inner.set_target(kbps, pixels)
     }
 
     fn holds_cap(&self) -> bool {
