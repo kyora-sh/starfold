@@ -50,7 +50,10 @@ function main() {
 	const wsUrl = new URL('ws', location.href);
 	wsUrl.protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
 	wsUrl.search = location.search;
-	const worker = new Worker('worker.js' + location.search);
+	const named = document.getElementById('worker') as HTMLLinkElement | null;
+	const worker = new Worker(
+		(named?.href ?? 'worker.js') + '#' + location.search
+	);
 	const post = (m: ToWorker, transfer: Transferable[] = []) =>
 		worker.postMessage(m, transfer);
 	// The display's refresh rate, for the hello: the server sends no faster than it shows.

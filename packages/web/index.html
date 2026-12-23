@@ -5,10 +5,12 @@
 		<meta
 			name="viewport"
 			content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no" />
-		<!-- The server fills in the title (index_html in src/server.rs). -->
+		<!-- The server fills in the title and the scripts' names (index_html in src/server.rs). -->
 		<meta name="application-name" content="{{title}}" />
 		<meta name="apple-mobile-web-app-title" content="{{title}}" />
 		<link rel="icon" href="favicon.ico" />
+		<!-- client.js starts the worker under this name; Chrome and Firefox fetch it ahead. -->
+		<link id="worker" rel="prefetch" href="{{worker.js}}" />
 		<title>{{title}}</title>
 		<style>
 			/* Inter (latin subset of the variable font, SIL OFL 1.1; see inter-LICENSE.txt), from upstream voxl.
@@ -849,6 +851,6 @@
 		</div>
 		<div id="status">Connecting…</div>
 		<div id="stats"></div>
-		<script src="client.js"></script>
+		<script src="{{client.js}}"></script>
 	</body>
 </html>

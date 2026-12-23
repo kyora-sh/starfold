@@ -10,6 +10,7 @@ import { fakeServer, sleep, until } from './server';
 
 const WORKER = new URL('../src/worker.ts', import.meta.url).href;
 const PRELOAD = new URL('./worker-preload.ts', import.meta.url).href;
+const FLAGGED = new URL('./worker-flagged.ts', import.meta.url).href;
 const NO_TIMERS = new URL('./worker-no-timers.ts', import.meta.url).href;
 const SLOW_DECODER = new URL('./worker-slow-decoder.ts', import.meta.url).href;
 const LATE_DECODER = new URL('./worker-late-decoder.ts', import.meta.url).href;
@@ -128,6 +129,33 @@ describe('the production worker', () => {
 		);
 		await until(() => seen.closes.length === 1, 5000);
 		expect(seen.closes).toEqual([[PROTOCOL_ERROR.code, PROTOCOL_ERROR.reason]]);
+	});
+
+	test("the page's query flags reach the worker in the fragment of its address", async () => {
+		const { s, page, seen } = start({ preamble: () => 'ticket' }, undefined, [
+			FLAGGED,
+		]);
+		page.connect();
+		await until(() => !!s.conns[0]?.ws && seen.status.includes('open'), 5000);
+		const config = { codec: 'avc1.640028', codedWidth: 640, codedHeight: 360 };
+		s.conns[0].ws!.send(
+			JSON.stringify({
+				t: 'hello',
+				protocol: 2,
+				w: 640,
+				h: 360,
+				videoOffers: [{ codec: 'h264', stripes: [{ y: 0, h: 360, config }] }],
+			})
+		);
+		const answer = () => s.conns[0].got.find((m) => m.startsWith('{'));
+		await until(() => !!answer(), 5000);
+		expect(JSON.parse(answer()!).decode).toEqual([
+			{
+				...config,
+				implementation: 'webcodecs',
+				hardwareAcceleration: 'no-preference',
+			},
+		]);
 	});
 
 	test('a negotiation with no common codec closes the socket and reports NO_COMMON_CODEC', async () => {

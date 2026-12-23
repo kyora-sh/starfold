@@ -96,3 +96,30 @@ test('the first picture is drawn before audio is opened', async () => {
 		Object.assign(g, real);
 	}
 });
+
+/** loads another copy of the page, with a link to the worker or without: the worker's address. */
+async function workerOf(page: string, href?: string) {
+	const find = env.document.getElementById as (id: string) => unknown;
+	env.document.getElementById = (id: string) =>
+		id === 'worker' ? (href ? { href } : null) : find(id);
+	await import(page);
+	env.document.getElementById = find;
+	return String(FakeWorker.all.at(-1)!.url);
+}
+
+test("the worker is started under the page's name for it, with the page's query", async () => {
+	const real = g.setTimeout;
+	g.setTimeout = () => 0;
+	g.location = new URL('http://127.0.0.1:6901/?stats&nohwdecode');
+	try {
+		expect([
+			await workerOf('../src/client/main?named', 'http://a/worker.js?v=0a'),
+			await workerOf('../src/client/main?plain'),
+		]).toEqual([
+			'http://a/worker.js?v=0a#?stats&nohwdecode',
+			'worker.js#?stats&nohwdecode',
+		]);
+	} finally {
+		g.setTimeout = real;
+	}
+});

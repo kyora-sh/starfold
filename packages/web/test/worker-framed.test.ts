@@ -78,7 +78,7 @@ beforeAll(async () => {
 	Object.assign(globalThis, {
 		WebSocket: FakeSocket,
 		self: {
-			location: { search: '' },
+			location: { hash: '' },
 			postMessage: (m: { t: string }) => posted.push(m),
 			addEventListener: (t: string, f: typeof toWorker) => {
 				if (t === 'message') toWorker = f;
