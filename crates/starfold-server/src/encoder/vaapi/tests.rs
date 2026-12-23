@@ -1140,7 +1140,74 @@ fn child_sessions_need_an_absolute_node() {
         .contains("bad session"));
 }
 
-/// The parameter structs against libva's own headers, where they're installed.
+macro_rules! constants {
+    ($($ours:ident = $theirs:ident,)*) => {
+        [$((stringify!($theirs), ffi::$ours as usize)),*]
+    };
+}
+
+/// Our constants by the names libva's headers give them. The rate control flags have none.
+const CONSTANTS: [(&str, usize); 57] = constants![
+    INVALID_ID = VA_INVALID_ID,
+    PROFILE_H264_MAIN = VAProfileH264Main,
+    PROFILE_H264_HIGH = VAProfileH264High,
+    PROFILE_H264_CB = VAProfileH264ConstrainedBaseline,
+    PROFILE_HEVC_MAIN = VAProfileHEVCMain,
+    PROFILE_AV1_0 = VAProfileAV1Profile0,
+    ENTRYPOINT_VLD = VAEntrypointVLD,
+    ENTRYPOINT_ENC_SLICE = VAEntrypointEncSlice,
+    ENTRYPOINT_ENC_SLICE_LP = VAEntrypointEncSliceLP,
+    ATTRIB_RT_FORMAT = VAConfigAttribRTFormat,
+    ATTRIB_RATE_CONTROL = VAConfigAttribRateControl,
+    ATTRIB_PACKED_HEADERS = VAConfigAttribEncPackedHeaders,
+    ATTRIB_MAX_REF_FRAMES = VAConfigAttribEncMaxRefFrames,
+    ATTRIB_MAX_WIDTH = VAConfigAttribMaxPictureWidth,
+    ATTRIB_MAX_HEIGHT = VAConfigAttribMaxPictureHeight,
+    ATTRIB_HEVC_FEATURES = VAConfigAttribEncHEVCFeatures,
+    ATTRIB_HEVC_BLOCK_SIZES = VAConfigAttribEncHEVCBlockSizes,
+    ATTRIB_AV1_EXT1 = VAConfigAttribEncAV1Ext1,
+    ATTRIB_AV1_EXT2 = VAConfigAttribEncAV1Ext2,
+    ATTRIB_NOT_SUPPORTED = VA_ATTRIB_NOT_SUPPORTED,
+    RT_FORMAT_YUV420 = VA_RT_FORMAT_YUV420,
+    RT_FORMAT_YUV420_10 = VA_RT_FORMAT_YUV420_10,
+    CODED_BAD_BITSTREAM = VA_CODED_BUF_STATUS_BAD_BITSTREAM,
+    RC_CBR = VA_RC_CBR,
+    RC_VBR = VA_RC_VBR,
+    RC_CQP = VA_RC_CQP,
+    PACKED_SEQUENCE = VA_ENC_PACKED_HEADER_SEQUENCE,
+    PACKED_PICTURE = VA_ENC_PACKED_HEADER_PICTURE,
+    PACKED_SLICE = VA_ENC_PACKED_HEADER_SLICE,
+    BUF_DEC_PICTURE = VAPictureParameterBufferType,
+    BUF_DEC_MATRIX = VAIQMatrixBufferType,
+    BUF_DEC_SLICE = VASliceParameterBufferType,
+    BUF_DEC_DATA = VASliceDataBufferType,
+    BUF_CODED = VAEncCodedBufferType,
+    BUF_SEQUENCE = VAEncSequenceParameterBufferType,
+    BUF_PICTURE = VAEncPictureParameterBufferType,
+    BUF_SLICE = VAEncSliceParameterBufferType,
+    BUF_PACKED_PARAM = VAEncPackedHeaderParameterBufferType,
+    BUF_PACKED_DATA = VAEncPackedHeaderDataBufferType,
+    BUF_MISC = VAEncMiscParameterBufferType,
+    MISC_FRAME_RATE = VAEncMiscParameterTypeFrameRate,
+    MISC_RATE_CONTROL = VAEncMiscParameterTypeRateControl,
+    MISC_HRD = VAEncMiscParameterTypeHRD,
+    PACKED_TYPE_SEQUENCE = VAEncPackedHeaderSequence,
+    PACKED_TYPE_PICTURE = VAEncPackedHeaderPicture,
+    PACKED_TYPE_SLICE = VAEncPackedHeaderSlice,
+    FOURCC_NV12 = VA_FOURCC_NV12,
+    SURFACE_ATTRIB_PIXEL_FORMAT = VASurfaceAttribPixelFormat,
+    SURFACE_ATTRIB_MIN_WIDTH = VASurfaceAttribMinWidth,
+    SURFACE_ATTRIB_MIN_HEIGHT = VASurfaceAttribMinHeight,
+    SURFACE_ATTRIB_SETTABLE = VA_SURFACE_ATTRIB_SETTABLE,
+    GENERIC_VALUE_INTEGER = VAGenericValueTypeInteger,
+    PROGRESSIVE = VA_PROGRESSIVE,
+    PICTURE_H264_INVALID = VA_PICTURE_H264_INVALID,
+    PICTURE_H264_SHORT_TERM_REFERENCE = VA_PICTURE_H264_SHORT_TERM_REFERENCE,
+    PICTURE_HEVC_INVALID = VA_PICTURE_HEVC_INVALID,
+    PICTURE_HEVC_RPS_ST_CURR_BEFORE = VA_PICTURE_HEVC_RPS_ST_CURR_BEFORE,
+];
+
+/// The parameter structs and constants against libva's own headers, where they're installed.
 #[test]
 fn layouts_match_libva() {
     let inc = std::path::Path::new("/usr/include/va/va_enc_av1.h");
@@ -1276,14 +1343,13 @@ fn layouts_match_libva() {
         "VAEncMiscParameterBuffer_header",
         offset_of!(ffi::Misc<u32>, data),
     ));
-    want.push((
-        "VASurfaceAttribMinWidth",
-        ffi::SURFACE_ATTRIB_MIN_WIDTH as usize,
-    ));
-    want.push((
-        "VASurfaceAttribMinHeight",
-        ffi::SURFACE_ATTRIB_MIN_HEIGHT as usize,
-    ));
+    want.extend(CONSTANTS);
+    let flags = [
+        ("reset", ffi::RC_FLAG_RESET),
+        ("disable_frame_skip", ffi::RC_FLAG_DISABLE_FRAME_SKIP),
+        ("disable_bit_stuffing", ffi::RC_FLAG_DISABLE_BIT_STUFFING),
+    ];
+    want.extend(flags.map(|(f, v)| (f, v as usize)));
     let dir = std::env::temp_dir().join(format!("va-layout-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let mut c = String::from(
@@ -1292,8 +1358,12 @@ fn layouts_match_libva() {
     for (t, _) in &want {
         if *t == "VAEncMiscParameterBuffer_header" {
             c.push_str("printf(\"%zu\\n\", offsetof(VAEncMiscParameterBuffer, data));\n");
-        } else if t.starts_with("VASurfaceAttribMin") {
+        } else if CONSTANTS.iter().any(|(n, _)| n == t) {
             c.push_str(&format!("printf(\"%zu\\n\", (size_t){t});\n"));
+        } else if flags.iter().any(|(f, _)| f == t) {
+            c.push_str(&format!(
+                "{{ VAEncMiscParameterRateControl r = {{0}}; r.rc_flags.bits.{t} = 1; printf(\"%zu\\n\", (size_t)r.rc_flags.value); }}\n"
+            ));
         } else {
             c.push_str(&format!("printf(\"%zu\\n\", sizeof({t}));\n"));
         }
@@ -1336,7 +1406,7 @@ fn layouts_match_libva() {
         .collect();
     assert_eq!(got.len(), rust.len());
     assert!(bad.is_empty(), "{bad:#?}");
-    eprintln!("checked {} layouts against libva", got.len());
+    eprintln!("checked {} layouts and constants against libva", got.len());
 }
 
 /// Real hardware: opens every codec on the first render node and encodes a few frames.

@@ -176,11 +176,12 @@ jobs:
       - run: cat .github/pins.env >> "$GITHUB_ENV"
       # libyuv, Opus, PulseAudio and xcb for linking, cmake, nasm and perl to build libaom,
       # libclang for its bindings, esbuild for build.rs, Xvfb for the tests that start the
-      # server, bindfs for the one that needs a FUSE mount.
+      # server, bindfs for the one that needs a FUSE mount, libva's headers for the one that
+      # compares our structs and constants with them.
       - name: Native libraries
         run: |
           aptq() { local limit=$1; shift; sudo timeout -k 10 "$limit" env DEBIAN_FRONTEND=noninteractive apt-get -q -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 "$@"; }
-          deps() { aptq 180 update && aptq 720 install -y libclang-dev libyuv-dev libopus-dev libpulse-dev libxcb1-dev cmake nasm perl esbuild xvfb bindfs; }
+          deps() { aptq 180 update && aptq 720 install -y libclang-dev libyuv-dev libopus-dev libpulse-dev libxcb1-dev libva-dev cmake nasm perl esbuild xvfb bindfs; }
           deps || { echo "::warning::package install failed or stalled; repairing and retrying once"; sudo timeout -k 10 180 env DEBIAN_FRONTEND=noninteractive dpkg --configure -a || true; deps; }
       - uses: dtolnay/rust-toolchain@master
         with:
