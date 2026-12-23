@@ -33,8 +33,8 @@ starfold runs with `--read-only`, type, click, use the clipboard and move files.
   open a WebSocket to starfold.
 - **Files:** file transfer is off unless `--files-root` names a folder; the Files panel
   then resolves every path it is given beneath that folder and refuses paths through
-  symlinks, subject to the limits in the README's
-  [File transfer](README.md#file-transfer) section. `--file-transfers=none`
+  symlinks, subject to the limits on the docs'
+  [File transfer](docs/content/docs/server/files.mdx) page. `--file-transfers=none`
   turns transfers off.
 - **Watch-only viewers:** `--read-only` refuses input, clipboard writes, the
   microphone, uploads and resizing.

@@ -3,25 +3,25 @@ title: What starfold is
 description: Low-latency desktop streaming to a plain browser tab, with HTTP APIs for agents.
 ---
 
-starfold streams a desktop to a browser tab over one WebSocket: an X11 display (Xvfb included), a Mac's screen or a Windows desktop. The browser decodes with WebCodecs, so there is nothing to install on the viewer's side.
+starfold streams a desktop to a browser tab: an X11 display (Xvfb included), a Mac's screen or a Windows desktop. Video and audio travel on QUIC where it gets through and on a WebSocket where it doesn't. The browser decodes with WebCodecs, so there is nothing to install on the viewer's side.
 
 It carries the mouse, keyboard and touch, the clipboard, audio and the microphone, file transfer and dynamic resolution. Agents and scripts get HTTP APIs for screenshots, recordings, input and for waiting until the screen settles.
 
 ## The parts
 
-| Part                              | What it is                                                                                                                                               |
-| --------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| The server                        | One binary, `starfold`: captures the screen, encodes it and serves the page, the WebSocket and the HTTP APIs. See [Install the server](/install/server). |
-| The browser client                | The page the server serves at `/`, and [`@starfold/web`](/browser-client) to mount the same client in a page of your own.                                |
-| The TypeScript and Python clients | Headless clients for agents and scripts: screenshots, waiting, input, recordings and files. See [TypeScript](/sdk/typescript) and [Python](/sdk/python). |
+| Part                              | What it is                                                                                                                                                     |
+| --------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| The server                        | One binary, `starfold`: captures the screen, encodes it and serves the page, the WebSocket, QUIC and the HTTP APIs. See [Install the server](/install/server). |
+| The browser client                | The page the server serves at `/`, and [`@starfold/web`](/browser-client) to mount the same client in a page of your own.                                      |
+| The TypeScript and Python clients | Headless clients for agents and scripts: screenshots, waiting, input, recordings and files. See [TypeScript](/sdk/typescript) and [Python](/sdk/python).       |
 
 ## Video
 
-The default software encoder is AV1 from libaom, built into the binary. Where the host has a hardware H.264 encoder that isn't experimental (VideoToolbox on a Mac), starfold uses it, and the server and the browser negotiate HEVC or AV1 where both have them. A separate build adds x264 for software H.264. [Encoders](/server/encoders) has the details.
+Each viewer gets the best stream its browser decodes: on a Mac HEVC or H.264 from VideoToolbox; elsewhere AV1 from libaom, which is built into the binary, or in the separate x264 build H.264 from x264 where the browser can't decode AV1 itself. [Encoders](/server/encoders) has the details.
 
 ## Why a WebSocket and not WebRTC
 
-One WebSocket goes wherever a web page does: through reverse proxies, tunnels and sandbox preview URLs, with no TURN servers or UDP ports to open. The browser decodes each frame the moment it arrives, without a jitter buffer, and starfold runs its own rate control, which keeps latency low on a clean link. The trade-off is TCP: on a link that drops packets, a lost packet holds up the frames behind it, where WebRTC can skip ahead.
+One WebSocket goes wherever a web page does: through reverse proxies, tunnels and sandbox preview URLs, with no TURN servers or UDP ports to open. The browser decodes each frame the moment it arrives, without a jitter buffer, and starfold runs its own rate control, which keeps latency low on a clean link. The trade-off is TCP: on a link that drops packets, a lost packet holds up the frames behind it. Where the server's UDP port can be reached, video and audio go on QUIC instead, where a lost packet delays only its own frame. [Transport](/server/transport) has both.
 
 ## Which browsers work
 
@@ -34,9 +34,23 @@ Any browser with WebCodecs, on an HTTPS page or on `localhost`:
 | Safari 16.4+ and any browser on iPhone or iPad (sound needs Safari 26) | Yes   |
 | Firefox for Android                                                    | No    |
 
-Where the stream is AV1, the viewer needs a protocol 2 client, such as starfold's own page. Where WebCodecs can't decode AV1, the page decodes it with dav1d compiled to WebAssembly, on the CPU. Phones and tablets get touch input and an on-screen keyboard.
+The versions are those with WebCodecs' `VideoDecoder` in [MDN's browser compatibility data](https://github.com/mdn/browser-compat-data/blob/main/api/VideoDecoder.json).
+
+Where the stream is AV1 (the default build on a host without hardware H.264), the viewer needs a
+protocol 2 client, such as starfold's own web page. Its WebCodecs decodes AV1 in current Chrome,
+Edge and Firefox, and in Safari, or any browser on iPhone or iPad, on a device whose hardware
+decodes AV1. Where WebCodecs can't, the page decodes AV1 with dav1d compiled to WebAssembly, on
+the CPU: on 4 vCPUs it holds 30 fps up to 1600x900 in Chromium and about 26 fps at 1080p (29 in
+Firefox, 30 in WebKit). For less load on the viewer, use the x264 build or a host with hardware
+H.264.
+
+Phones and tablets get touch input and an on-screen keyboard.
 
 Wayland is not supported yet: on Linux, starfold streams X11 displays.
+
+## Is it safe to expose
+
+starfold asks for a password by default but serves plain HTTP, so put it behind TLS away from `localhost`; that is also what browsers need to decode the video. See [Auth and network](/server/auth-and-network).
 
 ## Next
 

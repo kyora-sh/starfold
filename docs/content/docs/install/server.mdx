@@ -26,8 +26,8 @@ Each [release](https://github.com/kyora-sh/starfold/releases) attaches two build
 
 <ServerPlatforms />
 
-- **Default**: where the host has no hardware H.264 encoder it streams AV1 from libaom, which is linked in statically. Viewers need a protocol 2 client that decodes AV1. Distributed under MIT.
-- **x264**: adds x264, so where the host has no hardware H.264 encoder the base stream (recordings, protocol 1 viewers, browsers without AV1) is H.264 from x264, while browsers that decode AV1 still get AV1. GPL-3.0-or-later; the release attaches x264's source beside it.
+- **Default**: where the host has no hardware H.264 encoder it streams AV1 from libaom, which is linked in statically. Viewers need a protocol 2 client that decodes AV1 (see [Which browsers work](/#which-browsers-work)). Distributed under MIT; [Licences](/releases#licences) has what else is in the binary.
+- **x264**: adds x264, so where the host has no hardware H.264 encoder the base stream (recordings, protocol 1 viewers, browsers without AV1) is H.264 from x264, while browsers that decode AV1 still get AV1 from libaom; with `--encoder x264` every viewer gets x264. GPL-3.0-or-later as a combined work with x264; the release attaches x264's source beside it.
 
 Download an archive and its `.sha256`, check it and unpack it:
 
@@ -37,7 +37,14 @@ tar -xzf starfold-<version>-x86_64-linux.tar.gz
 ./starfold-<version>-x86_64-linux/starfold --version
 ```
 
-`--version` names the version, the software encoders in the binary and its licence, for example `starfold <version> (encoders: libaom; licence: MIT)`.
+`--version` names the version, the software encoders in the binary and the licence it is distributed under: `starfold <version> (encoders: libaom; licence: MIT)` or `starfold <version> (encoders: x264, libaom; licence: GPL-3.0-or-later)`.
+
+Each archive also holds `LICENSE`,
+`THIRD_PARTY.md` and `licenses/`: the licence texts of the Rust crates and Rust standard library
+compiled into the binary, of what `THIRD_PARTY.md` lists for that platform, and of each library or runtime object
+linked in statically (libaom; glibc's and GCC's startup files on Linux; Opus on macOS and
+Windows; libyuv, the MinGW-w64 runtime and GCC's runtime libraries on Windows). In releases after
+0.5.0, x264 archives add `COPYING` (GPL-3.0), `licenses/x264-COPYING.txt` (GPL-2.0) and `SOURCE.txt`.
 
 ## What each platform needs
 
@@ -49,14 +56,14 @@ tar -xzf starfold-<version>-x86_64-linux.tar.gz
 
   In releases up to 0.5.0, `starfold-x264-*` also needs `libx264-164`.
 
-- **macOS** (Apple silicon): nothing beyond the system. The binary is not notarized, so clear the download quarantine of an archive's binary first: `xattr -d com.apple.quarantine starfold`.
+- **macOS** (Apple silicon): nothing beyond the system; Opus and libaom are linked in, and x264 in the x264 build. The binary is not notarized, so clear the download quarantine of an archive's binary first: `xattr -d com.apple.quarantine starfold`.
 - **Windows** x86_64 (Windows 10 version 1703 or later): nothing beyond the system; `starfold.exe` is self-contained.
 
 [Platforms](/server/platforms) covers what each platform streams and its own flags.
 
 ## From source
 
-Rust (CI builds with 1.93), a C++ compiler, clang, pkg-config and the native libraries. libaom is built from source and linked statically, which also needs cmake 3.16 or newer, perl and, on x86_64, nasm. On Ubuntu 24.04:
+Rust (CI builds with the version pinned in [`.github/pins.env`](https://github.com/kyora-sh/starfold/blob/main/.github/pins.env)), a C++ compiler, clang, pkg-config and the native libraries. libaom is built from source and linked statically, which also needs cmake 3.16 or newer, perl and, on x86_64, nasm. On Ubuntu 24.04:
 
 ```sh
 sudo apt install build-essential clang libclang-dev pkg-config esbuild cmake perl nasm \
@@ -66,14 +73,51 @@ cargo install --locked starfold
 
 That is the default build, with libaom and under MIT. For stock x264, add `--features x264` and install `libx264-dev`; that binary is GPL-3.0-or-later. On a Mac, `brew install opus pkgconf esbuild cmake nasm` (plus `x264` for `--features x264`) gives the libraries; Windows builds with vcpkg (see [Platforms](/server/platforms#windows)).
 
-The crate from crates.io carries libaom's source and the built web client. A build from a clone also needs git and esbuild, and the libaom submodule (`git clone --recursive`): the build checks that the submodule is at its pinned commit, so GitHub's source archives, which lack it, can't build libaom.
+`cargo install --locked --git https://github.com/kyora-sh/starfold starfold` builds main's head instead, and `--tag v<version>` a release. The crate from crates.io carries libaom's source and the built web client.
+
+### From a clone
+
+A build from a clone also needs git and esbuild, and the libaom submodule:
 
 ```sh
 git clone --recursive https://github.com/kyora-sh/starfold
 cd starfold
-cargo build --release
+cargo build --release                                  # target/release/starfold
+cargo install --locked --path crates/starfold-server   # or: into ~/.cargo/bin
 ```
 
-The x264 releases after 0.5.0 statically link patched x264 r3222. To use it from a clone on Linux or macOS, set `STARFOLD_X264_LIB` to the path printed by `third_party/x264/build.sh target/x264` and build with `--features x264`. Windows can use the vcpkg overlay in `third_party/x264`. Regular system builds use stock x264.
+The repository's `nix-shell --arg withRust true` provides every build dependency; plain `nix-shell` all but Rust, for your own toolchain.
 
-The repository's `nix-shell --arg withRust true` provides every build dependency.
+### libaom
+
+The default software encoder is libaom (BSD-2-Clause), for AV1 (the `libaom` feature, on by
+default; `--encoder libaom`). It uses upstream libaom main (unreleased, after v3.15.3) at commit
+`d55148739ff4b10542a3d4ec080170d5cf08caf8`. starfold will move to the next release tag.
+The source is the git submodule `crates/starfold-aom-sys/aom`. The build links it statically,
+so no system libaom is used and the binary stays under MIT. That build also needs git, cmake 3.16
+or newer, perl and, on x86_64, nasm (or yasm). The build stops before compiling and names
+any that are missing:
+
+| System         | Install                                                                          |
+| -------------- | -------------------------------------------------------------------------------- |
+| Debian, Ubuntu | `sudo apt install cmake perl nasm libclang-dev`                                  |
+| Fedora         | `sudo dnf install cmake perl nasm clang-devel`                                   |
+| macOS          | `brew install cmake nasm` (perl and libclang come with `xcode-select --install`) |
+
+Clone with the submodule (`git clone --recursive`, or `git submodule update --init` in an existing
+clone). The build applies [one patch](https://github.com/kyora-sh/starfold/blob/main/crates/starfold-aom-sys/patches/0001-scroll-hints.patch)
+to a copy of that source. It lets the server pass scroll hints to libaom at control ID 1000.
+It also turns off `split_for_chroma_detail`, which splits blocks to preserve small coloured
+details. The build checks that the submodule is at that commit with no file changed, so it
+needs the submodule's git metadata. GitHub's "Download ZIP" and its automatic source archives
+contain neither. For releases after 0.5.0, follow `SOURCE.txt` in the x264 archive to build offline.
+
+### x264
+
+H.264 in software is x264, an optional feature: `--features x264` adds it (`--encoder x264`) and makes it the base stream's encoder where there is no hardware H.264 one. It builds on x86_64 and aarch64 only and makes the binary GPL-3.0-or-later (see [Licences](/releases#licences)).
+
+The x264 releases after 0.5.0 statically link patched x264 r3222. Source builds use stock x264 from pkg-config, Homebrew, vcpkg or Nix. To use the releases' patched one on Linux or macOS, set `STARFOLD_X264_LIB` to the path printed by `third_party/x264/build.sh target/x264` and build with `--features x264`. Windows uses the [vcpkg overlay](https://github.com/kyora-sh/starfold/blob/main/third_party/x264/README.md) in `third_party/x264`.
+
+A build without an H.264 encoder (the default, on a host without hardware H.264) closes a
+protocol 1 viewer, which decodes only H.264, with WebSocket close code 4406 and a reason that names AV1 and the protocol 2 client. To keep protocol 1
+viewers, build with `--features x264` or run where a hardware H.264 encoder is found.

@@ -62,11 +62,11 @@ tar -cf - .github/pins.env .github/release/linked-sources.list .github/workflows
 cd "$root/seed"
 sys=crates/starfold-aom-sys
 old=$(sed -n 's/^const COMMIT: .*"\([a-f0-9]*\)";$/\1/p' "$sys/build.rs")
-sed -i.bak "s/$old/$aom/g" "$sys/build.rs" "$sys/src/lib.rs" README.md THIRD_PARTY.md
+sed -i.bak "s/$old/$aom/g" "$sys/build.rs" "$sys/src/lib.rs" docs/content/docs/install/server.mdx THIRD_PARTY.md
 sed -E -i.bak 's/((libaom\.|v)[0-9.]+)-[0-9]+-g[0-9a-f]+/\1/g' \
 	"$sys/Cargo.toml" Cargo.lock "$sys/build.rs" "$sys/src/lib.rs"
 sed -E -i.bak 's/upstream libaom main \(unreleased, after (v[0-9.]+)\)/libaom \1/; s/ starfold will move to the next release tag\.//' \
-	README.md THIRD_PARTY.md
+	docs/content/docs/install/server.mdx THIRD_PARTY.md
 cat >"$sys/patches/test.patch" <<'PATCH'
 --- a/aom/new.h
 +++ b/aom/new.h
@@ -78,7 +78,7 @@ find "$sys/patches" -name '0*.patch' -delete
 old=$(sed -n 's/^X264_COMMIT=//p' .github/pins.env)
 rev=$(sed -n 's/^X264_REV=r//p' .github/pins.env)
 sed -i.bak "s/r$rev/r1/g; s/$rev /1 /g; s/\.$rev\"/.1\"/" .github/pins.env third_party/x264/{README.md,build.sh,vcpkg-port/vcpkg.json} \
-	README.md THIRD_PARTY.md CHANGELOG.md docs/content/docs/install/server.mdx
+	THIRD_PARTY.md CHANGELOG.md docs/content/docs/install/server.mdx
 short=$(echo "$old" | cut -c1-7)
 sed -i.bak "s/$old/$x264/g; s/$short/$(echo "$x264" | cut -c1-7)/g" \
 	.github/pins.env third_party/x264/{README.md,build.sh,vcpkg-port/portfile.cmake}
@@ -421,8 +421,8 @@ extra_lines() {
 pins=.github/pins.env
 linked=.github/release/linked-sources.list
 x=third_party/x264
-extra_lines libaom "$sys"/{Cargo.toml,build.rs,src/lib.rs} Cargo.lock crates/starfold-server/Cargo.toml README.md THIRD_PARTY.md
-extra_lines x264 "$pins" CHANGELOG.md README.md THIRD_PARTY.md docs/content/docs/install/server.mdx \
+extra_lines libaom "$sys"/{Cargo.toml,build.rs,src/lib.rs} Cargo.lock crates/starfold-server/Cargo.toml docs/content/docs/install/server.mdx THIRD_PARTY.md
+extra_lines x264 "$pins" CHANGELOG.md THIRD_PARTY.md docs/content/docs/install/server.mdx \
 	"$x"/{build.sh,README.md,vcpkg-port/portfile.cmake,vcpkg-port/vcpkg.json,SHA256SUMS,SHA512SUMS}
 extra_lines vcpkg "$pins" "$linked"
 extra_lines opus "$linked"
@@ -649,7 +649,7 @@ pin_libaom() {
 	sed -i.bak "s/$aom/$pin/g; s/v$version/v$description/g; s/\"v$description\"/\"v98.2.0\"/" \
 		"$sys/build.rs" "$sys/src/lib.rs"
 	sed -i.bak "s/$aom/$pin/g; s/libaom v$version/upstream libaom main (unreleased, after v98.2.0)/; /$pin/s/$/ starfold will move to the next release tag./" \
-		README.md THIRD_PARTY.md
+		docs/content/docs/install/server.mdx THIRD_PARTY.md
 	git update-index --cacheinfo "160000,$pin,$sys/aom"
 	git commit -qam pin
 }
@@ -688,7 +688,7 @@ for release in 98.2.1 98.2.2 98.2.3; do
 	else
 		has "assert_eq!(version, \"v$release\")" "$sys/src/lib.rs"
 	fi
-	for file in README.md THIRD_PARTY.md; do has "libaom v$release at commit" "$file"; done
+	for file in docs/content/docs/install/server.mdx THIRD_PARTY.md; do has "libaom v$release at commit" "$file"; done
 	note="does not contain the pinned commit"
 	if [ "$release" = 98.2.3 ]; then
 		has "$note" "$out/body"

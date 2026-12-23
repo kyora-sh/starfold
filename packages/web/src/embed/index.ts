@@ -118,7 +118,7 @@ export interface MountOptions {
 	 * Reconnect after a close worth another attempt, as the host would: the same `connect()`,
 	 * the preamble called again for each attempt. `true` takes the defaults; an object sets the
 	 * limits (`ReconnectOptions`). Default off: every close ends the connection, as before. Which
-	 * close codes reconnect is in the README's embedding section. A reconnect is a new viewer to
+	 * close codes reconnect is on the docs' browser client page. A reconnect is a new viewer to
 	 * the server (a new negotiation, then a keyframe).
 	 */
 	reconnect?: true | ReconnectOptions;

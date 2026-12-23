@@ -126,8 +126,8 @@ Desktop (the X11 display in $DISPLAY):
   --round-corners               corner radius for top-level windows (default 0)
   --round-windows               title:radius,... rounds windows with that title
   STARFOLD_DIRECT_FB=1          (environment) read Xvfb's -shmem framebuffer in
-                                place instead of GetImage; see the README for
-                                what it checks and its known limits
+                                place instead of GetImage; see the docs' Platforms
+                                page for what it checks and its known limits
   STARFOLD_NO_DIRECT_FB         (environment) never read it in place; wins
 ";
 

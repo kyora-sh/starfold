@@ -1,0 +1,100 @@
+---
+title: Recordings
+description: MP4s of the stream over HTTP, what they cost and where their limits are.
+---
+
+Start starfold with `--enable-recording` and `STARFOLD_PASSWORD` set, and send the password along:
+
+```sh
+# an MP4 of the next 10 s
+curl -u ":$STARFOLD_PASSWORD" -o clip.mp4 "localhost:6901/record?seconds=10"
+# or start...
+id=$(curl -u ":$STARFOLD_PASSWORD" -s -X POST localhost:6901/record/start | jq -r .id)
+# ...and stop when done
+curl -u ":$STARFOLD_PASSWORD" -o clip.mp4 -X POST "localhost:6901/record/stop?id=$id"
+```
+
+**Breaking change:** recording is off unless starfold runs with `--enable-recording`; without it
+the three `/record` routes answer 403 (`"recording": false`). A recording's id is now a
+32-character string: scripts need `jq -r .id` where they had `jq .id`.
+
+Only a holder of the id that start returned can stop a recording or obtain its clip. The id
+is returned once, to the caller of start, over the same authenticated channel; it is 128 bits
+from the OS and compared in constant time. Treat the id like a secret: anyone who has it and
+can reach the server can stop the recording and take the clip.
+
+Under `--read-only` the three routes are refused even with `--enable-recording`.
+
+## What a recording is
+
+A recording is the stream starfold sends to viewers, saved as MP4 without re-encoding: H.264
+(`avc1`) from an H.264 encoder, AV1 (`av01`, ISO/IEC 14496-12 with the AV1 codec ISO media
+file format binding) from an AV1 one, so with the default build on a host without hardware
+H.264 it is AV1. An AV1 MP4 plays in current Chrome, Edge and Firefox, in VLC and mpv, and with
+ffmpeg; Safari and QuickTime play it only on a Mac or iPhone whose hardware decodes AV1 (Apple
+M3 or A17 Pro and later), so on an older Mac open it in a browser other than Safari or in VLC,
+or convert it with `ffmpeg -i clip.mp4 -c:v libx264 clip-h264.mp4`.
+The recorded encode is the base stream: the one a protocol 1 viewer gets when it is H.264. It
+takes each encoded frame beside the viewers, never as one of them, so it has no part in their
+flow control, their frame rate or their bitrate. With viewers taking that stream it shares their
+encode and adds none. With none, it keeps that encode running while it lasts, at up to `--framerate` frames a second and at a bitrate target of its
+own: that encode's CPU is the cost of recording an unwatched screen. With x264 at 1920x1080
+and full-screen motion at 60 Hz it was about 50 % of one core on a 6-vCPU VM, against under
+1 % with nothing recording. It needs a single-stripe stream: `--stripes=1`, and a picture the
+encoder doesn't split into stripes on its own (it does for a picture too large for one; then
+a start gets 409, and a recording running when the split comes ends with `closed`). A frame
+of another size (a resize) ends it. It doesn't include the cursor, which viewers draw, except on macOS
+when the cursor is in the video: with `--show-cursor` (the default with `--read-only`), or when the system cursor can't be read.
+
+## Where it starts
+
+A recording starts at a keyframe. It asks the base encode for one through the viewers' own
+flow control: the keyframe comes with the first frame every viewer of that encode has room
+for, so a viewer that is behind gets no extra keyframe. With no viewer behind, that is the
+next capture; with one behind, as soon as it has caught up (or after 4 s, when the server
+gives up on it and sends it a keyframe of its own).
+
+## Limits and disk space
+
+While it runs, a recording's video goes to a file with no name in `--recording-dir`, and the
+answer is read back from that file:
+
+- At most 2 recordings run at once (`/record` and `/record/start` alike), a third gets 429.
+  A recording keeps its place until its answer is dropped (sent, or its client gone), or
+  until it ends with no answer to give.
+- Each recording reserves the disk space it may fill when it starts: up to 2 GiB, out of the
+  free space above the floor (min(1 GiB, 10 %) of the filesystem) that the other recording
+  has not reserved. With less than 64 MiB of that room it gets 507 (`disk_space`); with less
+  than 2 GiB it records up to what it reserved (`size_limit`). So recordings take at most
+  4 GiB of `--recording-dir` together and never take it below the floor themselves. Another
+  program writing there can: a recording looks again after half the room that was left (at
+  most 64 MiB later) and ends with `disk_space` below the floor. A recording also ends at 120
+  frames a second of its length (`frame_cap`).
+- `--max-record-seconds` is at most 600 with `--enable-recording` (the server refuses to
+  start above it). In memory a recording holds the frames waiting for the disk (at most
+  4 MiB, or one frame of up to 8 MiB when nothing else waits), the writer's 256 KiB buffer,
+  and 16 bytes a frame, as frames come, up to 120 frames a second of its length (576 KB at
+  300 s, 1.15 MB at 600 s); its answer's MP4 header holds up to as much again for its
+  tables. At most 10 MiB per recording at any length. A disk that falls further behind ends
+  it with `disk_slow`; a frame over 8 MiB ends it with `large_frame`.
+- A write that takes 10 s ends the recording with `disk_slow` and gives its place back at
+  once. The stuck write keeps its file, the space that file reserved, its buffer and its
+  queue until the disk returns. A write that fails is seen when the writer's buffer is next
+  written out (every 256 KiB) or when the recording ends.
+- An answer whose client takes no bytes for 30 s is dropped, and the recording's place with
+  it. A started recording nobody stops is dropped 60 s after it ended. A `/record` request
+  whose client goes away ends its recording.
+
+## More than one MP4
+
+If another encoder takes over mid-recording (a hardware encoder failing over to the
+software one, say, or one codec taking over from the other), the recording continues in a
+new MP4, up to 16 of them. Add `format=zip` to
+`/record` or `/record/stop` for all of them: `segment-1.mp4`, `segment-2.mp4`, ... and a
+`manifest.json` with each one's `start_ms`, `duration_ms` and `frames`, and the
+`end_reason` (`stopped`, `time_limit`, `resized`, `segment_cap`, `bad_parameter_sets`,
+`bad_frame` (a frame no MP4 sample can be made of), `segment_lost`, `closed`, `size_limit`, `frame_cap`, `large_frame`, `disk_slow`,
+`disk_space` or `disk_error`). Without it you get the first MP4. Every answer says how many
+MP4s there were and why the recording ended, in `x-starfold-segments` and
+`x-starfold-record-end`; one with no video is JSON with the `error` and the `end_reason`. A zip
+answer has no `Content-Length`: it is written as it is sent.
