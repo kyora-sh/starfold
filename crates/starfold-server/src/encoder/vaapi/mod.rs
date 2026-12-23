@@ -45,7 +45,7 @@ use session::{choose, Session};
 use std::ffi::c_int;
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 /// VA-API as its helpers run it.
 static KIND: Kind = Kind {
@@ -56,6 +56,91 @@ static KIND: Kind = Kind {
 
 /// This process's VA-API.
 static POLICY: Policy = Policy::new(&KIND, TIMING);
+
+/// How the refusal of a device starts that has another driver than the probe found.
+const MOVED: &str = "it has another driver now";
+
+/// The devices the probe verified each codec on, in the order it listed them.
+static VERIFIED: Mutex<Vec<(Codec, String)>> = Mutex::new(Vec::new());
+
+fn verified(codec: Codec) -> Vec<String> {
+    let v = VERIFIED.lock().unwrap_or_else(|e| e.into_inner());
+    v.iter()
+        .filter(|(c, _)| *c == codec)
+        .map(|(_, d)| d.clone())
+        .collect()
+}
+
+/// A device as the probe and the helpers name it: its render node and the driver on it.
+fn label(node: &str, vendor: &str) -> String {
+    match vendor {
+        "" => node.into(),
+        v => format!("{node} ({v})"),
+    }
+}
+
+/// The render node in a [`label`].
+fn node_of(device: &str) -> &str {
+    let name = device.find("/renderD").unwrap_or(0);
+    let end = device[name..].find(" (").map_or(device.len(), |i| name + i);
+    &device[..end]
+}
+
+/// The driver on `device`, if it is still the one the probe found there. Another one is only
+/// started and asked for its name: it isn't even shut down, as this process ends soon anyway.
+fn driver_on(device: &str) -> Result<VaDriver, EncodeError> {
+    let node = node_of(device);
+    let mut drv = VaDriver::open(Path::new(node))?;
+    let now = label(node, &drv.vendor());
+    if now == device {
+        return Ok(drv);
+    }
+    std::mem::forget(drv);
+    Err(EncodeError(format!("{MOVED}: {now}")))
+}
+
+/// Leaves `device` alone until the next probe, so that no other size starts its new driver.
+fn forget(device: &str) {
+    let mut v = VERIFIED.lock().unwrap_or_else(|e| e.into_inner());
+    v.retain(|(_, d)| d != device);
+}
+
+/// Keeps the devices in `caps` that can carry a stream, by the registry's own rule.
+fn remember(caps: &[EncoderCapability]) {
+    let devices = caps
+        .iter()
+        .map(|c| EncoderCapability {
+            implemented: true,
+            ..c.clone()
+        })
+        .filter(EncoderCapability::eligible)
+        .map(|c| (c.codec, c.device_id))
+        .collect();
+    *VERIFIED.lock().unwrap_or_else(|e| e.into_inner()) = devices;
+}
+
+/// The probe in a process of its own, for [`open`] to keep to what it verifies.
+pub fn provider(child: isolate::Child) -> Box<dyn ProbeProvider> {
+    Box::new(Remembered(child))
+}
+
+struct Remembered(isolate::Child);
+
+impl ProbeProvider for Remembered {
+    fn backend(&self) -> Backend {
+        self.0.backend()
+    }
+
+    fn probe(&self) -> Found {
+        let found = self.0.probe();
+        remember(&found.caps);
+        found
+    }
+
+    fn bounded(&self) -> bool {
+        self.0.bounded()
+    }
+}
 
 /// Why VA-API is off in this process, as it stands now.
 pub fn off() -> Option<String> {
@@ -292,12 +377,7 @@ impl ProbeProvider for Probe {
             }
             match unsafe { query(&va, dpy) } {
                 Ok((eps, vendor)) => {
-                    let id = if vendor.is_empty() {
-                        name.clone()
-                    } else {
-                        format!("{name} ({vendor})")
-                    };
-                    let mut caps = caps(&id, &eps);
+                    let mut caps = caps(&label(&name, &vendor), &eps);
                     drop(file);
                     for c in caps
                         .iter_mut()
@@ -378,11 +458,14 @@ fn sample_on(
     check::run(session(drv, &cfg)?.as_mut(), &cfg, decoder)
 }
 
-/// What decodes the pictures of a session for `codec` on `node`; none for AV1, whose streams
-/// are only checked for their shape.
-fn decoder_on(node: &Path, codec: Codec) -> Result<Option<Decoder>, EncodeError> {
+/// What decodes the pictures of a session for `codec` on the driver `open` gives; none for
+/// AV1, whose streams are only checked for their shape.
+fn decoder_on(
+    open: impl FnOnce() -> Result<VaDriver, EncodeError>,
+    codec: Codec,
+) -> Result<Option<Decoder>, EncodeError> {
     match Decoder::knows(codec) {
-        true => Decoder::open(Box::new(VaDriver::open(node)?), codec).map(Some),
+        true => Decoder::open(Box::new(open()?), codec).map(Some),
         false => Ok(None),
     }
 }
@@ -392,8 +475,8 @@ fn verify(c: &mut EncoderCapability, node: &Path) {
     if !Backend::Vaapi.implements(c.codec) {
         return;
     }
-    let r = VaDriver::open(node)
-        .and_then(|d| sample_on(Box::new(d), decoder_on(node, c.codec)?, c.codec));
+    let open = || VaDriver::open(node);
+    let r = open().and_then(|d| sample_on(Box::new(d), decoder_on(open, c.codec)?, c.codec));
     match r {
         Ok(()) => {
             c.status = ProbeStatus::Verified;
@@ -483,66 +566,74 @@ fn served(mut drv: Box<dyn Driver>, cfg: &EncoderConfig) -> Result<Served, Encod
     Ok(Served { enc, low_power })
 }
 
+#[cfg(test)]
 fn open_on(node: &Path, cfg: &EncoderConfig) -> Result<Box<dyn VideoEncoder>, EncodeError> {
     VaDriver::open(node).and_then(|d| session(Box::new(d), cfg))
 }
 
-/// Opens a VA-API encoder for `cfg` in a helper process, on the first render node that takes
-/// it. On each node, each new session is first opened and checked in a child process; one that
-/// crashes, fails or codes something else than it was given ([`check`]) is never streamed from,
-/// and the caller falls back to its next encoder; one that hangs there turns VA-API off, as
-/// while streaming. The server itself never loads or calls the driver.
+/// Opens a VA-API encoder for `cfg` in a helper process, on the first device that takes it of
+/// those the probe verified its codec on. On each, each new session is first opened and checked
+/// in a child process; one that crashes, fails or codes something else than it was given
+/// ([`check`]) is never streamed from, and the caller falls back to its next encoder; one that
+/// hangs there turns VA-API off, as while streaming. The server itself never loads or calls the
+/// driver.
 pub fn open(cfg: &EncoderConfig) -> Result<Box<dyn VideoEncoder>, EncodeError> {
     if !isolate::self_exec() {
         return Err(EncodeError(
             "VA-API needs the helper process: this program doesn't run starfold's helpers".into(),
         ));
     }
-    let nodes = render_nodes().map_err(EncodeError)?;
     let mut why = Vec::new();
-    for node in nodes {
+    for device in verified(cfg.codec) {
         if off().is_some() {
             break;
         }
-        let name = node.display().to_string();
-        let r = hw::preflight(cfg, &name, |spec| {
+        let r = hw::preflight(cfg, &device, |spec| {
             isolate::session(Backend::Vaapi, spec, super::caps::PROBE_TIMEOUT)
         })
         .and_then(|()| {
             let spawn = |s: &proc::Section| proc::spawn_helper(Backend::Vaapi, s);
-            Remote::start(&POLICY, spawn, cfg, Device::Node(&name))
+            Remote::start(&POLICY, spawn, cfg, Device::Node(&device))
         });
         match r {
             Ok(e) => return Ok(Box::new(e)),
             Err(e) if e.0.contains(isolate::LATE) && off().is_none() => {
-                POLICY.give_up(&format!("{name}: {e}"), None);
+                POLICY.give_up(&format!("{device}: {e}"), None);
             }
-            Err(e) => why.push(format!("{name}: {e}")),
+            Err(e) => {
+                if e.0.contains(MOVED) {
+                    forget(&device);
+                }
+                why.push(format!("{device}: {e}"));
+            }
         }
     }
     Err(EncodeError(match off() {
         Some(off) => off,
-        None if why.is_empty() => "no render nodes in /dev/dri".into(),
+        None if why.is_empty() => format!(
+            "no device passed the VA-API probe for {:?} and still has the same driver",
+            cfg.codec
+        ),
         None => why.join("; "),
     }))
 }
 
-/// The helper's side of [`open`]: serves the session the server asks for, on its node.
+/// The helper's side of [`open`]: serves the session the server asks for, on its device.
 pub fn helper_main() -> i32 {
     remote::helper::serve_here(|cfg, o| {
-        let mut drv = VaDriver::open(Path::new(&o.node))?;
-        let name = format!("{} ({})", o.node, drv.vendor());
-        Ok((served(Box::new(drv), cfg)?, name))
+        let drv = driver_on(&o.node)?;
+        Ok((served(Box::new(drv), cfg)?, o.node.clone()))
     })
 }
 
-/// The preflight child's side of [`open`]: opens the session `spec` names on its node and
-/// checks it, in-process.
+/// The preflight child's side of [`open`]: opens the session `spec` names on its device
+/// and checks it, in-process.
 pub fn child_session(spec: &str) -> Result<(), String> {
-    let (cfg, node) = hw::parse_spec(Backend::Vaapi, spec)
+    let (cfg, device) = hw::parse_spec(Backend::Vaapi, spec)
         .filter(|(_, n)| Path::new(n).is_absolute())
         .ok_or_else(|| format!("bad session {spec:?}"))?;
-    let (cfg, node) = (check::config(&cfg), Path::new(&node));
-    let mut enc = open_on(node, &cfg)?;
-    check::run(enc.as_mut(), &cfg, decoder_on(node, cfg.codec)?).map_err(String::from)
+    let cfg = check::config(&cfg);
+    let mut enc = session(Box::new(driver_on(&device)?), &cfg)?;
+    let decoder = decoder_on(|| driver_on(&device), cfg.codec)?;
+    check::run(enc.as_mut(), &cfg, decoder).map_err(String::from)
 }

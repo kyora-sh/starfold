@@ -43,7 +43,7 @@ pub struct Open {
     pub section: u64,
     /// The DXGI adapter to open on (Windows, else 0).
     pub luid: u64,
-    /// The render node to open on (Linux, else empty).
+    /// The render node to open on and the driver expected there (Linux, else empty).
     pub node: String,
 }
 

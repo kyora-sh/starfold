@@ -383,6 +383,11 @@ pub fn host_providers(
         if b != Backend::VideoToolbox && !experimental {
             v.push(Box::new(Disabled(b)));
         } else if let Some(c) = super::isolate::child(b, experimental, PROBE_TIMEOUT) {
+            #[cfg(target_os = "linux")]
+            if b == Backend::Vaapi {
+                v.push(super::vaapi::provider(c));
+                continue;
+            }
             v.push(Box::new(c));
         } else if b == Backend::Vaapi {
             v.push(Box::new(NoHelper(b)));

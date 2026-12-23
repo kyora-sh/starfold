@@ -1134,6 +1134,41 @@ fn the_probe_sample_grows_only_if_the_driver_needs_more() {
 }
 
 #[test]
+fn a_device_is_named_by_its_node_and_its_driver() {
+    let intel = "Intel iHD driver for Intel(R) Gen Graphics - 24.1.0 ()";
+    for node in ["/dev/dri/renderD128", "/tmp/a (1)/renderD129"] {
+        for vendor in ["", MESA, intel] {
+            assert_eq!(node_of(&label(node, vendor)), node);
+        }
+    }
+}
+
+#[test]
+fn a_codec_streams_only_where_the_probe_verified_it() {
+    let on = |codec, device: &str| EncoderCapability {
+        profiles: vec![ProfileCapability::new("main", 8, Chroma::Yuv420)],
+        low_latency: Some(true),
+        keyframe_control: Some(true),
+        status: ProbeStatus::Verified,
+        ..EncoderCapability::new(codec, Backend::Vaapi, Acceleration::Hardware, device)
+    };
+    let mut refused = on(Codec::H264, "b");
+    refused.status = ProbeStatus::Unavailable("no".into());
+    let mut unknown_depth = on(Codec::Av1, "a");
+    unknown_depth.profiles.clear();
+    remember(&[
+        on(Codec::H264, "a"),
+        unknown_depth,
+        refused,
+        on(Codec::Hevc, "b"),
+        on(Codec::H264, "c"),
+    ]);
+    assert_eq!(verified(Codec::H264), ["a", "c"]);
+    assert_eq!(verified(Codec::Hevc), ["b"]);
+    assert_eq!(verified(Codec::Av1), [""; 0]);
+}
+
+#[test]
 fn child_sessions_need_an_absolute_node() {
     assert!(child_session("h264:64x64@30,0,0,30,24,dev")
         .unwrap_err()
@@ -1436,13 +1471,15 @@ fn hardware_smoke() {
 fn hardware_check() {
     let mut failed = Vec::new();
     for node in render_nodes().expect("no render node in /dev/dri") {
+        let vendor = VaDriver::open(&node).unwrap().vendor();
+        let device = label(&node.display().to_string(), &vendor);
         for codec in [Codec::H264, Codec::Hevc, Codec::Av1] {
             for (w, h) in [(640, 352), (1366, 768), (1920, 1080), (3840, 2160)] {
                 for fps in [30, 60] {
                     let c = at_fps(cfg(codec, w, h), fps);
                     let start = std::time::Instant::now();
-                    let r = child_session(&hw::spec(&c, &node.display().to_string()));
-                    let what = format!("{} {codec:?} {w}x{h}@{fps}: {r:?}", node.display());
+                    let r = child_session(&hw::spec(&c, &device));
+                    let what = format!("{device} {codec:?} {w}x{h}@{fps}: {r:?}");
                     eprintln!("{what}, {} ms", start.elapsed().as_millis());
                     failed.extend((codec == Codec::H264 && r.is_err()).then_some(what));
                 }
