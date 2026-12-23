@@ -48,6 +48,7 @@ pub static KIND: Kind = Kind {
     backend: Backend::Qsv,
     name: "Quick Sync",
     codecs: &[Codec::H264, Codec::Hevc],
+    low_power: true,
 };
 
 /// This process's Quick Sync.
@@ -420,7 +421,7 @@ mod windows_impl {
         };
         Box::new(probe::Probe {
             helpers: isolate::self_exec(),
-            spawn: Box::new(move || proc::spawn_helper(args)),
+            spawn: Box::new(move || proc::spawn_helper(Backend::Qsv, args)),
             policy: &POLICY,
             verified: &VERIFIED,
             timeout,
@@ -563,7 +564,7 @@ mod windows_impl {
         })?;
         Ok(Box::new(Remote::open(
             &POLICY,
-            || proc::spawn_helper(&[]),
+            || proc::spawn_helper(Backend::Qsv, &[]),
             cfg,
             luid,
         )?))

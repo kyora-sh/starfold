@@ -363,9 +363,9 @@ fn describe(c: &EncoderCapability) -> String {
 /// The providers for this platform and build. `hardware` false keeps to the software
 /// encoders; the VA-API, NVENC, Media Foundation and Quick Sync probes are experimental and
 /// run only with `experimental`. Hardware probes run in a child process when this executable
-/// takes `--probe-encoders` (see [`super::isolate`]), else in the server itself; VA-API's and
-/// Quick Sync's only ever in another process, as their streams, so without one they are
-/// unavailable. Quick Sync's runs in the stream's own rate control mode: constant bitrate if
+/// takes `--probe-encoders` (see [`super::isolate`]), else in the server itself; VA-API's,
+/// NVENC's and Quick Sync's only ever in another process, as their streams, so without one
+/// they are unavailable. Quick Sync's runs in the stream's own rate control mode: constant bitrate if
 /// `capped` (`--max-kbps` above 0), else constant QP.
 pub fn host_providers(
     hardware: bool,
@@ -392,7 +392,7 @@ pub fn host_providers(
                 continue;
             }
             v.push(Box::new(c));
-        } else if b == Backend::Vaapi {
+        } else if matches!(b, Backend::Vaapi | Backend::Nvenc) {
             v.push(Box::new(NoHelper(b)));
         } else {
             v.push(p);

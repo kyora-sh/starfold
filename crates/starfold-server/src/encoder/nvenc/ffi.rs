@@ -4,6 +4,7 @@
 
 use libloading::Library;
 use std::ffi::{c_char, c_int, c_void};
+use std::mem::ManuallyDrop;
 
 #[cfg(windows)]
 const LIB_ENCODE: &str = "nvEncodeAPI64.dll";
@@ -15,7 +16,7 @@ const LIB_CUDA: &str = "nvcuda.dll";
 const LIB_CUDA: &str = "libcuda.so.1";
 
 #[cfg(windows)]
-unsafe fn open(name: &str) -> Result<Library, String> {
+unsafe fn library(name: &str) -> Result<Library, String> {
     crate::winlib::system(name)
 }
 
@@ -24,8 +25,14 @@ unsafe fn open(name: &str) -> Result<Library, String> {
     clippy::disallowed_methods,
     reason = "Linux sonames resolve through the system linker path, not a DLL search order"
 )]
-unsafe fn open(name: &str) -> Result<Library, String> {
+unsafe fn library(name: &str) -> Result<Library, String> {
     Library::new(name).map_err(|e| format!("{name}: {e}"))
+}
+
+/// Loads `name` for as long as this process lives: unloading would run the driver's exit
+/// handlers, which may hang.
+unsafe fn open(name: &str) -> Result<ManuallyDrop<Library>, String> {
+    library(name).map(ManuallyDrop::new)
 }
 
 pub const API_MAJOR: u32 = 12;
@@ -604,7 +611,6 @@ macro_rules! sym {
 /// The encode library and its function list.
 pub struct Api {
     pub nv: Box<FunctionList>,
-    _lib: Library,
 }
 
 impl Api {
@@ -634,7 +640,7 @@ impl Api {
             if r != 0 {
                 return Err(format!("NvEncodeAPICreateInstance failed ({r})"));
             }
-            Ok(Api { nv, _lib: lib })
+            Ok(Api { nv })
         }
     }
 
@@ -669,7 +675,6 @@ pub struct Cuda {
     ctx_create: unsafe extern "system" fn(*mut *mut c_void, u32, c_int) -> c_int,
     ctx_pop_current: unsafe extern "system" fn(*mut *mut c_void) -> c_int,
     pub ctx_destroy: unsafe extern "system" fn(*mut c_void) -> c_int,
-    _lib: Library,
 }
 
 impl Cuda {
@@ -685,7 +690,6 @@ impl Cuda {
                 ctx_create: sym!(lib, "cuCtxCreate_v2"),
                 ctx_pop_current: sym!(lib, "cuCtxPopCurrent_v2"),
                 ctx_destroy: sym!(lib, "cuCtxDestroy_v2"),
-                _lib: lib,
             };
             let r = init(0);
             if r != 0 {
@@ -721,7 +725,12 @@ impl Cuda {
         Ok(ctx)
     }
 
-    pub fn name(&self, i: c_int) -> String {
+    /// Device `i` as the probe and the helpers name it.
+    pub fn label(&self, i: c_int) -> String {
+        format!("cuda:{i} {}", self.name(i))
+    }
+
+    fn name(&self, i: c_int) -> String {
         let mut dev: c_int = 0;
         let mut buf = [0 as c_char; 256];
         unsafe {

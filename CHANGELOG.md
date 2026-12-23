@@ -15,6 +15,7 @@
 - The experimental VA-API encoders are checked by what they show: before one streams, its driver codes a short scrolling page, changes its bitrate on the way, and decodes it again, and the pictures have to look like the page. For AV1 only the shape of the stream is checked
 - The experimental VA-API encoders open only on a device the startup probe verified for that codec, no longer on the first one that takes the session
 - On Linux and macOS, a hardware encoder probe that hangs in its driver now ends when the server is killed. Before, it stayed behind until the driver let go
+- With `--encoder nvenc`, an NVIDIA driver that hangs or crashes no longer freezes or takes down the server: the experimental NVENC encoders now run in helper processes, as VA-API and Quick Sync do, and the stream goes on in software. A program that embeds `starfold::run` without `starfold::main` has no helpers, so NVENC is unavailable there. On Windows this needs Windows 10 1607 / Server 2016 or later
 - On a host with several GPUs, an experimental VA-API driver that hangs or crashes in the startup probe costs only its own GPU, no longer the others: each GPU is probed in its own process, all at once
 - On Linux and macOS, a hardware encoder probe ends as soon as it has its result and no longer waits for the driver's exit handlers, which could hang
 - When libaom chooses intra block copy over a palette in an AV1 key picture, it now encodes the block with the transform its cost estimate assumes (fix from upstream libaom)

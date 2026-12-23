@@ -36,9 +36,9 @@ mod nvenc;
 #[cfg(any(all(windows, target_arch = "x86_64"), all(test, target_os = "linux")))]
 #[cfg_attr(not(windows), allow(dead_code))]
 mod qsv;
-#[cfg(any(target_os = "linux", all(windows, target_arch = "x86_64")))]
+#[cfg(any(target_os = "linux", windows))]
 mod remote;
-#[cfg(any(target_os = "linux", all(windows, target_arch = "x86_64")))]
+#[cfg(any(target_os = "linux", windows))]
 pub use remote::{helper::main as helper_main, HELPER_FLAG};
 #[cfg(any(feature = "libaom", x264_scroll_hints))]
 mod scroll;
@@ -602,18 +602,19 @@ pub struct EncoderConfig {
     pub preset: String,
 }
 
-/// The backends turned off for this process, and why, as they stand now: VA-API or Quick
-/// Sync after a give-up, with the helpers that haven't exited yet.
+/// The backends turned off for this process, and why, as they stand now: those that run in
+/// helpers after a give-up, with the helpers that haven't exited yet.
 pub fn turned_off() -> Vec<(Backend, String)> {
-    #[cfg(target_os = "linux")]
-    if let Some(why) = vaapi::off() {
-        return vec![(Backend::Vaapi, why)];
-    }
-    #[cfg(all(windows, target_arch = "x86_64"))]
-    if let Some(why) = qsv::off() {
-        return vec![(Backend::Qsv, why)];
-    }
-    Vec::new()
+    let all: &[(Backend, Option<String>)] = &[
+        #[cfg(target_os = "linux")]
+        (Backend::Vaapi, vaapi::off()),
+        #[cfg(any(target_os = "linux", windows))]
+        (Backend::Nvenc, nvenc::off()),
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        (Backend::Qsv, qsv::off()),
+    ];
+    let off = all.iter().filter_map(|(b, why)| Some((*b, why.clone()?)));
+    off.collect()
 }
 
 /// `/stats`' `encoder` object with `off`'s reasons as they stand now: each backend in it is

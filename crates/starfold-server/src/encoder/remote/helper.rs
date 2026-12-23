@@ -293,7 +293,8 @@ pub fn main(args: &[String]) -> i32 {
     match args {
         #[cfg(target_os = "linux")]
         [b] if b == Backend::Vaapi.name() => crate::encoder::vaapi::helper_main(),
-        #[cfg(windows)]
+        [b] if b == Backend::Nvenc.name() => crate::encoder::nvenc::helper_main(),
+        #[cfg(all(windows, target_arch = "x86_64"))]
         [b, rest @ ..] if b == Backend::Qsv.name() => crate::encoder::qsv::helper_main(rest),
         _ => {
             eprintln!("{}: no such helper: {args:?}", super::HELPER_FLAG);

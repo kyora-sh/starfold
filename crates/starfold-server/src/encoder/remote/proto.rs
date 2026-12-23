@@ -43,8 +43,8 @@ pub struct Open {
     pub section: u64,
     /// The DXGI adapter to open on (Windows, else 0).
     pub luid: u64,
-    /// The render node to open on and the driver expected there (Linux, else empty).
-    pub node: String,
+    /// The device to open on, by the backend's name for it (else empty).
+    pub device: String,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -130,7 +130,7 @@ impl Request {
                 b.push(o.slots);
                 b.extend_from_slice(&o.section.to_le_bytes());
                 b.extend_from_slice(&o.luid.to_le_bytes());
-                put_text(&mut b, &o.node);
+                put_text(&mut b, &o.device);
             }
             Request::Frame { slot, pts, key } => {
                 b.push(FRAME);
@@ -167,7 +167,7 @@ impl Request {
                     slots: c.u8()?,
                     section: c.u64()?,
                     luid: c.u64()?,
-                    node: c.text()?,
+                    device: c.text()?,
                 })
             }
             FRAME => Request::Frame {

@@ -1,16 +1,9 @@
 // a libva with one H.264 encoder that codes a picture as its packed headers, the number it
 // keeps it under and one byte taken from its luma, and a decoder that looks it up again.
-// FAKE_VA=<fault>@<n> makes it hang, abort or segv on the n-th picture a process codes, code a
-// grey one or the one before instead (grey, stale), refuse a rate change (rate) or hang while
-// it initializes (init@0), or be another driver, which hangs when it is asked for more than its
-// name or shut down (other@0), or hang when it is unloaded (exit@0); FAKE_VA_IN limits that to processes with this on their command
-// line, FAKE_VA_ON to devices with this in their path. It writes its process id to FAKE_VA_HUNG
-// before it hangs, and is noisy on stdout, as drivers are.
-#include <stdint.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-#include <unistd.h>
+// besides the faults of fault.h, it can code a grey picture or the one before instead (grey,
+// stale), refuse a rate change (rate), or be another driver, which hangs when it is asked for
+// more than its name or shut down (other@0).
+#include "fault.h"
 
 enum { OK = 0, FAILED = 1, IDS = 4096, CODED = 21, SEQUENCE = 22, PACKED_DATA = 26, MISC = 27, SLICE_DATA = 5, KEPT = 8, SURFACE = 100, OTHER };
 
@@ -27,10 +20,9 @@ typedef struct { uint32_t size, bit_offset, status, reserved; void *buf, *next; 
 
 static struct { int used, kind; size_t size; uint8_t *data; } objects[IDS];
 static uint32_t width, height, input, rate, rendered[64];
-static int count, pictures;
+static int count;
 static struct { size_t size; uint8_t *data; } kept[KEPT];
 static int coding;
-static char node[256];
 static uint8_t out[1 << 16];
 static Segment segment;
 
@@ -53,46 +45,19 @@ static int drop(uint32_t id) {
     return OK;
 }
 
-static int faulty(const char *fault) {
-    const char *mode = getenv("FAKE_VA"), *in = getenv("FAKE_VA_IN");
-    size_t n = strlen(fault);
-    if (!mode || strncmp(mode, fault, n) || mode[n] != '@' || atoi(mode + n + 1) != pictures) return 0;
-    const char *on = getenv("FAKE_VA_ON");
-    if (on && !strstr(node, on)) return 0;
-    if (!in) return 1;
-    char line[4096] = {0};
-    FILE *f = fopen("/proc/self/cmdline", "r");
-    size_t len = f ? fread(line, 1, sizeof line - 1, f) : 0;
-    if (f) fclose(f);
-    for (size_t i = 0; i < len; i++) if (!line[i]) line[i] = ' ';
-    return strstr(line, in) != NULL;
-}
-
-static void hang(void) {
-    const char *mark = getenv("FAKE_VA_HUNG");
-    FILE *f = mark ? fopen(mark, "w") : NULL;
-    if (f) { fprintf(f, "%d\n", getpid()); fclose(f); }
-    for (;;) pause();
-}
-
-__attribute__((destructor)) static void unloaded(void) {
-    pictures = 0;
-    if (faulty("exit")) hang();
-}
-
 static void only_named(void) { if (faulty("other")) hang(); }
 
 // libva-drm.so.2 is another copy of this file: the display carries the name over.
 void *vaGetDisplayDRM(int fd) {
     char link[64];
     snprintf(link, sizeof link, "/proc/self/fd/%d", fd);
-    ssize_t n = readlink(link, node, sizeof node - 1);
-    node[n < 0 ? 0 : n] = 0;
-    return fd < 0 ? NULL : node;
+    ssize_t n = readlink(link, device, sizeof device - 1);
+    device[n < 0 ? 0 : n] = 0;
+    return fd < 0 ? NULL : device;
 }
 int vaInitialize(void *d, int *major, int *minor) {
-    memmove(node, d, sizeof node);
-    if (write(1, "libva info: fake\n", 17) < 0) return FAILED;
+    memmove(device, d, sizeof device);
+    say("libva info: fake\n");
     if (faulty("init")) hang();
     *major = 1;
     *minor = 22;
@@ -202,11 +167,7 @@ int vaEndPicture(void *d, uint32_t c) {
 }
 int vaSyncSurface(void *d, uint32_t s) {
     if (!coding) return OK;
-    if (write(1, "a picture\n", 10) < 0) return FAILED;
-    if (faulty("hang")) hang();
-    if (faulty("abort")) abort();
-    if (faulty("segv")) *(volatile int *)8 = 0;
-    pictures++;
+    wait_for_the_gpu();
     return OK;
 }
 int vaDeriveImage(void *d, uint32_t s, Image *image) {
