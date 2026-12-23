@@ -2,7 +2,13 @@ import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { mount } from '../src/embed/index';
 import type { MountOptions, ViewHandle } from '../src/embed/index';
 import { fitHeight, setupScroll } from '../src/client/view';
-import { FakeResizeObserver, FakeWorker, container, install } from './fakedom';
+import {
+	FakeGenerator,
+	FakeResizeObserver,
+	FakeWorker,
+	container,
+	install,
+} from './fakedom';
 import type { Env, FakeEl } from './fakedom';
 
 const desk = { w: 1920, h: 1080 };
@@ -170,6 +176,67 @@ describe('the picture of an embed', () => {
 		}
 		handle.unmount();
 		expect(env.media.filter((m) => m.active.size)).toEqual([]);
+	});
+});
+
+/** A picture of two stripes; `closed` counts the frames given back. */
+const picture = () => {
+	const p = { closed: 0, frames: [] as unknown[] };
+	p.frames = [0, 1].map(() => ({ close: () => p.closed++ }));
+	return p;
+};
+const show = (worker: FakeWorker, p: ReturnType<typeof picture>) =>
+	worker.emit({
+		t: 'frames',
+		parts: p.frames.map((frame, i) => ({ i, frame })),
+	});
+const written = () => FakeGenerator.all.map((g) => g.written);
+const load = (box: FakeEl) => {
+	for (const e of box.children[0].children)
+		if (e.tagName === 'video') e.dispatchEvent(new Event('loadstart'));
+};
+
+describe('the first picture', () => {
+	let env: Env;
+	beforeEach(() => {
+		env = install();
+	});
+	afterEach(() => env.restore());
+
+	test('waits until each <video> has taken up its track, which drops what comes before', () => {
+		const { box, handle, worker } = openEmbed(1920, 1080);
+		const only = picture();
+		show(worker, only);
+		expect(written()).toEqual([[], []]);
+		load(box);
+		expect(written()).toEqual(only.frames.map((f) => [f]));
+		expect(only.closed).toBe(0);
+		handle.unmount();
+	});
+
+	test('is the newest one there is by then', () => {
+		const { box, handle, worker } = openEmbed(1920, 1080);
+		const [old, last] = [picture(), picture()];
+		show(worker, old);
+		show(worker, last);
+		load(box);
+		expect(written()).toEqual(last.frames.map((f) => [f]));
+		expect([old.closed, last.closed]).toEqual([2, 0]);
+		handle.unmount();
+	});
+
+	test('waits again after a codec switch, and one that never loaded is given back', () => {
+		const { box, handle, worker } = openEmbed(1920, 1080);
+		const [before, after] = [picture(), picture()];
+		show(worker, before);
+		const stripes = [0, 540].map((y) => ({ y, h: 540 }));
+		worker.emit({ t: 'codec', ...desk, stripes });
+		expect(before.closed).toBe(2);
+		show(worker, after);
+		expect(written()).toEqual([[], [], [], []]);
+		load(box);
+		expect(written()).toEqual([[], [], ...after.frames.map((f) => [f])]);
+		handle.unmount();
 	});
 });
 

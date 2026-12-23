@@ -8,7 +8,8 @@ interface StripeOut {
 	video: HTMLVideoElement;
 	gen: MediaStreamTrackGenerator;
 	writer: WritableStreamDefaultWriter<VideoFrame>;
-	writing: boolean;
+	/** A write is in flight, or the <video> isn't on the track yet. */
+	busy: boolean;
 	next: VideoFrame | null;
 }
 
@@ -20,23 +21,26 @@ interface StripeOut {
  */
 // At most one write in flight per track; a newer frame replaces a waiting one.
 function write(o: StripeOut, frame: VideoFrame) {
-	if (o.writing) {
+	if (o.busy) {
 		o.next?.close();
 		o.next = frame;
 		return;
 	}
-	o.writing = true;
+	o.busy = true;
 	o.writer
 		.write(frame)
 		.catch(() => {})
-		.finally(() => {
-			o.writing = false;
-			const next = o.next;
-			if (next) {
-				o.next = null;
-				write(o, next);
-			}
-		});
+		.finally(() => free(o));
+}
+
+/** the track takes a frame again: the waiting one, if any, goes now. */
+function free(o: StripeOut) {
+	o.busy = false;
+	const next = o.next;
+	if (next) {
+		o.next = null;
+		write(o, next);
+	}
 }
 
 const gcd = (a: number, b: number): number => (b ? gcd(b, a % b) : a);
@@ -100,7 +104,11 @@ export function createVideo(
 		clear();
 	}
 
-	/** The stripes' <video>s, made with their first frames so none ever waits for data. */
+	/**
+	 * the stripes' <video>s, made with their first frames so none ever waits for data. a
+	 * <video> takes up its track only once it loads, and a frame written before that is lost;
+	 * on a still screen no other may come, so the first one waits for `loadstart`.
+	 */
 	function open() {
 		for (const [y, h] of stripes) {
 			const gen = new MediaStreamTrackGenerator({ kind: 'video' });
@@ -114,16 +122,18 @@ export function createVideo(
 			video.disablePictureInPicture = true;
 			video.style.top = `${(y / app.desk.h) * 100}%`;
 			video.style.height = `${(h / app.desk.h) * 100}%`;
-			video.srcObject = new MediaStream([gen]);
-			app.surface.appendChild(video);
-			video.play().catch(() => {});
-			outs.push({
+			const o: StripeOut = {
 				video,
 				gen,
 				writer: gen.writable.getWriter(),
-				writing: false,
+				busy: true,
 				next: null,
-			});
+			};
+			video.addEventListener('loadstart', () => free(o), { once: true });
+			video.srcObject = new MediaStream([gen]);
+			app.surface.appendChild(video);
+			video.play().catch(() => {});
+			outs.push(o);
 		}
 	}
 

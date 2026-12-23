@@ -205,7 +205,15 @@ export class FakeResizeObserver {
 export class FakeGenerator {
 	static all: FakeGenerator[] = [];
 	stopped = false;
-	writable = { getWriter: () => ({ write: () => Promise.resolve() }) };
+	written: unknown[] = [];
+	writable = {
+		getWriter: () => ({
+			write: (f: unknown) => {
+				this.written.push(f);
+				return Promise.resolve();
+			},
+		}),
+	};
 	constructor() {
 		FakeGenerator.all.push(this);
 	}

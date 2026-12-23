@@ -11,6 +11,8 @@
 - x264 with `--crf` below 1 no longer switches silently to lossless coding in a profile browsers don't decode. The encoder refuses to open with a message, and the automatic choice falls back to another encoder
 - x264 with `--preset superfast` or slower and two or more encoder threads no longer reads memory that starfold has already freed, which could change the stream slightly from run to run. This affects 0.3.2 to 0.5.0, where two or more threads are the default from 8 CPUs up. The default preset, `ultrafast`, was never affected
 - When libaom chooses intra block copy over a palette in an AV1 key picture, it now encodes the block with the transform its cost estimate assumes (fix from upstream libaom)
+- In Chrome, a new viewer sees the desktop as soon as its first picture arrives. The page used to hand that picture to its `<video>` too early and the browser dropped it: a screen on which nothing changed stayed black until the first sharpening pass, and for good with `--paintover-burst=0`. The same happened after a reconnect and after a codec switch. The embeddable client (`mount()`) shares the fix
+- The page sets up audio right after its first picture (after 2 s without one) instead of before it. Opening the audio output could hold up the start of the video worker
 
 ### Features
 
