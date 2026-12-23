@@ -9,15 +9,11 @@
 		<meta name="application-name" content="{{title}}" />
 		<meta name="apple-mobile-web-app-title" content="{{title}}" />
 		<link rel="icon" href="favicon.ico" />
-		<link
-			rel="preload"
-			href="inter.woff2"
-			as="font"
-			type="font/woff2"
-			crossorigin />
 		<title>{{title}}</title>
 		<style>
-			/* Inter (latin subset of the variable font, SIL OFL 1.1; see inter-LICENSE.txt), from upstream voxl. */
+			/* Inter (latin subset of the variable font, SIL OFL 1.1; see inter-LICENSE.txt), from upstream voxl.
+			   Browsers fetch it when text in it is first shown: the files panel or the drop area. What is
+			   shown before the first picture must not use it, or the two share the link. */
 			@font-face {
 				font-family: 'Inter';
 				src: url(inter.woff2) format('woff2');
@@ -58,9 +54,9 @@
 					0 0 1px 0 rgba(0, 0, 0, 0.1);
 				--shadow-lg:
 					0 10px 15px -3px rgba(0, 0, 0, 0.1), 0 4px 6px -4px rgba(0, 0, 0, 0.1);
-				--font:
-					'Inter', ui-sans-serif, system-ui, -apple-system, 'Segoe UI',
-					sans-serif;
+				--system-font:
+					ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif;
+				--font: 'Inter', var(--system-font);
 			}
 			html,
 			body {
@@ -241,7 +237,7 @@
 				padding: 0 24px;
 				text-align: center;
 				color: var(--text-weak);
-				font: 520 14px/20px var(--font);
+				font: 500 14px/20px var(--system-font);
 				letter-spacing: -0.1px;
 				pointer-events: none;
 			}

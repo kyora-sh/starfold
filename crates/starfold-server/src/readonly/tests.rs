@@ -276,11 +276,11 @@ fn calls(blank: &str) -> Vec<Call> {
 }
 
 /// The method a method-routing function registers; `any` and `on` take every method, which
-/// no table entry matches. The bundled! and asset! macros are get. The `_service` forms
+/// no table entry matches. The bundled! macro is get. The `_service` forms
 /// are not parsed: a service can be a whole method router.
 fn method_of(f: &str) -> Option<&'static str> {
     Some(match f {
-        "get" | "bundled!" | "asset!" => "GET",
+        "get" | "bundled!" => "GET",
         "head" => "HEAD",
         "post" => "POST",
         "put" => "PUT",

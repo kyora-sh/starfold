@@ -656,7 +656,7 @@ mod tests {
                 false,
                 crate::record::default_dir(),
             ),
-            index: Bytes::new(),
+            index: Default::default(),
             favicon: Bytes::new(),
             favicon_type: "image/x-icon",
             encoders: Default::default(),

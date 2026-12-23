@@ -30,7 +30,7 @@ pub struct AppState {
     pub read_only: bool,
     pub recorder: Arc<crate::record::Recorder>,
     /// The web client's page, with its title filled in (`index_html`).
-    pub index: Bytes,
+    pub index: Page,
     /// The page's icon and its content type (--favicon).
     pub favicon: Bytes,
     pub favicon_type: &'static str,
@@ -1119,9 +1119,16 @@ pub fn remove_unix(file: &SocketFile) {
     }
 }
 
+/// The web client's page, plain and gzipped.
+#[derive(Clone, Default)]
+pub struct Page {
+    plain: Bytes,
+    gzip: Bytes,
+}
+
 /// The web client's page, titled `title` (--title): the browser tab, and the name of
 /// the app if a viewer installs it.
-pub fn index_html(title: &str) -> Bytes {
+pub fn index_html(title: &str) -> Page {
     let mut escaped = String::with_capacity(title.len());
     for c in title.chars() {
         match c {
@@ -1133,9 +1140,15 @@ pub fn index_html(title: &str) -> Bytes {
             c => escaped.push(c),
         }
     }
-    Bytes::from(
-        include_str!(concat!(env!("OUT_DIR"), "/web/index.html")).replace("{{title}}", &escaped),
-    )
+    let html =
+        include_str!(concat!(env!("OUT_DIR"), "/web/index.html")).replace("{{title}}", &escaped);
+    let mut gzip = Vec::new();
+    let mut zip = flate2::read::GzEncoder::new(html.as_bytes(), flate2::Compression::best());
+    std::io::Read::read_to_end(&mut zip, &mut gzip).expect("compress the page");
+    Page {
+        plain: html.into(),
+        gzip: gzip.into(),
+    }
 }
 
 /// The page's icon (--favicon): that file's bytes and content type, or starfold's own icon.
@@ -1168,8 +1181,20 @@ pub fn favicon(path: Option<&str>) -> Result<(Bytes, &'static str), String> {
 }
 
 /// One of the page's files. Browsers keep it and ask on every load whether it changed: the ETag
-/// is the hash of its type and content, so after an upgrade the old copy never matches.
-fn page_file(headers: &HeaderMap, ctype: &'static str, body: Bytes) -> Response {
+/// is the hash of its type and content, so after an upgrade the old copy never matches. With
+/// `gzip`, the file compressed, it goes out so to browsers that take it, under an ETag of its own.
+fn page_file(
+    headers: &HeaderMap,
+    ctype: &'static str,
+    plain: Bytes,
+    gzip: Option<Bytes>,
+) -> Response {
+    let varies = gzip.is_some();
+    let gzip = gzip.filter(|_| takes_gzip(headers));
+    let coding = gzip
+        .is_some()
+        .then_some([(header::CONTENT_ENCODING, "gzip")]);
+    let body = gzip.unwrap_or(plain);
     let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
     hash.update(ctype.as_bytes());
     hash.update(&body);
@@ -1177,42 +1202,67 @@ fn page_file(headers: &HeaderMap, ctype: &'static str, body: Bytes) -> Response 
     let mut res = if crate::record::names_etag(headers, &etag) {
         StatusCode::NOT_MODIFIED.into_response()
     } else {
-        ([(header::CONTENT_TYPE, ctype)], body).into_response()
+        (coding, [(header::CONTENT_TYPE, ctype)], body).into_response()
     };
     let h = res.headers_mut();
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
     h.insert(header::ETAG, HeaderValue::try_from(etag).unwrap());
+    if varies {
+        h.insert(header::VARY, HeaderValue::from_static("accept-encoding"));
+    }
     res
 }
 
+/// Whether `Accept-Encoding` names gzip, and not to refuse it (`gzip;q=0`).
+fn takes_gzip(headers: &HeaderMap) -> bool {
+    let all = headers.get_all(header::ACCEPT_ENCODING);
+    let mut codings = all
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','));
+    codings.any(|c| {
+        let (name, q) = c.split_once(';').unwrap_or((c, "q=1"));
+        let q = q.trim().strip_prefix("q=").unwrap_or("0");
+        name.trim().eq_ignore_ascii_case("gzip") && q.parse().is_ok_and(|q: f32| q > 0.0)
+    })
+}
+
 async fn favicon_route(State(s): State<AppState>, headers: HeaderMap) -> Response {
-    page_file(&headers, s.favicon_type, s.favicon)
+    page_file(&headers, s.favicon_type, s.favicon, None)
 }
 
 async fn index(State(s): State<AppState>, headers: HeaderMap) -> Response {
-    page_file(&headers, "text/html; charset=utf-8", s.index)
+    let Page { plain, gzip } = s.index;
+    page_file(&headers, "text/html; charset=utf-8", plain, Some(gzip))
 }
 
-macro_rules! asset {
-    ($name:literal, $ctype:literal) => {
-        get(|headers: HeaderMap| async move {
-            let body = include_bytes!(concat!(env!("OUT_DIR"), "/web/", $name));
-            page_file(&headers, $ctype, Bytes::from_static(body))
-        })
+macro_rules! embedded {
+    ($dir:literal, $name:literal) => {
+        Bytes::from_static(include_bytes!(concat!(env!("OUT_DIR"), $dir, $name)))
     };
+}
+
+/// The font, which is compressed as it is.
+async fn font(headers: HeaderMap) -> Response {
+    let body = embedded!("/web/", "inter.woff2");
+    page_file(&headers, "font/woff2", body, None)
 }
 
 /// Scripts bundled from packages/web/src by build.rs.
 macro_rules! bundled {
     ($name:literal) => {
-        asset!($name, "text/javascript")
+        get(|headers: HeaderMap| async move {
+            let gzip = Some(embedded!("/gzip/", $name));
+            page_file(&headers, "text/javascript", embedded!("/web/", $name), gzip)
+        })
     };
 }
 
 /// dav1d-wasm (packages/web/dav1d), fetched only by workers that decode AV1 with it.
 async fn dav1d_wasm(headers: HeaderMap) -> Response {
-    let body = include_bytes!(concat!(env!("OUT_DIR"), "/web/dav1d.wasm"));
-    page_file(&headers, "application/wasm", Bytes::from_static(body))
+    let gzip = Some(embedded!("/gzip/", "dav1d.wasm"));
+    let body = embedded!("/web/", "dav1d.wasm");
+    page_file(&headers, "application/wasm", body, gzip)
 }
 
 pub fn router(state: AppState) -> Router {
@@ -1254,7 +1304,7 @@ pub fn router(state: AppState) -> Router {
         .route("/audio.js", bundled!("audio.js"))
         .route("/mic.js", bundled!("mic.js"))
         .route("/favicon.ico", get(favicon_route))
-        .route("/inter.woff2", asset!("inter.woff2", "font/woff2"))
+        .route("/inter.woff2", get(font))
         .route("/healthz", get(|| async { "ok" }))
         .route("/stats", get(stats))
         .route("/ws", get(ws_handler))
@@ -1971,7 +2021,7 @@ mod tests {
                 true,
                 crate::record::default_dir(),
             ),
-            index: Bytes::new(),
+            index: Page::default(),
             favicon: Bytes::new(),
             favicon_type: "image/x-icon",
             encoders: Default::default(),
@@ -4672,7 +4722,11 @@ mod tests {
 
     /// The whole router for `app(hub, read_only, None)`, served on a loopback port.
     async fn served(read_only: bool) -> u16 {
-        let s = app(&Hub::new(), read_only, None);
+        serve(app(&Hub::new(), read_only, None)).await
+    }
+
+    /// The whole router for `s`, served on a loopback port.
+    async fn serve(s: AppState) -> u16 {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         tokio::spawn(async move { axum::serve(listener, router(s)).await.unwrap() });
@@ -4706,32 +4760,41 @@ mod tests {
         (status, body)
     }
 
-    /// Status, ETag, content type and length of the body of a file asked for with
-    /// `If-None-Match: have`.
-    async fn load(port: u16, path: &str, have: &str) -> (u16, String, String, usize) {
+    /// A file asked for with more headers (each ending in \r\n): its status, head and body.
+    async fn page(port: u16, path: &str, more: &str) -> (u16, String, Vec<u8>) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port))
             .await
             .unwrap();
-        let req = format!(
-            "GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nIf-None-Match: {have}\r\n\r\n"
-        );
+        let req =
+            format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n{more}\r\n");
         s.write_all(req.as_bytes()).await.unwrap();
         let mut buf = Vec::new();
         s.read_to_end(&mut buf).await.unwrap();
         let end = buf.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
-        let head = String::from_utf8(buf[..end].to_vec()).unwrap();
-        let value = |name: &str| {
-            let line = head.lines().find_map(|l| l.strip_prefix(name));
-            line.unwrap_or("none").to_string()
-        };
-        assert_eq!(value("cache-control: "), "no-cache", "{path}");
+        let body = buf.split_off(end + 4);
+        let head = String::from_utf8(buf).unwrap();
         let status = head.split(' ').nth(1).unwrap().parse().unwrap();
+        (status, head, body)
+    }
+
+    /// A header of a response's head, "none" without it.
+    fn value(head: &str, name: &str) -> String {
+        let mut lines = head.lines().filter_map(|l| l.split_once(": "));
+        let found = lines.find(|(n, _)| *n == name);
+        found.map_or("none", |(_, v)| v).to_string()
+    }
+
+    /// Status, ETag, content type and length of the body of a file asked for with
+    /// `If-None-Match: have`.
+    async fn load(port: u16, path: &str, have: &str) -> (u16, String, String, usize) {
+        let (status, head, body) = page(port, path, &format!("If-None-Match: {have}\r\n")).await;
+        assert_eq!(value(&head, "cache-control"), "no-cache", "{path}");
         if status == 304 {
-            assert_eq!(value("content-length: "), "none", "{path}");
+            assert_eq!(value(&head, "content-length"), "none", "{path}");
         }
-        let len = buf.len() - end - 4;
-        (status, value("etag: "), value("content-type: "), len)
+        let (etag, ctype) = (value(&head, "etag"), value(&head, "content-type"));
+        (status, etag, ctype, body.len())
     }
 
     #[tokio::test]
@@ -4764,9 +4827,82 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_browser_that_takes_gzip_gets_the_same_file_gzipped() {
+        let mut state = app(&Hub::new(), false, None);
+        state.index = index_html("a <title>");
+        let port = serve(state).await;
+        let takes = "Accept-Encoding: gzip, deflate\r\n";
+        for path in [
+            "/",
+            "/client.js",
+            "/worker.js",
+            "/dav1d.js",
+            "/dav1d.wasm",
+            "/audio.js",
+            "/mic.js",
+        ] {
+            let (_, head, plain) = page(port, path, "").await;
+            assert_eq!(value(&head, "content-encoding"), "none", "{path}");
+            assert_eq!(value(&head, "vary"), "accept-encoding", "{path}");
+            let (_, zhead, gzip) = page(port, path, takes).await;
+            assert_eq!(value(&zhead, "content-encoding"), "gzip", "{path}");
+            assert_eq!(value(&zhead, "vary"), "accept-encoding", "{path}");
+            let ctype = value(&head, "content-type");
+            assert_eq!(value(&zhead, "content-type"), ctype, "{path}");
+            assert!(gzip.len() < plain.len(), "{path}");
+            let mut back = Vec::new();
+            let mut unzip = flate2::read::GzDecoder::new(&gzip[..]);
+            std::io::Read::read_to_end(&mut unzip, &mut back).unwrap();
+            assert!(back == plain, "{path}");
+            let have = |h: &str| format!("If-None-Match: {}\r\n", value(h, "etag"));
+            let (plain, gzip) = (have(&head), have(&zhead));
+            let (status, again, _) = page(port, path, &format!("{takes}{gzip}")).await;
+            assert_eq!(status, 304, "{path}");
+            assert_eq!(value(&again, "vary"), "accept-encoding", "{path}");
+            assert_eq!(value(&again, "content-encoding"), "none", "{path}");
+            // The other form is not the one it has, as after an upgrade.
+            let (status, head, _) = page(port, path, &format!("{takes}{plain}")).await;
+            let coding = value(&head, "content-encoding");
+            assert_eq!((status, coding.as_str()), (200, "gzip"), "{path}");
+            assert_eq!(page(port, path, &gzip).await.0, 200, "{path}");
+        }
+        let (_, _, html) = page(port, "/", "").await;
+        assert!(String::from_utf8(html)
+            .unwrap()
+            .contains("<title>a &lt;title&gt;</title>"));
+        for path in ["/inter.woff2", "/favicon.ico"] {
+            let (_, head, _) = page(port, path, takes).await;
+            assert_eq!(value(&head, "content-encoding"), "none", "{path}");
+        }
+    }
+
+    #[test]
+    fn gzip_goes_only_to_who_names_it() {
+        for (value, takes) in [
+            ("gzip, deflate, br, zstd", true),
+            ("br, GZIP", true),
+            ("gzip;q=0.5", true),
+            ("gzip; q=0", false),
+            ("gzip;q=0.0, br", false),
+            ("gzip;q=a", false),
+            ("br, *", false),
+            ("", false),
+        ] {
+            let mut h = HeaderMap::new();
+            h.insert(header::ACCEPT_ENCODING, HeaderValue::from_static(value));
+            assert_eq!(takes_gzip(&h), takes, "{value}");
+        }
+        let mut two = HeaderMap::new();
+        assert!(!takes_gzip(&two));
+        two.append(header::ACCEPT_ENCODING, HeaderValue::from_static("br"));
+        two.append(header::ACCEPT_ENCODING, HeaderValue::from_static("gzip"));
+        assert!(takes_gzip(&two));
+    }
+
+    #[tokio::test]
     async fn a_changed_page_file_is_sent_whole() {
         let file = |have: &HeaderMap, ctype, body: &'static str| {
-            page_file(have, ctype, Bytes::from_static(body.as_bytes()))
+            page_file(have, ctype, Bytes::from_static(body.as_bytes()), None)
         };
         let mut have = HeaderMap::new();
         let old = file(&have, "image/x-icon", "<svg/>");

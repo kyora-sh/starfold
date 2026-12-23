@@ -296,6 +296,7 @@ try {
 		const r = await steady(p, 'H.264');
 		check(r.fps >= 15 && r.dropped === 0, `H.264 steady: ${r.fps?.toFixed(1)} fps, decode p50 ${r.decodeP50?.toFixed(1)} p95 ${r.decodeP95?.toFixed(1)} ms, ${r.dropped} dropped`);
 		check(!requests.some((u) => /dav1d/.test(u)), `dav1d assets not fetched on the default path (${requests.filter((u) => /\.(js|wasm)$/.test(u)).join(' ')})`);
+		check(!requests.includes('/inter.woff2'), 'the font is not fetched before text in it is shown');
 		check(errors.length === 0, `H.264: no decoder errors (${errors.join(' | ')})`);
 		await ctx.close();
 	}
