@@ -465,6 +465,9 @@ pub enum ClientMsg {
         /// a number is ignored, not the hello.
         #[serde(default)]
         hz: Option<serde_json::Value>,
+        /// `true`: it keeps pictures that come before its codec-ready.
+        #[serde(default)]
+        early: Option<serde_json::Value>,
     },
     #[serde(rename = "codec-ready")]
     Ready { epoch: u32 },

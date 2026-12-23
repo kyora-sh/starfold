@@ -133,8 +133,9 @@ export const cmd = {
 
 /** Protocol 2 messages to the server (JSON; acks and keyframe requests carry the epoch). */
 export const msg = {
+	/** `early`: pictures that come before codec-ready are kept (`isEarly`). */
 	hello: (offer: number | undefined, decode: DecodeEntry[], hz?: number) =>
-		JSON.stringify({ t: 'hello', v: 2, offer, decode, hz }),
+		JSON.stringify({ t: 'hello', v: 2, offer, decode, hz, early: true }),
 	slow: () => JSON.stringify({ t: 'slow' }),
 	hz: (hz: number) => JSON.stringify({ t: 'hz', hz }),
 	ready: (epoch: number) => JSON.stringify({ t: 'codec-ready', epoch }),
@@ -184,6 +185,18 @@ export function isCurrent(
 	const v2 = h.epoch !== undefined;
 	if (v2 !== (proto === 2)) return false;
 	return !v2 || (ready && h.epoch === epoch);
+}
+
+/** whether a video message is for decoders still to come: this epoch's while they are being
+ * set up, or a later epoch's, which over QUIC can overtake its `codec` message. */
+export function isEarly(
+	h: VideoHeader,
+	proto: number,
+	epoch: number,
+	settingUp: boolean
+): boolean {
+	if (h.epoch === undefined || proto !== 2) return false;
+	return h.epoch > epoch || (settingUp && h.epoch === epoch);
 }
 
 // ---- page <-> worker ----

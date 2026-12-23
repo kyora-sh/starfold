@@ -376,7 +376,7 @@ impl Shared {
             r.phase = Phase::Announced(Instant::now());
             c.inflight.lock().clear();
             c.started.store(false, Ordering::Relaxed);
-            c.needs_keyframe.store(false, Ordering::Relaxed);
+            c.needs_keyframe.store(r.early, Ordering::Relaxed);
             c.send(Out::Text(offer.announce(r.epoch, self.w, self.h)));
         }
     }
@@ -1358,7 +1358,7 @@ impl Engine {
             if r.proto == Proto::V2 {
                 r.epoch = r.epoch.wrapping_add(1);
                 r.phase = Phase::Announced(Instant::now());
-                c.needs_keyframe.store(false, Ordering::Relaxed);
+                c.needs_keyframe.store(r.early, Ordering::Relaxed);
                 // Read with the route held: a reconfigure that updates the offer after
                 // this finds the viewer attached and announces again.
                 let msg = sh.offer.lock().announce(r.epoch, self.w, self.h);
@@ -1865,6 +1865,11 @@ fn build(
 /// No ack for this long with frames in flight: the client is gone, not slow.
 const STALL_MS: u128 = 4000;
 
+/// The most pictures sent to a viewer that is still setting up its decoders. The page then
+/// decodes them all at once and drops everything when more than 16 queue up (MIN_QUEUED in
+/// packages/web/src/pace.ts); this leaves room for the ones being encoded meanwhile.
+const MAX_EARLY: usize = 12;
+
 fn flow_ok(clients: &[Arc<Client>], interval_ms: f64) -> bool {
     for c in clients {
         let (n, age) = c.backlog();
@@ -1877,10 +1882,12 @@ fn flow_ok(clients: &[Arc<Client>], interval_ms: f64) -> bool {
             r => r,
         } as f64;
         // Enough frames in flight to cover one RTT plus decode, but never more than ~rtt+120ms of queue.
-        let max_n = (((rtt + 40.0) / interval_ms).ceil() as usize + 2).clamp(3, 40);
+        let early = c.sets_up();
+        let most = if early { MAX_EARLY } else { 40 };
+        let max_n = (((rtt + 40.0) / interval_ms).ceil() as usize + 2).clamp(3, most);
         let max_age = rtt as u128 + 120;
         let silence = c.ack_silence_ms();
-        if silence > STALL_MS {
+        if silence > STALL_MS && !early {
             // Stalled client (hidden tab, dead socket): stop letting it gate everyone.
             log::warn!(
                 "client {} stalled ({} frames, {} ms without an ack); resyncing",
@@ -1952,7 +1959,7 @@ impl RateCtl {
         let mut rate = f64::MAX;
         let mut delivered = 0f64;
         for c in clients {
-            if !c.started.load(Ordering::Relaxed) {
+            if !c.started.load(Ordering::Relaxed) || c.sets_up() {
                 continue;
             }
             let q = c.delay.lock().queue_ms;
@@ -3404,21 +3411,25 @@ fn encode_loop(
 }
 
 /// Sends one encoded frame to cohort `cohort`'s viewers that get frames: protocol 1
-/// clients as is, protocol 2 clients in the epoch they confirmed. A viewer that has
-/// started over sees nothing until a frame that is a keyframe on every stripe.
+/// clients as is, protocol 2 clients in the epoch they confirmed, or were told of when they
+/// get early pictures. A viewer that has started over sees nothing until a frame that is a
+/// keyframe on every stripe, and an early viewer that has to miss one starts over.
 fn deliver(hub: &Hub, cohort: u64, frame_id: u32, all_key: bool, bytes: usize, msgs: &[Bytes]) {
     let now = Instant::now();
     let mut v2: Vec<(u32, Vec<Bytes>)> = Vec::new();
+    let early = hub.cohort_clients(cohort).iter().any(|c| c.sets_up());
     for c in hub.video_clients() {
         let r = c.route.lock();
-        if r.cohort != Some(cohort) {
+        if r.cohort != Some(cohort) || !r.gets_frames() {
             continue;
         }
-        let epoch = match (r.proto, r.phase) {
-            (Proto::Legacy, _) => None,
-            (Proto::V2, Phase::Ready) => Some(r.epoch),
-            _ => continue,
-        };
+        if matches!(r.phase, Phase::Announced(_)) && !early {
+            c.inflight.lock().clear();
+            c.started.store(false, Ordering::Relaxed);
+            c.needs_keyframe.store(true, Ordering::Relaxed);
+            continue;
+        }
+        let epoch = (r.proto == Proto::V2).then_some(r.epoch);
         if !c.started.load(Ordering::Relaxed) {
             if !all_key {
                 continue;
@@ -3441,6 +3452,7 @@ fn deliver(hub: &Hub, cohort: u64, frame_id: u32, all_key: bool, bytes: usize, m
                 id: frame_id,
                 sent: now,
                 bytes,
+                held: false,
             });
         }
         let Some(e) = epoch else {

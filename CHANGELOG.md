@@ -36,6 +36,7 @@
 - With libaom AV1, a new viewer of a screen that is partly photos or video (a tenth to half of it) gets the first picture in about half the time: in our recordings 0.6 to 1.0 s instead of 1.3 to 2.4 s at 1 Mbit/s and 1080p, a web page with photos 1.0 s instead of 1.4 s. Text, full-screen games and screens above 2560x1440 are coded as before, and so is 1440p below about 1.8 Mbit/s
 - On a repeated visit the browser only asks whether the page and its scripts, font and icon have changed, instead of downloading them again (about 143 kB). After an upgrade of the server it gets the changed files on the next load, as before
 - With libaom AV1, a still screen gets sharp sooner after a key picture, such as the one a new viewer gets. Sharpening now continues from the key's own quality. Before, it first sent up to 23 updates with next to nothing in them. In our recordings at 8 Mbit/s the picture is final 0.27 s after the key instead of 0.6 s at 1080p, and 0.37 s instead of 1.03 s at 1440p (without the time to encode and send), and the encoder needs 45 and 59 % fewer instructions for it
+- When nobody else is watching or recording, a new viewer's first picture leaves the server together with the choice of codec, one round trip earlier. In our tests over a WebSocket the desktop showed about 40 ms sooner on a link with 40 ms round trips and about 100 ms sooner with 100 ms
 
 ### Changes
 

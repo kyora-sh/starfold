@@ -1130,6 +1130,238 @@ fn errors_and_timeouts_walk_down_to_no_codec() {
     assert_eq!(codec_msgs(&drain(&mut rx))[0]["codec"], "hevc");
 }
 
+/// A viewer that keeps pictures that come before its codec-ready.
+fn join_early(hub: &Hub, c: &Client, codecs: &[Codec]) {
+    c.route.lock().early = true;
+    join_v2(hub, c, codecs);
+}
+
+#[test]
+fn an_early_viewer_gets_its_key_with_the_codec() {
+    let hub = Hub::new();
+    let mut eng = engine(&hub, &[HEVC, H264], Opts::default());
+    let (c, mut rx) = client(&hub);
+    join_early(&hub, &c, &[Codec::Hevc, Codec::H264]);
+    push(&mut eng);
+    let m = drain(&mut rx);
+    let codec = m
+        .iter()
+        .position(|m| matches!(m, Msg::Json(j) if j["t"] == "codec"));
+    let video = m.iter().position(|m| matches!(m, Msg::Video(..)));
+    assert!(codec.is_some() && codec < video, "{m:?}");
+    let v = videos(&m);
+    assert!(v.len() == 1 && v[0].1 && v[0].3 == Some(1), "{v:?}");
+    push(&mut eng);
+    assert!(c.codec_ready(1));
+    push(&mut eng);
+    let v = videos(&drain(&mut rx));
+    assert_eq!(v.len(), 2);
+    assert!(v.iter().all(|f| !f.1), "one key is enough: {v:?}");
+    assert!(c.ack(Some(1), v[1].2));
+    c.set_video(false);
+    let (d, mut rx) = client(&hub);
+    join_early(&hub, &d, &[Codec::Hevc, Codec::H264]);
+    push(&mut eng);
+    let v = videos(&drain(&mut rx));
+    assert!(v.len() == 1 && v[0].1, "of a running stream too: {v:?}");
+}
+
+#[test]
+fn an_early_viewer_whose_decoder_fails_moves_on() {
+    let hub = Hub::new();
+    let mut eng = engine(&hub, &[HEVC, H264], Opts::default());
+    let (c, mut rx) = client(&hub);
+    join_early(&hub, &c, &[Codec::Hevc, Codec::H264]);
+    push(&mut eng);
+    drain(&mut rx);
+    assert!(c.codec_error(1).is_some());
+    push(&mut eng);
+    assert!(
+        videos(&drain(&mut rx)).is_empty(),
+        "nothing until it is routed again"
+    );
+    hub.replan();
+    push(&mut eng);
+    let m = drain(&mut rx);
+    assert_eq!(codec_msgs(&m)[0]["codec"], "h264");
+    let v = videos(&m);
+    assert!(v.len() == 1 && v[0].1 && v[0].3 == Some(2), "{v:?}");
+    // No codec-ready in time.
+    c.route.lock().phase = Phase::Announced(Instant::now() - READY_TIMEOUT);
+    eng.last_tick = Instant::now() - TICK;
+    push(&mut eng);
+    let m = drain(&mut rx);
+    assert_eq!(codec_msgs(&m)[0]["error"], "no-common-codec");
+    assert!(videos(&m).is_empty());
+}
+
+#[test]
+fn an_early_viewer_follows_a_changed_configuration() {
+    let hub = Hub::new();
+    let mut eng = engine(
+        &hub,
+        &[HEVC, H264],
+        Opts {
+            hevc_relevel: true,
+            ..Default::default()
+        },
+    );
+    let (c, mut rx) = client(&hub);
+    join_early(&hub, &c, &[Codec::Hevc, Codec::H264]);
+    for _ in 0..6 {
+        push(&mut eng);
+    }
+    let (mut epoch, mut fresh) = (None, false);
+    for m in drain(&mut rx) {
+        match m {
+            Msg::Json(j) if j["t"] == "codec" => {
+                epoch = j["epoch"].as_u64().map(|e| e as u32);
+                fresh = true;
+            }
+            Msg::Video(_, key, _, e) => {
+                assert_eq!(e, epoch);
+                assert!(key || !fresh, "an epoch starts with a key");
+                fresh = false;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!((epoch, fresh), (Some(2), false));
+}
+
+#[test]
+fn an_early_viewer_alone_is_sent_no_more_than_it_has_room_for() {
+    let hub = Hub::new();
+    let mut eng = engine(&hub, &[H264], Opts::default());
+    let (c, mut rx) = client(&hub);
+    join_early(&hub, &c, &[Codec::H264]);
+    c.min_rtt_ms.store(1000, Ordering::Relaxed);
+    for _ in 0..40 {
+        push(&mut eng);
+    }
+    let held = videos(&drain(&mut rx));
+    assert!(held[0].1 && held[1..].iter().all(|f| !f.1), "{held:?}");
+    assert!(held.len() < 16, "the page's decoders take 16: {held:?}");
+    let long = Duration::from_millis(STALL_MS as u64 + 500);
+    c.inflight.lock().iter_mut().for_each(|f| f.sent -= long);
+    *c.acked_at.lock() -= long;
+    push(&mut eng);
+    assert!(videos(&drain(&mut rx)).is_empty(), "slow, not stalled");
+    assert!(c.codec_ready(1));
+    for f in &held {
+        assert!(c.ack(Some(1), f.2));
+    }
+    push(&mut eng);
+    let v = videos(&drain(&mut rx));
+    assert!(v.len() == 1 && !v[0].1, "it missed nothing: {v:?}");
+}
+
+#[test]
+fn an_early_viewer_beside_another_waits_for_its_codec_ready() {
+    let hub = Hub::new();
+    let mut eng = engine(&hub, &[H264], Opts::default());
+    let (a, mut ra) = client(&hub);
+    join_v2(&hub, &a, &[Codec::H264]);
+    push(&mut eng);
+    let epoch = ready(&a, &drain(&mut ra));
+    let (b, mut rb) = client(&hub);
+    join_early(&hub, &b, &[Codec::H264]);
+    let mut got = Vec::new();
+    for _ in 0..40 {
+        push(&mut eng);
+        for (_, key, id, _) in videos(&drain(&mut ra)) {
+            assert!(a.ack(Some(epoch), id));
+            got.push(key);
+        }
+    }
+    assert_eq!(cohort_of(&a), cohort_of(&b));
+    assert_eq!(got.len(), 40, "A gets every picture");
+    assert!(got[0] && !got[1..].contains(&true), "and one key: {got:?}");
+    assert!(videos(&drain(&mut rb)).is_empty());
+    assert!(b.codec_ready(1));
+    push(&mut eng);
+    let v = videos(&drain(&mut rb));
+    assert!(v.len() == 1 && v[0].1, "{v:?}");
+}
+
+#[test]
+fn an_early_viewer_starts_over_after_another_was_ready_first() {
+    let hub = Hub::new();
+    let mut eng = engine(&hub, &[H264], Opts::default());
+    let (a, mut ra) = client(&hub);
+    let (b, mut rb) = client(&hub);
+    join_early(&hub, &a, &[Codec::H264]);
+    join_early(&hub, &b, &[Codec::H264]);
+    push(&mut eng);
+    let key = |v: Vec<(u8, bool, u32, Option<u32>)>| v.len() == 1 && v[0].1;
+    assert!(key(videos(&drain(&mut ra))) && key(videos(&drain(&mut rb))));
+    assert!(a.codec_ready(1));
+    push(&mut eng);
+    let v = videos(&drain(&mut ra));
+    assert!(v.len() == 1 && !v[0].1, "{v:?}");
+    assert!(videos(&drain(&mut rb)).is_empty());
+    assert!(b.codec_ready(1));
+    // A picture that was already being encoded.
+    let delta = [Bytes::from(vec![0; 24])];
+    deliver(&hub, cohort_of(&b).unwrap(), 99, false, 24, &delta);
+    assert!(videos(&drain(&mut rb)).is_empty());
+    push(&mut eng);
+    assert!(key(videos(&drain(&mut rb))));
+}
+
+#[test]
+fn an_early_viewer_does_not_hold_a_recording_up() {
+    let hub = Hub::new();
+    let mut eng = engine(&hub, &[H264], Opts::default());
+    let (c, mut rx) = client(&hub);
+    join_early(&hub, &c, &[Codec::H264]);
+    push(&mut eng);
+    assert_eq!(videos(&drain(&mut rx)).len(), 1);
+    let (tap, trx) = hub.taps.add();
+    for _ in 0..40 {
+        push(&mut eng);
+    }
+    let got = tapped(&trx);
+    assert!(got.len() == 40 && got[0].1, "{got:?}");
+    assert!(videos(&drain(&mut rx)).is_empty());
+    hub.taps.remove(&tap, crate::record::End::Closed);
+    drop(tap);
+    push(&mut eng);
+    let v = videos(&drain(&mut rx));
+    assert!(v.len() == 1 && v[0].1, "alone again: {v:?}");
+    assert!(c.codec_ready(1));
+    push(&mut eng);
+    let v = videos(&drain(&mut rx));
+    assert!(v.len() == 1 && !v[0].1, "{v:?}");
+}
+
+#[test]
+fn a_slow_decoder_setup_is_not_a_slow_link() {
+    let hub = Hub::new();
+    let mut eng = engine(&hub, &[H264], Opts::default());
+    let (c, mut rx) = client(&hub);
+    join_early(&hub, &c, &[Codec::H264]);
+    push(&mut eng);
+    let id = videos(&drain(&mut rx))[0].2;
+    let second = Duration::from_secs(1);
+    c.inflight.lock()[0].sent -= second;
+    c.delay.lock().base_ms = 5.0;
+    c.delay.lock().base_at = Instant::now();
+    let clients = hub.cohort_clients(eng.cohorts[0].shared.id);
+    assert_eq!(clients.len(), 1);
+    let target = eng.cohorts[0].rc.target;
+    for step in ["setting up", "ready"] {
+        eng.cohorts[0].rc.last_eval -= second;
+        eng.cohorts[0].rc.update(&clients);
+        assert_eq!(eng.cohorts[0].rc.target, target, "{step}");
+        c.codec_ready(1);
+    }
+    assert!(flow_ok(&clients, 33.0));
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(c.ack(Some(1), id));
+    assert_eq!(c.delay.lock().queue_ms, 0.0);
+}
+
 #[test]
 fn no_common_codec_and_stale_offers() {
     let hub = Hub::new();
@@ -1825,6 +2057,7 @@ fn a_degraded_cohorts_keyframes_wait_for_flow_control() {
             id,
             sent: Instant::now(),
             bytes: 1,
+            held: false,
         });
     }
     let views = eng.views();

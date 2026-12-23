@@ -93,7 +93,7 @@ try {
 		return v && v.stream.phase === 'ready' && v.stream.epoch > after ? v : null;
 	});
 
-	// 1) Negotiated: protocol 2, H.264 (Linux has no hardware encoder), at the size the
+	// 1) Negotiated: protocol 2, AV1 from libaom (Linux has no hardware encoder), at the size the
 	// window asked for (the startup size, then the resize, each its own epoch).
 	const v1 = await until(async () => {
 		const v = await viewer(2);
@@ -101,13 +101,14 @@ try {
 		const coded = s.cohorts.find((c) => c.id === v?.stream.cohort)?.stripes[0]?.config;
 		return v && v.stream.phase === 'ready' && coded && coded.codedWidth === 1920 ? { v, coded } : null;
 	}, 20000);
-	check(!!v1 && v1.v.stream.codec === 'h264', `negotiated ${v1 ? `${v1.v.stream.codec} ${v1.coded.codec} ${v1.coded.codedWidth}x${v1.coded.codedHeight} epoch ${v1.v.stream.epoch}` : 'nothing'}`);
+	check(!!v1 && v1.v.stream.codec === 'av1', `negotiated ${v1 ? `${v1.v.stream.codec} ${v1.coded.codec} ${v1.coded.codedWidth}x${v1.coded.codedHeight} epoch ${v1.v.stream.epoch}` : 'nothing'}`);
 	const r1 = await decoding('after negotiation', 1920);
 	check(r1.codec === v1?.coded.codec, `worker decoders configured with ${r1.codec}`);
 	const enc = (await stats()).encoder;
-	const h264 = enc?.chosen?.find((c) => c.codec === 'h264');
-	check(enc?.mode === 'auto' && h264?.backend === 'x264', `--encoder ${enc?.mode}: H.264 from ${h264?.backend}`);
-	check(r1.encoder === 'x264 (sw)', `stats overlay encoder ${r1.encoder}`);
+	const from = (codec) => enc?.chosen?.find((c) => c.codec === codec)?.backend;
+	const h264 = from('h264');
+	check(enc?.mode === 'auto' && from('av1') === 'libaom' && [undefined, 'x264'].includes(h264), `--encoder ${enc?.mode}: AV1 from ${from('av1')}, H.264 from ${h264}`);
+	check(r1.encoder === 'libaom (sw)', `stats overlay encoder ${r1.encoder}`);
 	const e1 = v1 ? v1.v.stream.epoch : 0;
 
 	// 2) A forced switch: a new epoch, a keyframe, frames keep decoding.
@@ -136,7 +137,8 @@ try {
 	await decoding('after the resize', 1440);
 
 	// 4) A protocol 1 client (as the old worker: `v,1` first, codec from the SPS, `a,<id>`
-	// acks) beside it, decoding with WebCodecs.
+	// acks) beside it, decoding with WebCodecs. It takes H.264 only: a build without x264 has
+	// no video for it.
 	const old = await b.newPage();
 	await old.goto(`${base}/healthz`);
 	const legacy = await old.evaluate(async (url) => {
@@ -183,7 +185,8 @@ try {
 		ws.close();
 		return r;
 	}, `ws://127.0.0.1:${port}/ws`);
-	check(legacy.frames >= 30 && legacy.keys >= 1 && legacy.errors.length === 0 && legacy.v2 === 0 && legacy.codecMsgs === 0, `protocol 1 client: ${JSON.stringify(legacy)}`);
+	const played = h264 ? legacy.frames >= 30 && legacy.keys >= 1 : legacy.keys === 0;
+	check(played && legacy.hellos >= 1 && legacy.errors.length === 0 && legacy.v2 === 0 && legacy.codecMsgs === 0, `protocol 1 client: ${JSON.stringify(legacy)}`);
 	await decoding('the protocol 2 viewer while the protocol 1 client watched', 1440);
 
 	check(errors.length === 0, `no decoder errors in the page (${errors.length}${errors.length ? ': ' + errors.join(' | ') : ''})`);
