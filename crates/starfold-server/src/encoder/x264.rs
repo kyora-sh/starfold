@@ -80,6 +80,12 @@ pub struct X264 {
 
 unsafe impl Send for X264 {}
 
+/// The streams compared with stock x264's, which has no true QP.
+#[cfg(x264_true_qp)]
+fn like_stock() -> bool {
+    cfg!(test) && std::env::var_os("STARFOLD_X264_STREAMS").is_some()
+}
+
 impl X264 {
     pub fn new(cfg: &EncoderConfig) -> Result<Self, EncodeError> {
         #[cfg(x264_kept_refs)]
@@ -136,6 +142,12 @@ impl X264 {
             param.analyse.i_me_range = 64;
             // Per-macroblock "unchanged" hints from X damage let x264 skip analysis.
             param.analyse.b_mb_info = (!crate::compat::is_set("STARFOLD_NO_MBINFO")) as i32;
+            // Still blocks are then coded again only to get better; the paint-over codes them all.
+            // x264 turns it off with deblocking or AQ, so only ultrafast has it.
+            #[cfg(x264_true_qp)]
+            {
+                param.analyse.b_mb_info_true_qp = !like_stock() as i32;
+            }
             param.i_sync_lookahead = 0;
             param.rc.b_mb_tree = 0;
             if cfg.rate.max_kbps > 0 {
