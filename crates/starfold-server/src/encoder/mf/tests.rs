@@ -185,13 +185,6 @@ fn h264_low_latency_cbr_with_an_idr_on_request() {
     assert_eq!(
         take(&log),
         vec![
-            Call::Types(Format {
-                codec: Codec::H264,
-                width: 1920,
-                height: 1080,
-                fps: 30,
-                bps: 6_000_000,
-            }),
             Call::Set(Api::LowLatency, Value::Bool(true)),
             Call::Set(Api::RateControl, Value::U32(RC_CBR)),
             Call::Set(Api::MeanBitRate, Value::U32(6_000_000)),
@@ -200,6 +193,13 @@ fn h264_low_latency_cbr_with_an_idr_on_request() {
             Call::Set(Api::BFrames, Value::U32(0)),
             Call::Set(Api::RefFrames, Value::U32(1)),
             Call::Set(Api::GopSize, Value::U32(0)),
+            Call::Types(Format {
+                codec: Codec::H264,
+                width: 1920,
+                height: 1080,
+                fps: 30,
+                bps: 6_000_000,
+            }),
             Call::Begin,
         ]
     );
@@ -227,7 +227,7 @@ fn hevc_constant_qp_when_uncapped() {
     let (fake, log) = Fake::new(Codec::Hevc);
     let mut enc = session(Box::new(fake), &cfg(Codec::Hevc, 1280, 720, 0)).unwrap();
     let calls = take(&log);
-    let Call::Types(f) = calls[0] else {
+    let [.., Call::Types(f), Call::Begin] = calls.as_slice() else {
         panic!("{calls:?}")
     };
     assert!(f.bps > 0, "the output type still has a bitrate");

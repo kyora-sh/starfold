@@ -44,7 +44,8 @@ pub struct Format {
 pub const LATE: &str = "Media Foundation took longer than";
 
 pub trait Driver: Send {
-    /// Sets the output type, then the NV12 input type.
+    /// Sets the output type, then the NV12 input type. The settings come before it: an encoder
+    /// may ignore those it gets later, all but the rate and [`Api::ForceKeyFrame`].
     fn set_types(&mut self, f: &Format) -> Result<(), EncodeError>;
     fn set(&mut self, api: Api, v: Value) -> Result<(), EncodeError>;
     /// Starts streaming: no type or mode changes after it.

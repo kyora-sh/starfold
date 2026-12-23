@@ -52,13 +52,6 @@ impl Session {
             )));
         }
         let rc = Rc::new(cfg.codec, &cfg.rate, None);
-        drv.set_types(&Format {
-            codec: cfg.codec,
-            width: cfg.width,
-            height: cfg.height,
-            fps: rc.fps,
-            bps: if rc.cbr { rc.bps } else { UNCAPPED_BPS },
-        })?;
         let d = drv.as_mut();
         set(d, Api::LowLatency, Value::Bool(true))?;
         set(
@@ -70,6 +63,13 @@ impl Session {
         let _ = d.set(Api::BFrames, Value::U32(0));
         let _ = d.set(Api::RefFrames, Value::U32(1));
         let _ = d.set(Api::GopSize, Value::U32(0));
+        d.set_types(&Format {
+            codec: cfg.codec,
+            width: cfg.width,
+            height: cfg.height,
+            fps: rc.fps,
+            bps: if rc.cbr { rc.bps } else { UNCAPPED_BPS },
+        })?;
         d.begin()?;
         let size = (cfg.width, cfg.height);
         Ok(Session {
