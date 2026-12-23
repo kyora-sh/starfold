@@ -18,7 +18,7 @@
 - When libaom chooses intra block copy over a palette in an AV1 key picture, it now encodes the block with the transform its cost estimate assumes (fix from upstream libaom)
 - A viewer that acknowledged nothing for 4 s could stay without pictures until somebody else needed a keyframe, if a keyframe was sent to it at the very moment the server gave up waiting
 - In Chrome, a new viewer sees the desktop as soon as its first picture arrives. The page used to hand that picture to its `<video>` too early and the browser dropped it: a screen on which nothing changed stayed black until the first sharpening pass, and for good with `--paintover-burst=0`. The same happened after a reconnect and after a codec switch. The embeddable client (`mount()`) shares the fix
-- The page sets up audio right after its first picture (after 2 s without one) instead of before it. Opening the audio output could hold up the start of the video worker
+- The page sets up audio after its first picture is drawn (after 2 s without one, or at the first click or key press) instead of before it. Opening the audio output could hold up the start of the video worker and the drawing of that picture
 
 ### Features
 
