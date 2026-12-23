@@ -66,6 +66,7 @@ impl Stream {
                     force_keyframe,
                     static_mbs,
                     refine,
+                    ..Default::default()
                 },
             )
             .unwrap();
@@ -113,10 +114,7 @@ impl Stream {
     }
 
     fn refinable(&self, qp: u8) -> bool {
-        self.enc.refinable(Refine {
-            qp,
-            max_bytes: None,
-        })
+        self.enc.refinable(qp)
     }
 }
 
@@ -193,9 +191,9 @@ fn reference_names_and_refresh_masks_in_both_directions() {
 }
 
 #[test]
-fn the_ladder_maps_onto_libaoms_quantizer() {
-    let rungs: Vec<_> = [0u8, 12, 13, 14, 15, 16, 20, 51].map(quantizer).into();
-    assert_eq!(rungs, [4, 4, 8, 12, 16, 20, 25, 63]);
+fn passes_map_onto_libaoms_quantizer() {
+    let quantizers: Vec<_> = [0u8, 12, 13, 14, 15, 16, 20, 51].map(quantizer).into();
+    assert_eq!(quantizers, [4, 4, 8, 12, 16, 20, 25, 63]);
     for qp in 13..=51u8 {
         assert!(quantizer(qp) > quantizer(qp - 1), "qp {qp}");
     }
@@ -217,10 +215,7 @@ fn a_still_picture_is_sharp_after_one_pass_whose_budget_fits() {
     s.frame(None);
     let still = s.psnr();
     assert!(s.refinable(20));
-    let n = s.frame(Some(Refine {
-        qp: 20,
-        max_bytes: None,
-    }));
+    let n = s.frame(Some(FINE));
     let psnr = s.psnr();
     eprintln!("one pass: {n} bytes, {psnr:.2} dB (still {still:.2})");
     assert!(n > 0);
@@ -238,16 +233,184 @@ fn a_still_picture_is_sharp_after_one_pass_whose_budget_fits() {
 }
 
 #[test]
-fn a_pass_that_cannot_fit_sends_nothing() {
+fn the_smallest_budget_still_sharpens_an_area() {
     let mut s = Stream::new(2000);
-    s.scroll(30);
-    let small = Refine {
-        qp: 12,
+    s.play(30);
+    s.frame(None);
+    let still = s.psnr();
+    let n = s.frame(Some(Refine {
         max_bytes: Some(16),
+        ..FINE
+    }));
+    assert!(n > 0 && s.psnr() > still, "{n} bytes");
+}
+
+/// A screen of text that needs far more than a slow link carries in one go comes in passes that
+/// each keep to their budget, and ends as sharp as after a single one.
+#[test]
+fn a_picture_too_large_for_a_slow_link_sharpens_in_parts() {
+    let mut s = Stream::open(1920, 1080, 1000, 1);
+    s.pic.texture(0, 0, 0, 1920, 1080, 0);
+    s.frame(None);
+    let max_bytes = 1000 * 200 / 8 * 55 / 100;
+    let mut passes = 0;
+    while s.refinable(12) {
+        let n = s.frame(Some(Refine {
+            max_bytes: Some(max_bytes),
+            ..FINE
+        }));
+        assert!(n > 0 && n <= 2 * max_bytes, "pass {passes}: {n} bytes");
+        passes += 1;
+        assert!(passes < 200, "not settled");
+    }
+    let parts = luma_psnr(&s.enc.reconstruction().unwrap(), 1920, &s.pic);
+    let mut s = Stream::open(1920, 1080, 1000, 1);
+    s.pic.texture(0, 0, 0, 1920, 1080, 0);
+    s.frame(None);
+    s.frame(Some(FINE));
+    let whole = luma_psnr(&s.enc.reconstruction().unwrap(), 1920, &s.pic);
+    assert!(passes > 1);
+    assert!(
+        parts > whole - 0.5,
+        "{parts:.2} dB after {passes} passes, {whole:.2} after one"
+    );
+}
+
+/// On a page a slow link left coarse a frame sharpens still blocks too. What input changed goes out
+/// without that, and passes sharpen the rest later.
+#[test]
+fn an_answer_leaves_what_is_still_as_it_is() {
+    let run = |answer| {
+        let mut s = Stream::open(W, H, 1000, 1);
+        shade(&mut s.pic, 0, W, H);
+        s.frame(None);
+        s.frame(Some(Refine {
+            max_bytes: Some(6_000),
+            ..FINE
+        }));
+        let before = error(&mut s, 64..H);
+        let mut still = vec![1; W * H / 256];
+        still[..4].fill(0);
+        shade(&mut s.pic, 1, 64, 16);
+        s.pts += 33;
+        let opts = EncodeOptions {
+            pts_ms: s.pts,
+            static_mbs: Some(&mut still),
+            answer,
+            ..Default::default()
+        };
+        let aus = s.enc.encode(&s.pic.view(), opts).unwrap();
+        let bytes: usize = aus.iter().map(|a| a.data.len()).sum();
+        let after = error(&mut s, 64..H);
+        let shown = s.enc.reconstruction().unwrap();
+        let letter = |y: &[u8]| y[8 * W + 8..][..32].to_vec();
+        let pairs = letter(&shown).into_iter().zip(letter(&s.pic.y));
+        let off = pairs.map(|(a, b)| a.abs_diff(b)).max().unwrap();
+        // The next picture may change what the answer left out.
+        shade(&mut s.pic, 2, W, H);
+        s.frame(None);
+        let next = error(&mut s, 64..H);
+        assert!(off < 60 && next < 2000.0, "{off} off, then {next:.1}");
+        settle(&mut s);
+        (bytes, after / before, error(&mut s, 0..H))
     };
-    assert!(!s.enc.refinable(small));
-    assert_eq!(s.frame(Some(small)), 0);
-    assert!(s.frame(None) > 0);
+    let (alone, usual) = (run(true), run(false));
+    assert!(alone.0 * 2 < usual.0, "{alone:?}, {usual:?}");
+    assert!((0.95..1.05).contains(&alone.1), "{alone:?}, {usual:?}");
+    assert!(alone.2 < usual.2 * 1.1, "{alone:?}, {usual:?}");
+}
+
+/// How far rows `rows` of the last frame are from the picture, as a mean squared error.
+fn error(s: &mut Stream, rows: std::ops::Range<usize>) -> f64 {
+    let shown = s.enc.reconstruction().unwrap();
+    let rows = rows.start * W..rows.end * W;
+    let pairs = s.pic.y[rows.clone()].iter().zip(&shown[rows.clone()]);
+    pairs
+        .map(|(&a, &b)| (a as f64 - b as f64).powi(2))
+        .sum::<f64>()
+        / rows.len() as f64
+}
+
+/// Shades that libaom can't keep exactly, over the part of the picture left of `x` and above `y`.
+fn shade(p: &mut Picture, seed: usize, x: usize, y: usize) {
+    for (r, row) in p.y.chunks_exact_mut(p.w).take(y).enumerate() {
+        for (c, v) in row[..x].iter_mut().enumerate() {
+            let hash = ((c / 2 + r / 3 * 977 + seed * 7919) as u32).wrapping_mul(0x9e37_79b1);
+            *v = 40 + ((c + 2 * r) % 80) as u8 + (hash >> 25) as u8;
+        }
+    }
+}
+
+/// Sharpens the picture on a slow link until nothing is left to do.
+fn settle(s: &mut Stream) {
+    let max_bytes = 6_000;
+    let mut passes = 0;
+    while s.refinable(12) {
+        let n = s.frame(Some(Refine {
+            max_bytes: Some(max_bytes),
+            ..FINE
+        }));
+        assert!(n > 0 && n <= 2 * max_bytes, "pass {passes}: {n} bytes");
+        passes += 1;
+        assert!(passes < 100, "not settled");
+    }
+}
+
+/// The frames that carry a change deblock edges all over the picture. The pass after them brings
+/// those back too.
+#[test]
+fn what_is_beside_a_change_stays_sharp() {
+    let mut s = Stream::open(W, H, 1000, 1);
+    for (r, row) in s.pic.y.as_chunks_mut::<W>().0.iter_mut().enumerate() {
+        for (c, v) in row.iter_mut().enumerate() {
+            let hash = ((c / 32 + r / 16 * 977) as u32).wrapping_mul(0x9e37_79b1);
+            *v = 100 + (hash >> 26) as u8;
+        }
+    }
+    s.frame(None);
+    settle(&mut s);
+    let before = error(&mut s, 64..H);
+    let mut still = vec![1; W * H / 256];
+    still[..4].fill(0);
+    for seed in 1..=20 {
+        shade(&mut s.pic, seed, 64, 16);
+        s.encode(None, false, Some(&mut still.clone()));
+        settle(&mut s);
+    }
+    let after = error(&mut s, 64..H);
+    assert!(after < 0.1, "{before:.3} before, {after:.3} after");
+}
+
+/// The screen that comes back was stored while its lower part was still coarse. That part is
+/// the same on the other screen, where it got sharp.
+#[test]
+fn a_half_sharp_screen_that_comes_back_gets_sharp() {
+    let mut s = Stream::open(W, H, 1000, 1);
+    shade(&mut s.pic, 0, W, H);
+    let first = s.pic.clone();
+    s.frame(None);
+    let coarse = error(&mut s, 288..H);
+    s.frame(Some(Refine {
+        max_bytes: Some(6_000),
+        ..FINE
+    }));
+    let mut still = vec![1; W * H / 256];
+    still[..W / 16 * 18].fill(0);
+    shade(&mut s.pic, 1, W, 288);
+    s.encode(None, false, Some(&mut still.clone()));
+    settle(&mut s);
+    let sharp = error(&mut s, 288..H);
+    s.pic = first;
+    s.encode(None, false, Some(&mut still));
+    assert!(matches!(s.enc.last_screen(), Screen::Back(_)));
+    // The coarse part still asks for a pass that stops short of the finest.
+    assert!(s.enc.refinable(20));
+    settle(&mut s);
+    let back = error(&mut s, 288..H);
+    assert!(
+        back < sharp * 1.1,
+        "{back:.3}, on the other screen {sharp:.3}, coarse {coarse:.3}"
+    );
 }
 
 #[test]
@@ -1119,10 +1282,8 @@ fn skipped_damage_reaches_the_next_coded_picture() {
     s.show(&page(2, 1));
     let mut still = [0; W.div_ceil(16) * H.div_ceil(16)];
     let skip = EncodeOptions {
-        refine: Some(Refine {
-            max_bytes: Some(1),
-            ..FINE
-        }),
+        // Nothing is that coarse, so nothing goes out.
+        refine: Some(Refine { qp: 52, ..FINE }),
         static_mbs: Some(&mut still),
         ..Default::default()
     };

@@ -189,8 +189,10 @@ pub struct EncodeOptions<'a> {
     /// One byte per macroblock (row-major, `width.div_ceil(16)` per row), nonzero where
     /// nothing changed since the last frame.
     pub static_mbs: Option<&'a mut [u8]>,
-    /// Only with `Backend::refines_by_qp`; no frame comes out if no step of it fits.
+    /// Only with `Backend::refines_by_qp`; no frame comes out if nothing is coarser.
     pub refine: Option<Refine>,
+    /// What input just changed: blocks `static_mbs` marks can wait for a pass, however coarse.
+    pub answer: bool,
 }
 
 pub struct AccessUnit {
@@ -226,8 +228,8 @@ pub trait VideoEncoder: Send {
         opts: EncodeOptions<'_>,
     ) -> Result<Vec<AccessUnit>, EncodeError>;
     fn drain(&mut self) -> Result<Vec<AccessUnit>, EncodeError>;
-    /// Whether a pass like `r` would still sharpen something within its budget.
-    fn refinable(&self, _r: Refine) -> bool {
+    /// Whether a pass at `qp` would still sharpen something.
+    fn refinable(&self, _qp: u8) -> bool {
         false
     }
     /// The target rate in kbit/s (0 = uncapped) and the pixels of the whole picture, of which
@@ -801,8 +803,8 @@ impl VideoEncoder for Pad {
         Ok(self.fix(aus))
     }
 
-    fn refinable(&self, r: Refine) -> bool {
-        self.inner.refinable(r)
+    fn refinable(&self, qp: u8) -> bool {
+        self.inner.refinable(qp)
     }
 
     fn set_target(&mut self, kbps: u32, pixels: u64) {

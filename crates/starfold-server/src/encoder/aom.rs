@@ -21,10 +21,10 @@ pub(crate) use kept::Plan;
 use starfold_aom_sys as ffi;
 
 use super::scroll::Scroll;
-use super::sharpness::Sharpness;
+use super::sharpness::{Parts, Sharpness, UNKNOWN_QP};
 use super::{
     av1, AccessUnit, BitstreamFormat, Codec, ColorInfo, EncodeError, EncodeOptions, EncoderConfig,
-    FrameView, RateConfig, Refine, StreamConfig, VideoEncoder,
+    FrameView, RateConfig, StreamConfig, VideoEncoder,
 };
 use std::ffi::CStr;
 use std::os::raw::{c_int, c_uint};
@@ -44,7 +44,7 @@ const SPEED: c_int = 9;
 /// The speed of a photo-like key picture, at a finer quantizer (`photo`): about half the time
 /// and fewer bytes for the same sharpness there, softer letters on text.
 const PHOTO_KEY_SPEED: c_int = 10;
-/// The quantizer of the ladder's last rung (H.264 QP 12 and below): on video, the one that
+/// The quantizer of the finest passes (H.264 QP 12 and below): on video, the one that
 /// settles where x264's paint-over does.
 const FINEST_Q: c_int = 4;
 const FINEST_QP: u8 = 12;
@@ -153,11 +153,14 @@ pub(crate) enum Screen {
     /// A frame that predicts from this slot alone.
     Back(usize),
 }
-/// What a frame under rate control records for the blocks it touched, unless it is a key
-/// picture: unknown, above any QP a pass can aim for. libaom skips the blocks whose source
-/// didn't change at whatever quantizer the frame runs, so the frame's own says nothing about
-/// them.
-const MOTION_QP: i32 = 52;
+/// A block of up to 64x64 pixels is coded whole if any of it is. Passes go straight to their QP:
+/// the steps in between change next to nothing, because libaom skips what is that close. Every
+/// frame deblocks edges all over the picture.
+const PARTS: Parts = Parts {
+    area: Some(4),
+    steps: UNKNOWN_QP,
+    whole_at: Some(FINEST_QP as i32),
+};
 
 pub struct Aom {
     // libaom keeps pointers to the configuration it was given, so neither may move.
@@ -174,6 +177,8 @@ pub struct Aom {
     fresh: bool,
     capped: bool,
     sharpness: Sharpness,
+    /// How sharp each stored screen was.
+    stored: [Vec<u8>; SCREENS],
     /// None with `--stored-screens=false`.
     kept: Option<Box<Kept>>,
     scroll: Option<Box<Scroll>>,
@@ -187,8 +192,8 @@ pub struct Aom {
 
 unsafe impl Send for Aom {}
 
-/// The ladder's H.264 QP as libaom's quantizer: `qp * 63 / 51` from QP 16 up, and four
-/// quantizers a step from QP 16's 20 down to the last rung's [`FINEST_Q`] at QP 12.
+/// A pass's H.264 QP as libaom's quantizer: `qp * 63 / 51` from QP 16 up, and four
+/// quantizers a step from QP 16's 20 down to [`FINEST_Q`] at QP 12.
 pub(crate) fn quantizer(qp: u8) -> c_int {
     let qp = qp.max(FINEST_QP) as c_int;
     if qp >= 16 {
@@ -196,13 +201,6 @@ pub(crate) fn quantizer(qp: u8) -> c_int {
     } else {
         FINEST_Q + (qp - FINEST_QP as c_int) * 4
     }
-}
-
-/// Every pass aims at the last rung, whatever rung it was asked for: the pass's budget, not
-/// the ladder, decides how fine it gets, so a picture whose whole repaint fits one budget is
-/// sharp after one pass instead of three, and a larger one goes as far as each budget allows.
-fn finest(r: Refine) -> Refine {
-    Refine { qp: FINEST_QP, ..r }
 }
 
 /// libaom's quantizer `q` as the lowest H.264 QP whose [`quantizer`] is at least `q`: a pass
@@ -331,7 +329,13 @@ impl Aom {
                 announced: false,
                 fresh: true,
                 capped: false,
-                sharpness: Sharpness::new(blocks, 51),
+                sharpness: Sharpness::new(
+                    c.width.div_ceil(16) as usize,
+                    c.height.div_ceil(16) as usize,
+                    51,
+                    PARTS,
+                ),
+                stored: Default::default(),
                 kept: STORED_SCREENS
                     .load(Ordering::Relaxed)
                     .then(|| Box::new(Kept::new(blocks))),
@@ -361,10 +365,14 @@ impl Aom {
     /// The blocks the next pictures leave out (0), or none again. They keep the last picture's
     /// pixels.
     pub(super) fn set_active_map(&mut self, map: Option<&mut [u8]>) -> Result<(), EncodeError> {
+        let (rows, cols) = (self.cfg.g_h.div_ceil(16), self.cfg.g_w.div_ceil(16));
         let mut m = ffi::aom_active_map_t {
-            active_map: map.map_or(ptr::null_mut(), |m| m.as_mut_ptr()),
-            rows: self.cfg.g_h.div_ceil(16),
-            cols: self.cfg.g_w.div_ceil(16),
+            active_map: map.map_or(ptr::null_mut(), |m| {
+                assert_eq!(m.len(), (rows * cols) as usize);
+                m.as_mut_ptr()
+            }),
+            rows,
+            cols,
         };
         let id = ffi::aome_enc_control_id_AOME_SET_ACTIVEMAP as c_int;
         let r = unsafe { ffi::aom_codec_control(&mut *self.ctx, id, &mut m as *mut _) };
@@ -727,10 +735,9 @@ impl Aom {
         if let Some(kept) = &mut self.kept {
             kept.update(p, still.filter(|_| !key));
         }
-        let refine = opts.refine.filter(|_| !key).map(finest);
-        let fixed = refine.and_then(|r| self.sharpness.pick(r));
+        let refine = opts.refine.filter(|_| !key);
+        let fixed = refine.and_then(|r| self.sharpness.pass(r));
         if refine.is_some() && fixed.is_none() {
-            self.sharpness.skipped();
             return Ok(Vec::new());
         }
         let mut img: ffi::aom_image_t = unsafe { std::mem::zeroed() };
@@ -803,7 +810,23 @@ impl Aom {
             self.configure(cfg, "photo key quantizer")?;
             self.control(ffi::aome_enc_control_id_AOME_SET_CPUUSED, PHOTO_KEY_SPEED)?;
         }
-        let out = self.submit(&img, flags, p, still.filter(|_| !key), search);
+        let mut active: Option<Vec<u8>> = match fixed {
+            Some(_) => (self.sharpness.held())
+                .filter(|held| held.contains(&true))
+                .map(|held| held.iter().map(|&h| !h as u8).collect()),
+            None => still
+                .filter(|_| opts.answer && !key && plan.screen == Screen::None)
+                .map(|still| still.iter().map(|&s| (s == 0) as u8).collect()),
+        };
+        let ready = match &mut active {
+            Some(map) => self.set_active_map(Some(map)),
+            None => Ok(()),
+        };
+        let out = ready.and_then(|()| self.submit(&img, flags, p, still.filter(|_| !key), search));
+        let cleared = match active {
+            Some(_) => self.set_active_map(None),
+            None => Ok(()),
+        };
         if photo.is_some() {
             self.control(ffi::aome_enc_control_id_AOME_SET_CPUUSED, self.speed)?;
         }
@@ -818,7 +841,12 @@ impl Aom {
         };
         let (out, q) = (out?, q?);
         restored?;
+        cleared?;
         if out.is_empty() {
+            match fixed {
+                Some(_) => self.sharpness.missed(),
+                None => self.sharpness.moved(UNKNOWN_QP, still),
+            }
             return Ok(out);
         }
         self.fresh = false;
@@ -830,10 +858,17 @@ impl Aom {
         match fixed {
             Some(qp) if q == quantizer(qp as u8) => self.sharpness.refined(qp, bytes),
             Some(_) => self.sharpness.refined(as_qp(q), bytes),
+            // libaom skips the blocks whose source didn't change at whatever quantizer the frame
+            // runs, so only a key's says where they are.
             None => {
-                let qp = if whole { as_qp(q) } else { MOTION_QP };
+                let qp = if whole { as_qp(q) } else { UNKNOWN_QP };
                 self.sharpness.moved(qp, still.filter(|_| !whole))
             }
+        }
+        match plan.screen {
+            Screen::Store(k) => self.stored[k - 1].clone_from(&self.sharpness.qp),
+            Screen::Back(k) if !whole => self.sharpness.back(&self.stored[k - 1]),
+            _ => {}
         }
         Ok(out)
     }
@@ -862,8 +897,8 @@ impl VideoEncoder for Aom {
         result
     }
 
-    fn refinable(&self, r: Refine) -> bool {
-        self.sharpness.pick(finest(r)).is_some()
+    fn refinable(&self, qp: u8) -> bool {
+        self.sharpness.refinable(qp)
     }
 
     fn set_target(&mut self, kbps: u32, pixels: u64) {

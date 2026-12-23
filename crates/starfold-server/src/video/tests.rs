@@ -77,8 +77,6 @@ struct Fake {
     fill: Option<f64>,
     /// The frame rate of every rate change.
     rates: Option<Arc<StdMutex<Vec<u32>>>>,
-    /// The least budget a step of sharpening needs (None: any).
-    step_bytes: Option<usize>,
     /// Every encode takes this long.
     delay: Option<Duration>,
     /// Every n-th picture comes out a keyframe nobody asked for, taking this long.
@@ -98,6 +96,14 @@ type KeyTargets = Arc<StdMutex<Vec<(u32, u64, u32)>>>;
 type Encodes = Arc<StdMutex<Vec<(usize, u32, bool)>>>;
 
 type Refines = Arc<StdMutex<Vec<(Option<Refine>, u32)>>>;
+
+/// How many of the fake's refining passes only one finer than `qp` can take.
+fn finer(qp: u8) -> usize {
+    match qp > REFINE_FINEST {
+        true => 3,
+        false => 0,
+    }
+}
 
 fn codec_string(c: Codec, high: bool, level: u32) -> String {
     match c {
@@ -145,13 +151,10 @@ impl VideoEncoder for Fake {
                 .unwrap()
                 .push((self.id, self.kbps, opts.force_keyframe));
         }
-        if let (Some(step), Some(r)) = (self.step_bytes, opts.refine) {
-            if r.max_bytes.is_some_and(|m| m < step) {
-                return Ok(Vec::new());
-            }
-        }
-        if let (Some(left), Some(_)) = (&self.refinable, opts.refine) {
-            let _ = left.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1));
+        if let (Some(left), Some(r)) = (&self.refinable, opts.refine) {
+            let _ = left.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                (n > finer(r.qp)).then(|| n - 1)
+            });
         }
         if let (Some(k), true) = (&self.key_targets, opts.force_keyframe) {
             let (target, pixels) = self.target;
@@ -205,13 +208,10 @@ impl VideoEncoder for Fake {
         Ok(Vec::new())
     }
 
-    fn refinable(&self, r: Refine) -> bool {
+    fn refinable(&self, qp: u8) -> bool {
         self.refinable
             .as_ref()
-            .is_some_and(|n| n.load(Ordering::Relaxed) > 0)
-            && self
-                .step_bytes
-                .is_none_or(|b| r.max_bytes.is_none_or(|m| m >= b))
+            .is_some_and(|n| n.load(Ordering::Relaxed) > finer(qp))
     }
 
     fn holds_cap(&self) -> bool {
@@ -259,8 +259,6 @@ struct Opts {
     refine_fill: Option<f64>,
     /// The frame rate of every rate change of the first H.264 stripe's encoder.
     h264_rates: Option<Arc<StdMutex<Vec<u32>>>>,
-    /// The least budget a step of H.264 sharpening needs.
-    h264_step_bytes: Option<usize>,
     /// Every hardware H.264 encode takes this long.
     h264_hw_delay: Option<Duration>,
     /// Every n-th hardware H.264 picture is a slow keyframe nobody asked for.
@@ -311,7 +309,6 @@ fn fakes(o: Opts) -> Open {
                 refinable: None,
                 fill: None,
                 rates: None,
-                step_bytes: None,
                 delay: o.h264_hw_delay,
                 slow_keys: o.h264_hw_slow_keys,
                 holds: o.h264_hw_holding.map_or(o.h264_hw_holds, |f| f(earlier)),
@@ -362,7 +359,6 @@ fn fakes(o: Opts) -> Open {
             refinable: o.h264_refinable.clone().filter(|_| !hevc && h264 == 1),
             fill: o.refine_fill.filter(|_| !hevc),
             rates: o.h264_rates.clone().filter(|_| !hevc && h264 == 1),
-            step_bytes: o.h264_step_bytes.filter(|_| !hevc),
             delay: None,
             slow_keys: None,
             holds: false,
@@ -495,7 +491,8 @@ fn whole(w: u32, h: u32) -> Frame {
         paintover: false,
         paintover_final: false,
         refine_tail: false,
-        refine_idle: false,
+        held: false,
+        run: None,
         refine_qp: None,
         band: Some(Band { y0: 0, y1: h }),
         mb_dirty: None,
@@ -2305,7 +2302,8 @@ fn skipped_damage_is_caught_up() {
         paintover: false,
         paintover_final: false,
         refine_tail: false,
-        refine_idle: false,
+        held: false,
+        run: None,
         refine_qp: None,
         band,
         mb_dirty: mb.map(Arc::new),
@@ -2331,20 +2329,20 @@ fn passes(b: &mut Burst, now: Instant) -> Vec<Option<u8>> {
 }
 
 fn take(b: &mut Burst, now: Instant) -> Option<u8> {
-    let qp = b.rung();
+    let qp = b.qp(false);
     b.pass(now);
     qp
 }
 
 #[test]
-fn a_qp_encoder_takes_the_ladder() {
+fn a_qp_encoder_aims_for_the_finest_qp_at_once() {
     let now = Instant::now();
     let mut b = Burst::new(3, NO_DELAY, now);
     b.moved(now);
-    assert_eq!(passes(&mut b, now), [Some(20), Some(16), Some(12)]);
+    assert_eq!(passes(&mut b, now), [Some(12), Some(12), Some(12)]);
 }
 
-/// An HEVC viewer on a plain cohort and an H.264 viewer on a ladder, keyframes landed.
+/// An HEVC viewer on a plain cohort and an H.264 viewer on passes by QP, keyframes landed.
 struct Pair {
     hub: Arc<Hub>,
     eng: Engine,
@@ -2430,7 +2428,7 @@ impl Pair {
 fn each_cohort_refines_its_own_way() {
     let mut p = pair();
     p.finish();
-    assert_eq!(p.qps(), [Some(20), Some(16), Some(12)]);
+    assert_eq!(p.qps(), [Some(12), Some(12), Some(12)]);
     assert_eq!((p.left(Codec::Hevc), p.left(Codec::H264)), (0, 0));
     let bytes = |c: &Cohort| c.shared.paintover_bytes.load(Ordering::Relaxed);
     assert_eq!(
@@ -2456,7 +2454,7 @@ fn an_idle_desktop_returns_to_zero_bits() {
 }
 
 #[test]
-fn a_cohort_that_joins_mid_ladder_changes_nothing_for_the_other() {
+fn a_cohort_that_joins_mid_burst_changes_nothing_for_the_other() {
     let seen = Refines::default();
     let hub = Hub::new();
     let opts = Opts {
@@ -2486,26 +2484,26 @@ fn a_cohort_that_joins_mid_ladder_changes_nothing_for_the_other() {
         .iter()
         .map(|s| s.0.unwrap().qp)
         .collect();
-    assert_eq!(qps, [20, 16, 12]);
-    let plain = eng.cohorts.iter().find(|c| !c.refine.burst.ladder).unwrap();
+    assert_eq!(qps, [12, 12, 12]);
+    let plain = eng.cohorts.iter().find(|c| !c.refine.burst.by_qp).unwrap();
     assert_eq!(plain.shared.keyframes.load(Ordering::Relaxed), 1);
 }
 
 #[test]
-fn a_slow_viewer_holds_back_only_its_own_ladder() {
+fn a_slow_viewer_holds_back_only_its_own_burst() {
     let mut p = pair();
     p.still();
-    assert_eq!(p.qps(), [Some(20)]);
+    assert_eq!(p.qps(), [Some(12)]);
     for _ in 0..4 {
         p.still();
         p.ack_hevc();
     }
-    assert_eq!(p.qps(), [Some(20)], "not acknowledged yet");
+    assert_eq!(p.qps(), [Some(12)], "not acknowledged yet");
     assert_eq!(p.left(Codec::H264), 2);
     assert_eq!(p.left(Codec::Hevc), 0, "the other cohort finished");
     p.ack_h264();
     p.finish();
-    assert_eq!(p.qps(), [Some(20), Some(16), Some(12)]);
+    assert_eq!(p.qps(), [Some(12), Some(12), Some(12)]);
 }
 
 #[test]
@@ -2513,7 +2511,7 @@ fn a_viewer_that_stopped_answering_holds_back_no_pass() {
     let mut p = pair();
     p.still();
     p.still();
-    assert_eq!(p.qps(), [Some(20)]);
+    assert_eq!(p.qps(), [Some(12)]);
     let mut q = p.h264.inflight.lock();
     q.front_mut().unwrap().sent -= Duration::from_millis(REFINE_DRAIN_MS as u64);
     drop(q);
@@ -2522,7 +2520,7 @@ fn a_viewer_that_stopped_answering_holds_back_no_pass() {
         .eng
         .cohorts
         .iter()
-        .position(|c| c.refine.burst.ladder)
+        .position(|c| c.refine.burst.by_qp)
         .unwrap();
     assert!(p.eng.cohorts[i].drained(&views[i]));
 }
@@ -2540,7 +2538,7 @@ fn a_blocked_cohort_has_no_pass_to_take() {
         .eng
         .cohorts
         .iter()
-        .position(|c| c.refine.burst.ladder)
+        .position(|c| c.refine.burst.by_qp)
         .unwrap();
     let later = p.t + Duration::from_secs(60);
     assert!(p.eng.cohorts[i].pass_due(&views[i], later));
@@ -2578,7 +2576,7 @@ fn a_pass_waits_for_the_encoder_too() {
         .eng
         .cohorts
         .iter()
-        .position(|c| c.refine.burst.ladder)
+        .position(|c| c.refine.burst.by_qp)
         .unwrap();
     let c = &p.eng.cohorts[i];
     assert!(c.drained(&views[i]));
@@ -2588,7 +2586,7 @@ fn a_pass_waits_for_the_encoder_too() {
 }
 
 /// Motion it couldn't take: once its viewer answers it gets that first, under rate control,
-/// and then the whole ladder, once. The desktop stays still, so nothing starts it again.
+/// and then the whole burst, once. The desktop stays still, so nothing starts it again.
 #[test]
 fn a_recovered_cohort_catches_up_then_refines_once() {
     let mut p = pair();
@@ -2612,7 +2610,7 @@ fn a_recovered_cohort_catches_up_then_refines_once() {
     assert_eq!(p.left(Codec::H264), 3, "a catch-up is no pass");
     assert_eq!(p.qps()[done..], [None]);
     p.finish();
-    assert_eq!(p.qps()[done..], [None, Some(20), Some(16), Some(12)]);
+    assert_eq!(p.qps()[done..], [None, Some(12), Some(12), Some(12)]);
     let bytes = p.hub.stats.bytes.load(Ordering::Relaxed);
     p.finish();
     assert_eq!(p.hub.stats.bytes.load(Ordering::Relaxed), bytes);
@@ -2673,10 +2671,10 @@ fn a_job_that_found_no_room_changes_no_refinement() {
     assert_eq!(eng.cohorts[0].refine.burst.left, 2);
 }
 
-/// The last pass went out, then its viewer fell behind and the picture moved: the ladder is
+/// The last pass went out, then its viewer fell behind and the picture moved: the burst is
 /// on again, though the cohort took none of that motion.
 #[test]
-fn motion_a_blocked_cohort_missed_rearms_a_finished_ladder() {
+fn motion_a_blocked_cohort_missed_rearms_a_finished_burst() {
     let mut p = pair();
     for _ in 0..2 {
         p.still();
@@ -2694,7 +2692,7 @@ fn motion_a_blocked_cohort_missed_rearms_a_finished_ladder() {
     p.ack_h264();
     p.finish();
     let qps = p.qps();
-    assert_eq!(qps[3..], [None, Some(20), Some(16), Some(12)]);
+    assert_eq!(qps[3..], [None, Some(12), Some(12), Some(12)]);
 }
 
 /// The last viewer left and the next joined between two looks: no sample ever saw it empty.
@@ -2732,7 +2730,7 @@ fn a_cohort_piggybacks_only_its_own_blocks() {
         .eng
         .cohorts
         .iter()
-        .position(|c| c.refine.burst.ladder)
+        .position(|c| c.refine.burst.by_qp)
         .unwrap();
     let old = Duration::from_secs(1);
     let r = &mut p.eng.cohorts[i].refine.refiner;
@@ -2753,7 +2751,7 @@ fn a_cohort_piggybacks_only_its_own_blocks() {
 
 /// Its keyframe may have landed before the look that saw the cohort empty, and been absorbed.
 #[test]
-fn a_viewer_joining_an_empty_ladder_cohort_gets_a_ladder() {
+fn a_viewer_joining_an_empty_cohort_gets_a_burst() {
     let mut p = pair();
     p.finish();
     let id = p.h264.id;
@@ -2779,11 +2777,11 @@ fn a_cohort_that_leaves_changes_nothing_for_the_other() {
     let id = p.hevc.id;
     p.hub.remove_client(id);
     p.finish();
-    assert_eq!(p.qps(), [Some(20), Some(16), Some(12)]);
+    assert_eq!(p.qps(), [Some(12), Some(12), Some(12)]);
 }
 
 #[test]
-fn another_cohorts_keyframe_starts_no_ladder() {
+fn another_cohorts_keyframe_starts_no_burst() {
     let mut p = pair();
     p.finish();
     p.seen.lock().unwrap().clear();
@@ -2805,7 +2803,7 @@ fn another_cohorts_keyframe_starts_no_ladder() {
 }
 
 #[test]
-fn a_cohorts_own_keyframe_starts_its_ladder_over_and_only_a_landed_one() {
+fn a_cohorts_own_keyframe_starts_its_burst_over_and_only_a_landed_one() {
     let hub = Hub::new();
     let opts = Opts {
         h264_empty_keys: true,
@@ -2838,7 +2836,7 @@ fn a_keyframe_not_yet_looked_at_holds_back_a_pass() {
         .eng
         .cohorts
         .iter()
-        .position(|c| c.refine.burst.ladder)
+        .position(|c| c.refine.burst.by_qp)
         .unwrap();
     p.ack_h264();
     let later = p.t + Duration::from_secs(60);
@@ -2870,7 +2868,7 @@ fn a_cohort_starts_over_when_its_viewers_left() {
     assert!(!r.refiner.any_pending());
 }
 
-/// None of what bounds a ladder touches plain passes: they wait for the shortest gap, whatever
+/// None of what bounds passes by QP touches plain ones: they wait for the shortest gap, whatever
 /// was spent and however often, and for nobody's acknowledgement.
 #[test]
 fn plain_passes_have_no_budget_and_no_backoff() {
@@ -2887,7 +2885,7 @@ fn plain_passes_have_no_budget_and_no_backoff() {
     b.moved(now);
     assert!(b.gap(now) > GAP, "backed off");
     assert!(!b.funded(), "and over budget");
-    b.ladder = false;
+    b.by_qp = false;
     for i in 0..8 {
         let t = now + Duration::from_secs(i);
         assert_eq!(b.gap(t), GAP);
@@ -2905,7 +2903,7 @@ fn a_cohort_gets_no_job_for_anothers_pass() {
     let plain = p.cohort(Codec::Hevc).shared.clone();
     let done = p.hub.stats.encoded.load(Ordering::Relaxed);
     p.eng.cohorts.iter_mut().for_each(|c| {
-        if c.refine.burst.ladder {
+        if c.refine.burst.by_qp {
             c.refine.burst.moved(Instant::now());
             c.refine.refiner.mark_all();
         }
@@ -3046,8 +3044,8 @@ fn videotoolbox_hevc_negotiated() {
 const NO_DELAY: Duration = Duration::ZERO;
 const GAP: Duration = Duration::from_millis(150);
 
-/// One whole ladder at `now`; bytes sent count towards the next burst.
-fn ladder(b: &mut Burst, now: Instant, spent: u64) -> Vec<u8> {
+/// One whole burst at `now`; bytes sent count towards the next one.
+fn burst_of(b: &mut Burst, now: Instant, spent: u64) -> Vec<u8> {
     b.account(now, 0, spent);
     b.moved(now);
     std::iter::from_fn(|| b.due(now).then(|| take(b, now).unwrap())).collect()
@@ -3058,7 +3056,7 @@ fn motion_stopping_refines_once_then_goes_quiet() {
     let now = Instant::now();
     let mut b = Burst::new(3, NO_DELAY, now);
     assert!(!b.due(now), "nothing to refine before any motion");
-    assert_eq!(ladder(&mut b, now, 0), [20, 16, 12]);
+    assert_eq!(burst_of(&mut b, now, 0), [12, 12, 12]);
     assert!(!b.due(now));
 }
 
@@ -3079,27 +3077,10 @@ fn new_damage_cancels_the_rest_and_starts_over() {
     let now = Instant::now();
     let mut b = Burst::new(3, NO_DELAY, now);
     b.moved(now);
-    assert_eq!(take(&mut b, now), Some(20));
+    take(&mut b, now);
     b.moved(now);
-    assert_eq!(take(&mut b, now), Some(20), "the finer rungs are gone");
-    assert_eq!(take(&mut b, now), Some(16));
-    assert_eq!(take(&mut b, now), Some(12));
+    assert_eq!(passes(&mut b, now).len(), 3);
     assert!(!b.due(now));
-}
-
-#[test]
-fn any_burst_length_ends_at_the_finest_rung() {
-    let qps = |n| {
-        ladder(
-            &mut Burst::new(n, NO_DELAY, Instant::now()),
-            Instant::now(),
-            0,
-        )
-    };
-    assert_eq!(qps(0), [] as [u8; 0]);
-    assert_eq!(qps(1), [12]);
-    assert_eq!(qps(2), [16, 12]);
-    assert_eq!(qps(5), [20, 20, 20, 16, 12]);
 }
 
 /// A cursor blinks: damage, a still moment, damage. Each blink refines only its own
@@ -3255,7 +3236,7 @@ fn spending_the_share_holds_a_burst_until_it_refills() {
     b.account(now, 2000, 0);
     assert_eq!(b.tokens, 250_000.0);
     b.moved(now);
-    assert!(b.due(now), "a full window pays for a ladder");
+    assert!(b.due(now), "a full window pays for a burst");
     b.pass(now);
     b.account(now, 2000, 300_000);
     assert!(b.due(now), "one under way finishes");
@@ -3331,8 +3312,8 @@ fn a_pass_reaches_software_h264_with_its_budget_and_no_rate_change() {
     assert_eq!(
         refine,
         Some(Refine {
-            qp: 20,
-            max_bytes: Some(start * REFINE_LADDER_MS / 8 * REFINE_PLAN_PCT / 100),
+            qp: 12,
+            max_bytes: Some(start * REFINE_PASS_MS / 8 * REFINE_PLAN_PCT / 100),
         })
     );
     assert_ne!(
@@ -3363,16 +3344,13 @@ fn qp_refinement_needs_a_crf_above_0_on_a_capped_x264_stream() {
 }
 
 #[test]
-fn the_ladder_ends_at_its_finest_rung() {
-    assert_eq!(rungs(12), REFINE_RUNGS);
-    assert_eq!(rungs(0), [8, 4, 0]);
-    assert_eq!(rungs(48), [51, 51, 48]);
+fn only_x264_refines_to_an_explicit_paintover_crf() {
     let cfg = VideoConfig {
         paintover_qp: Some(0),
         ..config()
     };
-    assert_eq!(finest_rung(&cfg, Backend::FakeH264), 12, "x264's setting");
-    assert_eq!(finest_rung(&config(), Backend::FakeH264), 12);
+    assert_eq!(finest_qp(&cfg, Backend::FakeH264), 12, "x264's setting");
+    assert_eq!(finest_qp(&config(), Backend::FakeH264), 12);
 }
 
 /// An explicit --paintover-crf on x264 is where its passes end, and what the encoder is
@@ -3384,24 +3362,24 @@ fn x264_refines_down_to_an_explicit_paintover_crf() {
         backend: Backend::X264,
         ..H264
     };
-    assert_eq!(finest_rung(&config(), Backend::X264), 12);
+    assert_eq!(finest_qp(&config(), Backend::X264), 12);
     let cfg = VideoConfig {
         paintover_qp: Some(0),
         ..config()
     };
-    assert_eq!(finest_rung(&cfg, Backend::X264), 0);
+    assert_eq!(finest_qp(&cfg, Backend::X264), 0);
     let mut b = Burst {
-        finest: finest_rung(&cfg, x264.backend),
+        finest: finest_qp(&cfg, x264.backend),
         ..Burst::new(3, NO_DELAY, Instant::now())
     };
     let now = Instant::now();
     b.moved(now);
-    assert_eq!(passes(&mut b, now), [Some(8), Some(4), Some(0)]);
+    assert_eq!(passes(&mut b, now), [Some(0), Some(0), Some(0)]);
 }
 
 #[cfg(feature = "x264")]
 #[test]
-fn x264_takes_the_ladder_and_its_budget() {
+fn x264_takes_the_same_passes_and_budget() {
     let x264 = Candidate {
         backend: Backend::X264,
         ..H264
@@ -3415,16 +3393,6 @@ fn x264_takes_the_ladder_and_its_budget() {
 /// A legacy viewer on software H.264 whose encoder has `left` refining passes' worth to sharpen:
 /// the QP of every pass over `turns` still turns, each acked.
 fn tail(left: usize, turns: usize, motion_at: Option<usize>) -> Vec<u8> {
-    tail_on(config(), H264, left, turns, motion_at)
-}
-
-fn tail_on(
-    cfg: VideoConfig,
-    cand: Candidate,
-    left: usize,
-    turns: usize,
-    motion_at: Option<usize>,
-) -> Vec<u8> {
     let seen = Refines::default();
     let hub = Hub::new();
     let opts = Opts {
@@ -3432,7 +3400,7 @@ fn tail_on(
         h264_refinable: Some(Arc::new(AtomicUsize::new(left))),
         ..Default::default()
     };
-    let mut eng = Engine::new(cfg, hub.clone(), W, H, &[cand], fakes(opts)).unwrap();
+    let mut eng = engine(&hub, &[H264], opts);
     let (c, mut rx) = client(&hub);
     join_legacy(&hub, &c);
     push(&mut eng);
@@ -3454,43 +3422,27 @@ fn tail_on(
 
 #[test]
 fn a_still_picture_is_refined_until_the_encoder_has_nothing_left() {
-    assert_eq!(tail(6, 20, None), [20, 16, 12, 12, 12, 12]);
-    assert_eq!(tail(0, 20, None), [20, 16, 12], "the ladder still runs");
+    assert_eq!(tail(6, 20, None), [12; 6]);
+    assert_eq!(tail(0, 20, None), [12; 3], "the burst still runs");
 }
 
 #[test]
-fn new_damage_cancels_the_tail() {
-    assert_eq!(tail(100, 8, Some(5)), [20, 16, 12, 12, 20, 16]);
-}
-
-/// An x264 stream refining down to an explicit --paintover-crf below 12 under CAVLC: its passes
-/// never count as settled, so the encoder keeps offering one, and the tail limit ends them.
-#[cfg(feature = "x264")]
-#[test]
-fn an_unsettled_x264_tail_ends_at_the_limit() {
-    let cfg = VideoConfig {
-        paintover_qp: Some(8),
-        ..config()
-    };
-    let x264 = Candidate {
-        backend: Backend::X264,
-        ..H264
-    };
-    let qps = tail_on(cfg, x264, usize::MAX, 200, None);
-    assert_eq!(qps.len(), 3 + REFINE_TAIL_MAX as usize);
-    assert_eq!(qps[..3], [16, 12, 8]);
-    assert!(qps[3..].iter().all(|&q| q == 8));
-}
-
-#[test]
-fn the_tail_has_a_limit() {
-    let qps = tail(1000, 200, None);
-    assert_eq!(qps.len(), 3 + REFINE_TAIL_MAX as usize);
-    assert!(qps[2..].iter().all(|&q| q == 12));
+fn new_damage_starts_a_burst_over() {
+    let left = Arc::new(AtomicUsize::new(100));
+    let (_hub, mut eng, c, mut rx, mut t) = refining(config(), &left);
+    for _ in 0..5 {
+        still(&mut eng, &mut t);
+        acked(&c, &mut rx);
+    }
+    assert!(eng.cohorts[0].refine.burst.tail);
+    t += Duration::from_secs(60);
+    capture(&mut eng, W, H, Some(Band { y0: 0, y1: H }), t);
+    let burst = &eng.cohorts[0].refine.burst;
+    assert_eq!((burst.tail, burst.left), (false, 3));
 }
 
 /// A legacy viewer on software H.264 over `cfg`, its first stripe's encoder with `left` refining
-/// passes' worth to sharpen, the keyframe acked and its ladder started.
+/// passes' worth to sharpen, the keyframe acked and its burst started.
 fn refining(
     cfg: VideoConfig,
     left: &Arc<AtomicUsize>,
@@ -3530,7 +3482,7 @@ fn tail_bytes_cost_the_next_burst_nothing() {
         .paintover_bytes
         .load(Ordering::Acquire);
     let sent = hub.stats.paintover_bytes.load(Ordering::Relaxed);
-    assert!(charged > 0, "the ladder is charged");
+    assert!(charged > 0, "the burst is charged");
     for _ in 0..20 {
         still(&mut eng, &mut t);
         acked(&c, &mut rx);
@@ -3569,6 +3521,35 @@ fn the_tail_reaches_every_stripe_that_can_still_sharpen() {
     );
 }
 
+/// The same where the passes while someone types had left that stripe nothing to sharpen.
+#[test]
+fn the_finest_passes_reach_every_stripe_that_can_still_sharpen() {
+    let left = Arc::new(AtomicUsize::new(8));
+    let (hub, mut eng, c, mut rx, mut t) = refining(two_stripes(), &left);
+    let cols = W.div_ceil(16) as usize;
+    let r = &mut eng.cohorts[0].refine;
+    r.burst.first = 20;
+    let half = r.refiner.pending.len() / cols / 2;
+    for (i, p) in r.refiner.pending.iter_mut().enumerate() {
+        *p &= i / cols >= half;
+    }
+    let click = crate::input::InputEvent::Button {
+        button: 1,
+        down: true,
+    };
+    for _ in 0..20 {
+        hub.note_input_at(&click, t + Duration::from_millis(59_500));
+        still(&mut eng, &mut t);
+        acked(&c, &mut rx);
+    }
+    assert_eq!(left.load(Ordering::Relaxed), 3);
+    for _ in 0..20 {
+        still(&mut eng, &mut t);
+        acked(&c, &mut rx);
+    }
+    assert_eq!(left.load(Ordering::Relaxed), 0);
+}
+
 /// Busy stop/start: `cycles` times motion then `still_ms` of still turns 50 ms apart, then a
 /// last stop. Refining passes spend `fill` times their budget; `fall_to` drops the bitrate
 /// target (kbit/s) at that stop.
@@ -3590,7 +3571,7 @@ struct BusyRun {
     target_at_stop: u32,
     /// The least the budget held.
     min_tokens: f64,
-    /// Turns a due ladder waited for budget, and how many of them came after the last stop.
+    /// Turns a due burst waited for budget, and how many of them came after the last stop.
     held: usize,
     held_after_stop: usize,
     /// The budget when the last stop came.
@@ -3646,7 +3627,7 @@ fn stop_start(b: Busy) -> BusyRun {
         run.share += per_s(k.shared.target.load(Ordering::Relaxed)) * REFINE_SHARE * 0.05;
         let burst = &k.refine.burst;
         run.min_tokens = run.min_tokens.min(burst.tokens);
-        let waiting = burst.left == burst.len && burst.tail == 0 && !burst.funded();
+        let waiting = burst.left == burst.len && !burst.tail && !burst.funded();
         let held = (waiting && t - burst.last_motion >= burst.gap(t)) as usize;
         run.held += held;
         if run.target_at_stop > 0 {
@@ -3684,7 +3665,7 @@ fn stop_start(b: Busy) -> BusyRun {
     run
 }
 
-/// A ladder is three 200 ms passes planned at 55%: refilled at a 10% share, 3.3 s of debt at
+/// A burst is three 200 ms passes planned at 55%: refilled at a 10% share, 3.3 s of debt at
 /// the target it was charged at. The first pass after a stop waits that, scaled by how far the
 /// target has fallen since and by how far the passes overshot their plan, plus the longest gap.
 fn bound(overshoot: f64, fall: f64) -> Duration {
@@ -3693,17 +3674,153 @@ fn bound(overshoot: f64, fall: f64) -> Duration {
         + Duration::from_millis(100)
 }
 
-/// Dense text: no step fits a ladder pass's budget, so its passes come out empty and sharpen
-/// nothing; one fits a tail pass's. The ladder still hands over to the tail, at the tail's budget.
+/// What is typed, clicked or scrolled gets the link to itself until most programs have answered;
+/// moving the pointer holds nothing back.
 #[test]
-fn a_picture_too_dense_for_a_ladder_pass_still_gets_its_tail() {
+fn input_holds_the_next_pass_back() {
+    use InputEvent::*;
+    let key = |down| Key { keysym: 0x61, down };
+    let button = |down| Button { button: 1, down };
+    for (ev, holds) in [
+        (key(true), true),
+        (key(false), false),
+        (button(true), true),
+        (button(false), false),
+        (Scroll { dx: 0, dy: 1 }, true),
+        (ScrollPx { dx: 0.0, dy: 12.0 }, true),
+        (Move { x: 1, y: 2 }, false),
+    ] {
+        let left = Arc::new(AtomicUsize::new(100));
+        let (hub, mut eng, c, mut rx, mut t) = refining(config(), &left);
+        for _ in 0..5 {
+            still(&mut eng, &mut t);
+            acked(&c, &mut rx);
+        }
+        let mut passes = |at: Duration| {
+            let before = left.load(Ordering::Relaxed);
+            capture(&mut eng, W, H, None, t + at);
+            acked(&c, &mut rx);
+            let wait = eng.refine_wait_ms(&eng.views(), t + at);
+            (before - left.load(Ordering::Relaxed), wait)
+        };
+        hub.note_input_at(&ev, t);
+        let early = REFINE_HOLD - Duration::from_millis(1);
+        assert_eq!(
+            passes(early),
+            (!holds as usize, if holds { 1 } else { 100 })
+        );
+        assert_eq!(passes(REFINE_HOLD).0, 1);
+    }
+}
+
+/// A wheel turned at the end of a page holds passes back for a second, not for as long as it goes
+/// on.
+#[test]
+fn input_without_a_break_holds_passes_back_for_a_second() {
+    for (every, after) in [(80, 1040), (120, 1080), (250, 1000)] {
+        let left = Arc::new(AtomicUsize::new(100));
+        let (hub, mut eng, c, mut rx, mut t) = refining(config(), &left);
+        for _ in 0..5 {
+            still(&mut eng, &mut t);
+            acked(&c, &mut rx);
+        }
+        let before = left.load(Ordering::Relaxed);
+        let mut first = None;
+        for ms in (0..1500).step_by(every) {
+            let at = t + Duration::from_millis(ms);
+            hub.note_input_at(&crate::input::InputEvent::Scroll { dx: 0, dy: 1 }, at);
+            capture(&mut eng, W, H, None, at);
+            acked(&c, &mut rx);
+            if first.is_none() && left.load(Ordering::Relaxed) < before {
+                first = Some(ms);
+            }
+        }
+        assert_eq!(first, Some(after), "every {every} ms");
+    }
+}
+
+/// While input goes on its answers leave out the blocks due for sharpening as long as passes fit
+/// in between: beside a video none does. An encoder that stops at a first QP leaves them out only
+/// right after input. Input that came after a pass was chosen still holds it back.
+#[cfg(feature = "libaom")]
+#[test]
+fn an_answer_goes_out_alone() {
+    let now = Instant::now();
+    let ms = Duration::from_millis;
+    let plan = |first: u8, change: bool, held: bool, run: Option<(u64, u64)>| {
+        let mut r = Refinement::new(&config(), true, (first, REFINE_FINEST), W, H);
+        r.passed = now - ms(run.map_or(0, |(_, passed)| passed));
+        r.refiner.epoch = now - Duration::from_secs(10);
+        r.refiner.last_refine = r.refiner.epoch;
+        r.refiner.pending.fill(true);
+        let mut dirty = vec![0; r.refiner.pending.len()];
+        dirty[0] = 1;
+        let f = Frame {
+            buf: Arc::new(I420::new(W as usize, H as usize)),
+            paintover: false,
+            paintover_final: false,
+            refine_tail: false,
+            held,
+            run: run.map(|(run, _)| ms(run)),
+            refine_qp: None,
+            band: change.then_some(Band { y0: 0, y1: 16 }),
+            mb_dirty: Some(Arc::new(dirty)),
+            captured_at: now,
+            marker_ms: -1,
+        };
+        r.plan(&f, false, false, true, true).map(|(f, _)| {
+            let dirty = f.mb_dirty.unwrap();
+            assert_eq!(f.run.is_some(), run.is_some() && first == 0);
+            (dirty.iter().filter(|&&d| d != 0).count(), f.refine_qp)
+        })
+    };
+    let all = W.div_ceil(16) as usize * H.div_ceil(16) as usize;
+    let aom = first_qp(encoder::Backend::Libaom);
+    assert_eq!(plan(aom, true, true, None), Some((1, None)));
+    assert_eq!(plan(aom, true, false, None), Some((all, None)));
+    assert_eq!(plan(0, true, true, None), Some((all, None)));
+    let on = Some((200, 200));
+    assert_eq!(plan(0, true, false, Some((200, 9000))), Some((1, None)));
+    assert_eq!(plan(0, true, false, Some((9000, 200))), Some((1, None)));
+    assert_eq!(plan(0, true, false, Some((9000, 1100))), Some((all, None)));
+    assert_eq!(plan(aom, true, false, on), Some((all, None)));
+    assert_eq!(plan(aom, false, true, on), None);
+    assert_eq!(plan(aom, false, false, on), Some((all, Some(20))));
+    assert_eq!(plan(0, false, false, on), Some((all, Some(12))));
+}
+
+/// Input goes on from the second key until there is a break, and passes are small as long as it
+/// does.
+#[test]
+fn passes_are_small_while_input_goes_on() {
+    let left = Arc::new(AtomicUsize::new(100));
+    let (hub, eng, _c, _rx, t) = refining(config(), &left);
+    let key = crate::input::InputEvent::Key {
+        keysym: 0x61,
+        down: true,
+    };
+    let ms = |n| t + Duration::from_millis(n);
+    assert_eq!(eng.run(t), None);
+    hub.note_input_at(&key, t);
+    assert_eq!(eng.run(ms(1)), None);
+    hub.note_input_at(&key, ms(200));
+    assert_eq!(eng.run(ms(499)), Some(Duration::from_millis(499)));
+    assert_eq!(eng.run(ms(500)), None);
+    hub.note_input_at(&key, ms(500));
+    assert_eq!(eng.run(ms(501)), None);
+    assert_eq!(pass_bytes(2000, 1, false), 27_500);
+    assert_eq!(pass_bytes(2000, 1, true), 9_000);
+}
+
+/// A key holds back a pass the engine had already chosen, and the passes between keys reach the
+/// encoder with the small budget.
+#[test]
+fn keys_reach_the_passes_through_the_engine() {
     let seen = Refines::default();
     let hub = Hub::new();
-    let per_s = START_KBPS as usize * 1000 / 8;
     let opts = Opts {
         refines: Some(seen.clone()),
-        h264_refinable: Some(Arc::new(AtomicUsize::new(6))),
-        h264_step_bytes: Some(per_s / 2 * 55 / 100),
+        h264_refinable: Some(Arc::new(AtomicUsize::new(100))),
         ..Default::default()
     };
     let mut eng = engine(&hub, &[H264], opts);
@@ -3712,159 +3829,87 @@ fn a_picture_too_dense_for_a_ladder_pass_still_gets_its_tail() {
     push(&mut eng);
     acked(&c, &mut rx);
     let mut t = Instant::now();
-    for _ in 0..20 {
+    still(&mut eng, &mut t);
+    acked(&c, &mut rx);
+    let key = crate::input::InputEvent::Key {
+        keysym: 0x61,
+        down: true,
+    };
+    let budgets = || -> Vec<Option<usize>> {
+        let seen: Vec<_> = seen.lock().unwrap().drain(..).collect();
+        seen.iter()
+            .filter_map(|(r, _)| r.map(|r| r.max_bytes))
+            .collect()
+    };
+    let small = |eng: &Engine, run| {
+        let target = eng.cohorts[0].shared.target.load(Ordering::Relaxed);
+        Some(pass_bytes(target, 1, run))
+    };
+    budgets();
+
+    t += Duration::from_secs(60);
+    let views = eng.views();
+    let turn = eng.turn(&views, 33.0, t);
+    assert!(turn.passes[0]);
+    hub.note_input_at(&key, t);
+    let mut f = whole(W, H);
+    f.band = None;
+    eng.dispatch(&f, &views, &turn, t + Duration::from_millis(1));
+    settle(&eng);
+    assert_eq!(budgets(), []);
+
+    hub.note_input_at(&key, t + Duration::from_millis(100));
+    let at = t + Duration::from_millis(250);
+    capture(&mut eng, W, H, None, at);
+    assert_eq!(budgets(), [small(&eng, true)]);
+    assert_eq!(eng.cohorts[0].refine.passed, at);
+    acked(&c, &mut rx);
+    still(&mut eng, &mut t);
+    assert_eq!(budgets(), [small(&eng, false)]);
+}
+
+/// While someone types passes stop at the burst's first QP. The finer ones follow 2 s after the
+/// last key, on a screen that hasn't changed since.
+#[test]
+fn the_finest_passes_wait_for_a_pause_in_the_input() {
+    let left = Arc::new(AtomicUsize::new(30));
+    let (hub, mut eng, c, mut rx, t) = refining(config(), &left);
+    eng.cohorts[0].refine.burst.first = 20;
+    let key = crate::input::InputEvent::Key {
+        keysym: 0x61,
+        down: true,
+    };
+    let t = t + Duration::from_secs(60);
+    let mut run = |from: u64, to: u64, typing: bool| {
+        for ms in (from..to).step_by(20) {
+            let at = t + Duration::from_millis(ms);
+            if typing && ms % 400 == 0 {
+                hub.note_input_at(&key, at);
+            }
+            capture(&mut eng, W, H, None, at);
+            acked(&c, &mut rx);
+        }
+        left.load(Ordering::Relaxed)
+    };
+    assert_eq!(run(0, 10_000, true), 3, "while typing");
+    assert_eq!(run(10_000, 11_580, false), 3, "just after the last key");
+    assert_eq!(run(11_580, 12_000, false), 0, "2 s after it");
+}
+
+/// The rest of a hold never rounds down to nothing: the loop would sleep on.
+#[test]
+fn the_last_microsecond_of_a_hold_still_wakes_the_loop() {
+    let left = Arc::new(AtomicUsize::new(100));
+    let (hub, mut eng, c, mut rx, mut t) = refining(config(), &left);
+    for _ in 0..5 {
         still(&mut eng, &mut t);
         acked(&c, &mut rx);
     }
-    let passes: Vec<(u8, Option<usize>)> = seen
-        .lock()
-        .unwrap()
-        .iter()
-        .filter_map(|r| r.0.map(|r| (r.qp, r.max_bytes)))
-        .collect();
-    let (ladder, tail) = (Some(per_s / 5 * 55 / 100), Some(per_s * 55 / 100));
-    let mut want = vec![(20, ladder), (16, ladder), (12, ladder)];
-    want.extend([(12, tail); 6]);
-    assert_eq!(passes, want);
-}
-
-/// A legacy viewer on software H.264 with `left` passes' worth to sharpen (each step needing at
-/// least `step` bytes, if given), its keyframe acked; motion at the returned instant.
-fn refining_from(
-    left: usize,
-    step: Option<usize>,
-) -> (
-    Arc<Hub>,
-    Engine,
-    Arc<Client>,
-    UnboundedReceiver<Out>,
-    Refines,
-    Instant,
-) {
-    let seen = Refines::default();
-    let hub = Hub::new();
-    let opts = Opts {
-        refines: Some(seen.clone()),
-        h264_refinable: Some(Arc::new(AtomicUsize::new(left))),
-        h264_step_bytes: step,
-        ..Default::default()
-    };
-    let mut eng = engine(&hub, &[H264], opts);
-    let (c, mut rx) = client(&hub);
-    join_legacy(&hub, &c);
-    push(&mut eng);
+    hub.note_input_at(&crate::input::InputEvent::Scroll { dx: 0, dy: 1 }, t);
+    let at = t + REFINE_HOLD - Duration::from_nanos(500);
+    capture(&mut eng, W, H, None, at);
     acked(&c, &mut rx);
-    let t = Instant::now();
-    capture(&mut eng, W, H, Some(Band { y0: 0, y1: H }), t);
-    acked(&c, &mut rx);
-    seen.lock().unwrap().clear();
-    (hub, eng, c, rx, seen, t)
-}
-
-/// Still turns 100 ms apart from `from` to `to`, each acked; the passes they took, and when.
-fn still_until(
-    eng: &mut Engine,
-    c: &Client,
-    rx: &mut UnboundedReceiver<Out>,
-    seen: &Refines,
-    from: Instant,
-    to: Instant,
-) -> Vec<(Duration, Option<usize>)> {
-    let mut out = Vec::new();
-    let mut t = from;
-    while t < to {
-        t += Duration::from_millis(100);
-        let before = seen.lock().unwrap().len();
-        capture(eng, W, H, None, t);
-        acked(c, rx);
-        for r in seen.lock().unwrap()[before..].iter().filter_map(|r| r.0) {
-            out.push((t - from, r.max_bytes));
-        }
-    }
-    out
-}
-
-/// What a viewer types next waits behind one pass at most: while input or damage is recent,
-/// every pass, tail ones included, keeps to the ladder's budget; only an idle screen gets the
-/// tail's.
-#[test]
-fn a_pass_while_input_or_damage_is_recent_stays_ladder_sized() {
-    let per_s = START_KBPS as usize * 1000 / 8;
-    let (ladder, tail) = (Some(per_s / 5 * 55 / 100), Some(per_s * 55 / 100));
-    let (hub, mut eng, c, mut rx, seen, t) = refining_from(200, None);
-    let busy = still_until(
-        &mut eng,
-        &c,
-        &mut rx,
-        &seen,
-        t,
-        t + REFINE_IDLE - Duration::from_millis(100),
-    );
-    assert!(busy.len() > 3, "the tail ran while busy: {busy:?}");
-    assert!(busy.iter().all(|p| p.1 == ladder), "{busy:?}");
-    let idle = still_until(
-        &mut eng,
-        &c,
-        &mut rx,
-        &seen,
-        t + REFINE_IDLE,
-        t + REFINE_IDLE * 2,
-    );
-    assert!(
-        !idle.is_empty() && idle.iter().all(|p| p.1 == tail),
-        "{idle:?}"
-    );
-    // Input with nothing on screen to show for it yet counts as much as damage.
-    let typed = t + REFINE_IDLE * 2;
-    *hub.input_at.lock() = Some(typed);
-    let after = still_until(
-        &mut eng,
-        &c,
-        &mut rx,
-        &seen,
-        typed,
-        typed + REFINE_IDLE - Duration::from_millis(100),
-    );
-    assert!(
-        !after.is_empty() && after.iter().all(|p| p.1 == ladder),
-        "{after:?}"
-    );
-}
-
-/// Dense text: no step fits a ladder pass. While busy no tail pass is taken at all; once the
-/// screen has been idle for REFINE_IDLE the tail runs at its budget until nothing is left.
-#[test]
-fn a_dense_picture_waits_for_idle_then_converges() {
-    let per_s = START_KBPS as usize * 1000 / 8;
-    let tail = Some(per_s * 55 / 100);
-    let (_hub, mut eng, c, mut rx, seen, t) = refining_from(6, Some(per_s / 2 * 55 / 100));
-    let busy = still_until(
-        &mut eng,
-        &c,
-        &mut rx,
-        &seen,
-        t,
-        t + REFINE_IDLE - Duration::from_millis(100),
-    );
-    assert_eq!(
-        busy.len(),
-        3,
-        "the ladder, and no tail while busy: {busy:?}"
-    );
-    let idle = still_until(
-        &mut eng,
-        &c,
-        &mut rx,
-        &seen,
-        t + REFINE_IDLE - Duration::from_millis(100),
-        t + REFINE_IDLE * 3,
-    );
-    assert_eq!(idle.len(), 6, "{idle:?}");
-    assert!(idle.iter().all(|p| p.1 == tail), "{idle:?}");
-    assert!(
-        !eng.cohorts[0].refine.refiner.any_pending(),
-        "converged and quiet"
-    );
+    assert_eq!(eng.refine_wait_ms(&eng.views(), at), 1);
 }
 
 #[test]
@@ -3896,10 +3941,7 @@ fn the_first_pass_after_a_busy_stop_comes_within_the_bound() {
     // Passes over their plan leave the budget in debt at the stop; the target then falls 4x.
     let r = busy(3, 1.8, Some(2000.0));
     assert!(r.tokens_at_stop < 0.0, "no debt to repay at the stop");
-    assert!(
-        r.held_after_stop > 0,
-        "repayment never held the next ladder"
-    );
+    assert!(r.held_after_stop > 0, "repayment never held the next burst");
     let fall = START_KBPS / r.target_at_stop as f64;
     let b = bound(1.8, fall);
     assert!(
@@ -3909,9 +3951,9 @@ fn the_first_pass_after_a_busy_stop_comes_within_the_bound() {
     );
 }
 
-/// Passes that overshoot their plan keep the budget in debt, so ladders wait for it; what is
+/// Passes that overshoot their plan keep the budget in debt, so bursts wait for it; what is
 /// charged still stays within the share of the target as it was, plus the window it starts with
-/// and the last ladder, which finishes once begun.
+/// and the last burst, which finishes once begun.
 #[test]
 fn a_busy_screen_keeps_its_charged_refinement_within_the_share() {
     let r = stop_start(Busy {
@@ -3922,13 +3964,13 @@ fn a_busy_screen_keeps_its_charged_refinement_within_the_share() {
     });
     assert!(
         r.min_tokens < 0.0 && r.held > 0,
-        "the budget never held a ladder back"
+        "the budget never held a burst back"
     );
-    let last_ladder = 3.0 * 1.8 * START_KBPS * 1000.0 / 8.0 * 0.2 * 0.55;
+    let last_burst = 3.0 * 1.8 * START_KBPS * 1000.0 / 8.0 * 0.2 * 0.55;
     // Each charged pass carries its stripe header; before the first turn the budget refills over
     // the real time setup took, under one 50 ms step.
     let slack = (r.passes * HDR) as f64 + START_KBPS * 1000.0 / 8.0 * REFINE_SHARE * 0.05;
-    let allowed = r.share + last_ladder + slack;
+    let allowed = r.share + last_burst + slack;
     assert!(
         (r.charged as f64) <= allowed,
         "charged {} against {allowed:.0} allowed",
@@ -4054,6 +4096,7 @@ fn a_paint_over_doubles_the_cap_only_where_it_is_a_ceiling() {
         stripes: 2,
         paintover,
         refine: None,
+        answer: false,
         fps: 30,
         max_fps: 30,
         mb_dirty: None,

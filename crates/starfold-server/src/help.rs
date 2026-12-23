@@ -297,7 +297,7 @@ fn encoder_entries(usage: &str) -> String {
         false => format!(
             "; given, it is also the QP {} refines a still picture down to (default {})",
             finest.join(", "),
-            crate::video::REFINE_RUNGS[2]
+            crate::video::REFINE_FINEST
         ),
     };
     let paintover =

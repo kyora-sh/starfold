@@ -8,12 +8,15 @@ mod arms;
 mod av1;
 #[cfg(any(feature = "libaom", x264_scroll_hints))]
 mod scroll;
+mod sharpness;
 #[cfg(x264_kept_refs)]
 mod x264_kept;
 #[cfg(x264_coded_qp)]
 mod x264_key_qp;
 #[cfg(feature = "x264")]
 mod x264_map;
+#[cfg(x264_held)]
+mod x264_parts;
 #[cfg(feature = "x264")]
 mod x264_streams;
 #[cfg(x264_true_qp)]
@@ -136,7 +139,7 @@ fn encode_one(
             pts_ms,
             force_keyframe,
             static_mbs: None,
-            refine: None,
+            ..Default::default()
         },
     )
     .unwrap()
@@ -856,7 +859,7 @@ fn odd_and_tiny_sizes_pad() {
                     qp: 12,
                     max_bytes: None,
                 };
-                assert!(enc.refinable(r), "{b:?} {w}x{h}");
+                assert!(enc.refinable(r.qp), "{b:?} {w}x{h}");
                 let opts = EncodeOptions {
                     pts_ms: 66,
                     refine: Some(r),
@@ -1498,7 +1501,7 @@ fn cpu_per_stream() {
                         pts_ms: f as i64 * 1000 / fps as i64,
                         force_keyframe: f == 0,
                         static_mbs: Some(&mut hints),
-                        refine: None,
+                        ..Default::default()
                     },
                 )
                 .unwrap();
@@ -1600,6 +1603,7 @@ impl Refining {
                     force_keyframe,
                     static_mbs: map.as_deref_mut(),
                     refine,
+                    ..Default::default()
                 },
             )
             .unwrap();
@@ -1649,12 +1653,12 @@ impl Refining {
 
 /// x264 under VBV, as it streams, at one thread and sliced, each with and without a byte
 /// budget: every pass sends bytes and no IDR. At one thread no pass leaves the picture worse,
-/// a budget holds within twice itself, and the ladder ends far sharper than motion left it and
+/// a budget holds within twice itself, and the last leaves it far sharper than motion did and
 /// complete. Sliced runs under VBV assert only bytes and no IDR: x264's row rate control reads
 /// the other slices' live size estimates (`ratecontrol.c` `x264_ratecontrol_mb`), so their
 /// pictures and sizes depend on thread timing; under the full suite's load a first budgeted
-/// step once came out 6.06e-5 dB below the one before. Sliced refinement is asserted rung by
-/// rung without VBV, below. A budgeted first step may change nothing: motion records its blocks
+/// step once came out 6.06e-5 dB below the one before. Sliced refinement is asserted pass by
+/// pass without VBV, below. A budgeted first step may change nothing: motion records its blocks
 /// at QP 52, above any QP a pass aims for, until a pass proves better.
 #[cfg(feature = "x264")]
 #[test]
@@ -1680,10 +1684,7 @@ fn x264_refining_sharpens_without_an_idr_at_any_thread_count_or_budget() {
         }
         if threads == 1 {
             assert!(prev > motion + 3.0, "t1 {max_bytes:?}: {motion} -> {prev}");
-            assert!(!s.enc.refinable(Refine {
-                qp: 12,
-                max_bytes: None
-            }));
+            assert!(!s.enc.refinable(12));
         }
         s.scroll(5);
     }
@@ -1692,12 +1693,12 @@ fn x264_refining_sharpens_without_an_idr_at_any_thread_count_or_budget() {
 /// Sliced x264 without VBV codes the same bytes whatever the threads' timing: no slice reads
 /// another's state while it encodes (row rate control returns before its cross-slice read
 /// without VBV, no deblocking across slices, slice results merged in thread order). So each
-/// rung of the ladder is strictly sharper than the one before, and a second encoder fed the
+/// pass is strictly sharper than the one before, and a second encoder fed the
 /// same frames sends the same bytes.
 #[cfg(feature = "x264")]
 #[test]
-fn x264_sliced_refining_without_vbv_sharpens_every_rung_the_same_every_run() {
-    if without_ffmpeg("x264_sliced_refining_without_vbv_sharpens_every_rung_the_same_every_run") {
+fn x264_sliced_refining_without_vbv_sharpens_every_pass_the_same_every_run() {
+    if without_ffmpeg("x264_sliced_refining_without_vbv_sharpens_every_pass_the_same_every_run") {
         return;
     }
     let run = || {
@@ -1714,10 +1715,7 @@ fn x264_sliced_refining_without_vbv_sharpens_every_rung_the_same_every_run() {
             prev = s.psnr();
         }
         assert!(prev > motion + 3.0, "{motion} -> {prev}");
-        assert!(!s.enc.refinable(Refine {
-            qp: 12,
-            max_bytes: None
-        }));
+        assert!(!s.enc.refinable(12));
         s.scroll(5);
         s.stream
     };
@@ -1732,10 +1730,10 @@ fn x264_sliced_refining_without_vbv_sharpens_every_rung_the_same_every_run() {
     );
 }
 
-/// 1080p text under a 2 Mbit/s VBV, refined as the engine does it: the ladder at its planned
-/// budget, then tail passes at the idle one while the encoder says one would still sharpen.
+/// 1080p text under a 2 Mbit/s VBV, refined as the engine does it: passes at their planned
+/// budget while the encoder says one would still sharpen.
 /// First after the whole screen scrolled, then after only a band did, with x264 told the
-/// rest didn't change. Each settles within the tail limit, about as sharp as with no VBV at
+/// rest didn't change. Each settles within 64 passes, about as sharp as with no VBV at
 /// all: reaching QP 12 in several steps rather than one costs up to ~0.6 dB, a block left
 /// coarse several.
 #[cfg(feature = "x264")]
@@ -1754,25 +1752,18 @@ fn x264_converges_under_a_tight_vbv() {
         let mut cfg = config(Backend::X264, w as u32, h as u32, kbps);
         cfg.best_quality = 24.0;
         let mut s = Refining::sized(open(&cfg).unwrap(), w, h);
-        let budget = |ms: usize| (kbps > 0).then_some(kbps as usize * ms / 8 * 55 / 100);
         let settle = |s: &mut Refining| {
-            for qp in [20, 16, 12] {
-                s.pass(qp, budget(200));
-            }
-            let tail = Refine {
-                qp: 12,
-                max_bytes: budget(1000),
-            };
-            let mut tails = 0;
-            while s.enc.refinable(tail) {
+            let budget = (kbps > 0).then_some(kbps as usize * 200 / 8 * 55 / 100);
+            let mut passes = 0;
+            while s.enc.refinable(12) {
                 assert!(
-                    tails < 64,
-                    "{kbps} kbit/s: still refinable after {tails} tails"
+                    passes < 64,
+                    "{kbps} kbit/s: not settled after {passes} passes"
                 );
-                s.step(false, Some(tail));
-                tails += 1;
+                s.pass(12, budget);
+                passes += 1;
             }
-            (s.psnr(), tails)
+            (s.psnr(), passes)
         };
         s.scroll(30);
         let whole = settle(&mut s);
@@ -1790,7 +1781,7 @@ fn x264_converges_under_a_tight_vbv() {
     for (what, c, f) in [("whole", capped.0, free.0), ("band", capped.1, free.1)] {
         assert!(
             c.0 > f.0 - 1.0,
-            "{what}: {:.2} dB after {} tails at 2 Mbit/s, {:.2} dB uncapped",
+            "{what}: {:.2} dB after {} passes at 2 Mbit/s, {:.2} dB uncapped",
             c.0,
             c.1,
             f.0
@@ -1809,11 +1800,7 @@ fn x264_motion_counts_as_coarse_whatever_qp_it_started_at() {
     let mut s = Refining::sized(open(&cfg).unwrap(), 640, 480);
     s.scroll(10);
     for qp in [20, 12] {
-        let r = Refine {
-            qp,
-            max_bytes: None,
-        };
-        assert!(s.enc.refinable(r), "qp {qp}");
+        assert!(s.enc.refinable(qp), "qp {qp}");
     }
 }
 
@@ -1850,8 +1837,8 @@ fn x264_motion_after_passes_keeps_its_rate_control() {
     );
 }
 
-/// An encoder that is asked for passes it can't fit never changes its rate control: its stream
-/// is byte for byte the one it makes without them.
+/// An encoder asked for passes that would sharpen nothing never changes its rate control: its
+/// stream is byte for byte the one it makes without them.
 #[cfg(feature = "x264")]
 #[test]
 fn x264_a_pass_not_taken_leaves_the_stream_byte_identical() {
@@ -1865,7 +1852,7 @@ fn x264_a_pass_not_taken_leaves_the_stream_byte_identical() {
                     let opts = EncodeOptions {
                         pts_ms: f * 33,
                         refine: Some(Refine {
-                            qp: 20,
+                            qp: 52,
                             max_bytes: Some(10),
                         }),
                         ..Default::default()
@@ -1901,19 +1888,15 @@ fn x264_with_adaptive_quantisation_takes_no_tails() {
     cfg.preset = "superfast".into();
     let mut s = Refining::sized(open(&cfg).unwrap(), 640, 480);
     s.scroll(5);
-    assert!(!s.enc.refinable(Refine {
-        qp: 12,
-        max_bytes: None
-    }));
+    assert!(!s.enc.refinable(12));
 }
 
 /// ultrafast writes CAVLC, where x264 may re-code a block at a higher QP to fit a level into
-/// the escape code: a pass below QP 12 still runs at its QP and sharpens, but never counts as
-/// settled, so the encoder keeps offering one (the tail limit ends them).
+/// the escape code: passes below QP 12 still sharpen, and end once they bring nothing.
 #[cfg(feature = "x264")]
 #[test]
-fn x264_a_cavlc_pass_below_12_runs_but_never_settles() {
-    if without_ffmpeg("x264_a_cavlc_pass_below_12_runs_but_never_settles") {
+fn x264_cavlc_passes_below_12_end_once_they_bring_nothing() {
+    if without_ffmpeg("x264_cavlc_passes_below_12_end_once_they_bring_nothing") {
         return;
     }
     let mut s = Refining::on(Backend::X264, 1, 30);
@@ -1923,17 +1906,13 @@ fn x264_a_cavlc_pass_below_12_runs_but_never_settles() {
         qp: 8,
         max_bytes: None,
     };
-    for i in 0..5 {
-        let (n, key) = s.step(false, Some(below));
-        assert!(n > 0 && !key, "pass {i}: {n} bytes");
-        assert!(s.enc.refinable(below), "pass {i} counted as settled");
+    let mut passes = 0;
+    while s.enc.refinable(8) {
+        let (_, key) = s.step(false, Some(below));
+        passes += 1;
+        assert!(!key && passes < 32, "pass {passes}");
     }
     assert!(s.psnr() > motion + 3.0, "{motion} -> {}", s.psnr());
-    assert!(s.pass(12, None).0 > 0);
-    assert!(!s.enc.refinable(Refine {
-        qp: 12,
-        max_bytes: None
-    }));
 }
 
 /// Motion counts as unknown, above 51: with --paintover-crf=51 a pass at 51 still runs after it,
@@ -1944,32 +1923,10 @@ fn x264_motion_still_gets_a_pass_at_51() {
     let mut s = Refining::on(Backend::X264, 1, 30);
     s.enc.set_rate(RateConfig::new(24.0, 500, 30)).unwrap();
     s.scroll(10);
-    let at51 = Refine {
-        qp: 51,
-        max_bytes: None,
-    };
-    assert!(s.enc.refinable(at51));
-    let (n, key) = s.step(false, Some(at51));
+    assert!(s.enc.refinable(51));
+    let (n, key) = s.pass(51, None);
     assert!(n > 0 && !key, "{n} bytes");
-    assert!(!s.enc.refinable(at51));
-}
-
-#[cfg(feature = "x264")]
-#[test]
-fn x264_a_pass_that_cannot_fit_sends_nothing() {
-    if without_ffmpeg("x264_a_pass_that_cannot_fit_sends_nothing") {
-        return;
-    }
-    let mut s = Refining::on(Backend::X264, 1, 30);
-    s.scroll(5);
-    let before = s.psnr();
-    assert!(!s.enc.refinable(Refine {
-        qp: 20,
-        max_bytes: Some(100)
-    }));
-    assert_eq!(s.pass(20, Some(100)), (0, false));
-    assert_eq!(s.psnr(), before);
-    assert!(s.pass(20, None).0 > 0);
+    assert!(!s.enc.refinable(51));
 }
 
 #[cfg(feature = "x264")]
@@ -2041,93 +1998,4 @@ fn x264_first_frame_and_keyframes_stay_under_rate_control() {
     let (with, key) = s.step(true, Some(refine));
     assert!(key);
     assert!(with < plain * 2, "IDR at the pass's QP: {with} vs {plain}");
-}
-
-#[test]
-fn a_tight_budget_takes_a_smaller_step() {
-    let refine = |qp, max_bytes| Refine {
-        qp,
-        max_bytes: Some(max_bytes),
-    };
-    let s = sharpness::Sharpness::new(8160, 24);
-    assert_eq!(s.pick(refine(20, 200_000)), Some(20));
-    assert_eq!(s.pick(refine(20, 90_000)), Some(22));
-    assert_eq!(s.pick(refine(20, 41_000)), Some(23));
-    assert_eq!(s.pick(refine(20, 40_000)), None);
-    assert_eq!(s.pick(refine(24, 200_000)), None);
-    // A coarse picture sharpens far further for the same bytes.
-    let s = sharpness::Sharpness::new(8160, 48);
-    assert_eq!(s.pick(refine(20, 50_000)), Some(44));
-    let mut s = sharpness::Sharpness::new(8160, 24);
-    s.off = true;
-    assert_eq!(s.pick(refine(20, 200_000)), None);
-}
-
-#[test]
-fn the_estimate_learns_from_what_frames_cost() {
-    let budget = |max_bytes| Refine {
-        qp: 12,
-        max_bytes: Some(max_bytes),
-    };
-    let mut s = sharpness::Sharpness::new(1000, 24);
-    assert_eq!(s.pick(budget(10_000)), Some(22));
-    // More than expected counts at once, up to the most a screen costs.
-    s.refined(22, 80_000);
-    assert_eq!(s.pick(budget(30_000)), Some(20));
-    // Cheaper than expected counts by half; next to nothing doesn't count.
-    s.refined(20, 2_000);
-    assert_eq!(s.pick(budget(16_000)), Some(18));
-    s.refined(20, 13);
-    assert_eq!(s.pick(budget(16_000)), Some(18));
-    // Motion puts the picture back where it was.
-    s.moved(30, None);
-    assert_eq!(s.pick(budget(1_000)), None);
-    assert_eq!(s.pick(budget(1_000_000)), Some(12));
-    // A stuck estimate comes back down.
-    s.refined(29, 1_000_000);
-    assert_eq!(s.pick(budget(6_000)), None);
-    for _ in 0..8 {
-        s.skipped();
-    }
-    assert_eq!(s.pick(budget(6_000)), Some(28));
-    // A skip needn't lower an estimate that was already low.
-    let mut s = sharpness::Sharpness::new(1000, 24);
-    s.skipped();
-    assert_eq!(s.pick(budget(5_000)), Some(23));
-    assert_eq!(s.pick(budget(4_999)), None);
-}
-
-#[test]
-fn the_estimate_counts_every_block_still_coarse() {
-    let budget = |max_bytes| Refine {
-        qp: 12,
-        max_bytes: Some(max_bytes),
-    };
-    let moved = |range: std::ops::Range<usize>| {
-        let mut map = vec![1u8; 1000];
-        map[range].fill(0);
-        map
-    };
-    // Only what changed moved: the rest stays as sharp as it was.
-    let mut s = sharpness::Sharpness::new(1000, 12);
-    s.moved(24, Some(&moved(0..100)));
-    assert_eq!(s.pick(budget(1_000_000)), Some(12));
-    assert_eq!(s.pick(budget(500)), Some(23));
-    assert_eq!(s.pick(budget(499)), None);
-    // A region that went still earlier still counts when another one stops later.
-    s.moved(24, Some(&moved(100..1000)));
-    assert_eq!(s.pick(budget(500)), None);
-    assert_eq!(s.pick(budget(5_000)), Some(23));
-    // A pass that only got part of the way leaves all of it that coarse, however small
-    // the next stop is.
-    s.refined(20, 0);
-    s.moved(24, Some(&moved(0..1)));
-    assert_eq!(s.pick(budget(5_000)), Some(20));
-    assert_eq!(s.pick(budget(5_020)), Some(19));
-    // A map that doesn't match counts as everything.
-    let mut s = sharpness::Sharpness::new(1000, 12);
-    s.moved(24, Some(&[0u8; 10]));
-    assert_eq!(s.qp.iter().filter(|&&q| q == 24).count(), 1000);
-    s.refined(12, 0);
-    assert_eq!(s.pick(budget(1_000_000)), None, "nothing left to sharpen");
 }

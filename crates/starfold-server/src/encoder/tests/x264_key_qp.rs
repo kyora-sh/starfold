@@ -142,6 +142,7 @@ fn x264_a_still_block_coded_again_counts_at_its_new_qp() {
             force_keyframe: n == 0,
             static_mbs: map,
             refine,
+            ..Default::default()
         };
         assert!(!enc.encode(&pic.view(), opts).unwrap().is_empty());
         enc.sharpness.qp.clone()
