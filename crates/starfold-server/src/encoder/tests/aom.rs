@@ -613,17 +613,24 @@ fn a_partly_photo_key_picture_too_large_for_its_rate_stays_as_it_is() {
 
 /// With the key's sharpness unknown, a small budget buys a pass coarser than the key.
 #[test]
-fn a_pass_after_a_partly_photo_key_is_finer_than_the_key() {
-    let mut s = Stream::open(W, H, 4000, 1);
-    s.pic = partly_photo(H / 3);
-    s.frame(None);
-    let key = s.enc.last_quantizer().unwrap();
-    s.frame(Some(Refine {
-        max_bytes: Some(12_000),
-        ..FINE
-    }));
-    let pass = s.enc.last_quantizer().unwrap();
-    assert!(pass < key, "{pass} after {key}");
+fn a_pass_after_a_key_is_finer_than_the_key() {
+    for rows in [0, H / 3] {
+        let mut s = Stream::open(W, H, 4000, 1);
+        s.pic = partly_photo(rows);
+        for what in ["first", "requested"] {
+            assert!(s.encode(None, true, None).1);
+            let key = s.enc.last_quantizer().unwrap();
+            s.frame(Some(Refine {
+                max_bytes: Some(12_000),
+                ..FINE
+            }));
+            let pass = s.enc.last_quantizer().unwrap();
+            assert!(
+                pass < key,
+                "{what} key, {rows} rows of photo: {pass} after {key}"
+            );
+        }
+    }
 }
 
 #[test]
