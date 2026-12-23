@@ -3007,6 +3007,7 @@ fn stripe_worker(
                 log::warn!("stripe {i}: {e}");
             }
         }
+        s.enc.set_target(job.target, buf.y.len() as u64);
         let suv = buf.stride_uv();
         let frame = FrameView {
             width: buf.width as u32,

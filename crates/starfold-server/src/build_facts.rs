@@ -158,13 +158,7 @@ const fn hardware(name: &'static str, built: bool, qp: Qp) -> Encoder {
 }
 
 /// The flags whose meaning depends on the encoder.
-pub const FLAGS: [&str; 5] = [
-    "preset",
-    "crf",
-    "paintover-crf",
-    "scroll-hints",
-    "x264-stored-screens",
-];
+pub const FLAGS: [&str; 4] = ["preset", "crf", "paintover-crf", "x264-stored-screens"];
 
 fn built() -> impl Iterator<Item = &'static Encoder> {
     ENCODERS.iter().filter(|e| e.built)
@@ -221,9 +215,6 @@ fn meaning(e: &Encoder, flag: &str) -> Option<&'static str> {
     match flag {
         "preset" => e.preset,
         "crf" => e.crf,
-        "scroll-hints" if e.name == "libaom" || (e.name == "x264" && cfg!(x264_scroll_hints)) => {
-            Some("vertical scroll hints")
-        }
         "x264-stored-screens" if e.name == "x264" && cfg!(x264_kept_refs) => Some("stored screens"),
         "paintover-crf" => e
             .paintover_crf
@@ -384,21 +375,6 @@ mod tests {
         for name in hw {
             assert!(e.contains(name), "{e}");
         }
-    }
-
-    #[test]
-    fn scroll_hint_readers_follow_the_build() {
-        assert!(FLAGS.contains(&"scroll-hints"));
-        for e in ENCODERS {
-            for uncapped in [false, true] {
-                let expected = e.name == "libaom" || (e.name == "x264" && cfg!(x264_scroll_hints));
-                assert_eq!(reads(e.name, "scroll-hints", uncapped), expected);
-            }
-        }
-        assert_eq!(
-            readers("scroll-hints").len(),
-            usize::from(cfg!(feature = "libaom")) + usize::from(cfg!(x264_scroll_hints))
-        );
     }
 
     #[test]

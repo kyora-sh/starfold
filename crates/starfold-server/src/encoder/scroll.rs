@@ -1,9 +1,6 @@
 //! Find vertical motion from 32 luma samples per row in each strip.
 
 use super::FrameView;
-use std::sync::atomic::{AtomicBool, Ordering};
-
-static HINTS: AtomicBool = AtomicBool::new(false);
 
 const PITCH: usize = 128;
 const X: usize = 64;
@@ -204,18 +201,13 @@ pub(super) struct Scroll {
     pub(super) wrong: bool,
 }
 
-/// `--scroll-hints`: whether new encoders that take hints look for vertical scrolls.
-pub fn set_scroll_hints(on: bool) {
-    HINTS.store(on, Ordering::Relaxed);
-}
-
 impl Scroll {
-    /// None with the flag off.
+    /// none if `STARFOLD_NO_SCROLL_HINTS` is set, for debugging.
     pub(super) fn enabled(w: usize, h: usize) -> Option<Box<Self>> {
-        HINTS
-            .load(Ordering::Relaxed)
-            .then(|| Self::new(w, h))
-            .flatten()
+        if std::env::var_os("STARFOLD_NO_SCROLL_HINTS").is_some() {
+            return None;
+        }
+        Self::new(w, h)
     }
 
     pub(super) fn new(w: usize, h: usize) -> Option<Box<Self>> {
@@ -413,6 +405,11 @@ impl Scroll {
         }
         Some(&self.hints)
     }
+}
+
+#[test]
+fn on_by_default() {
+    assert!(Scroll::enabled(1920, 1080).is_some());
 }
 
 #[test]
