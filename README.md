@@ -66,7 +66,8 @@ Prebuilt binaries for Linux (x86_64, aarch64), macOS (Apple silicon) and Windows
   decode AV1 themselves, for H.264 recordings and for older clients. GPL-3.0-or-later.
 
 On Linux both need glibc 2.39 or newer (Ubuntu 24.04 or newer) and
-`sudo apt install libyuv0 libopus0 libpulse0`; on macOS and Windows nothing beyond the system.
+`sudo apt install libyuv0 libopus0 libpulse0`; in releases up to 0.5.0 the x264 build also needs
+`libx264-164`. On macOS and Windows nothing beyond the system.
 [Install the server](docs/content/docs/install/server.mdx) has checksums, what each archive holds and
 the other platforms.
 
