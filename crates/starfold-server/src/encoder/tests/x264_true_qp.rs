@@ -32,6 +32,8 @@ fn code(true_qp: bool, threads: i32, steps: &[Step]) -> Coded {
     code_with(c"ultrafast", |_| {}, true_qp, threads, steps)
 }
 
+/// The maps outlive the encoder: with sliced threads x264 deblocks after a call has returned, and
+/// reads the picture's map while it does.
 fn code_with(
     preset: &std::ffi::CStr,
     set: impl Fn(&mut ffi::x264_param_t),
@@ -47,6 +49,9 @@ fn code_with(
     let mut y: Vec<u8> = (0..W * H).map(|_| noise()).collect();
     let mut uv = vec![128u8; W * H / 2];
     let (mut stream, mut sizes, mut last) = (Vec::new(), Vec::new(), Vec::new());
+    let mut maps: Vec<_> = (0..steps.len())
+        .map(|n| vec![(n > 0) as u8 * ffi::X264_MBINFO_CONSTANT as u8; W * H / 256])
+        .collect();
     let keeps;
     unsafe {
         let mut param: ffi::x264_param_t = std::mem::zeroed();
@@ -64,7 +69,7 @@ fn code_with(
         param.analyse.b_mb_info = 1;
         param.analyse.b_mb_info_true_qp = true_qp as i32;
         param.rc.i_rc_method = ffi::X264_RC_CRF as i32;
-        param.rc.f_rf_constant = steps[0].0;
+        param.rc.f_rf_constant = steps.first().map_or(24.0, |s| s.0);
         param.i_log_level = ffi::X264_LOG_ERROR as i32;
         set(&mut param);
         let enc = ffi::x264_encoder_open(&mut param);
@@ -75,7 +80,7 @@ fn code_with(
         for (n, &(crf, qp, edit)) in steps.iter().enumerate() {
             param.rc.f_rf_constant = crf;
             assert_eq!(ffi::x264_encoder_reconfig(enc, &mut param), 0);
-            let mut map = vec![(n > 0) as u8 * ffi::X264_MBINFO_CONSTANT as u8; W * H / 256];
+            let map = &mut maps[n];
             match edit {
                 Some(Edit::Block(b)) => {
                     map[b] = 0;
@@ -305,6 +310,12 @@ fn settings_that_change_a_copy_or_its_qp_turn_the_true_qp_off() {
         }
         assert_eq!(different > 0, keeps, "{name}: {different} streams differ");
     }
+    let frame_threads = |p: &mut ffi::x264_param_t| {
+        p.i_threads = 2;
+        p.b_sliced_threads = 0;
+    };
+    let opened = code_with(c"ultrafast", frame_threads, true, 1, &[]);
+    assert!(!opened.keeps, "frame threads");
 }
 
 #[test]
@@ -334,24 +345,36 @@ fn a_block_coded_again_for_cavlc_needs_no_map() {
     assert!(!kept.keeps && kept.stream == plain.stream);
 }
 
-/// A rate limit raises the QP within pictures and holds passes back, so they repeat.
+/// A rate limit raises the QP within pictures and holds passes back, so they repeat. With two
+/// threads each slice then also goes by how far the other has come: two runs of the same encoder
+/// settle up to 0.7 dB apart, so only one thread has tight bounds.
 #[test]
 fn a_rate_limit_leaves_still_pictures_as_sharp() {
     let limit = |p: &mut ffi::x264_param_t| {
         p.rc.i_vbv_max_bitrate = 1500;
         p.rc.i_vbv_buffer_size = 150;
     };
-    let (mut seed, mut different, mut sum) = (99, 0, 0.0);
+    let (mut seed, mut different, mut sums) = (99, 0, [0.0; 2]);
     for run in 0..60 {
         let mut steps = swings(&mut seed, 23);
         steps.extend([(24.0, Some(12), None); 3]);
-        let kept = code_with(c"ultrafast", limit, true, 1 + run % 2, &steps);
-        let plain = code_with(c"ultrafast", limit, false, 1 + run % 2, &steps);
+        let two = run % 2;
+        let threads = 1 + two as i32;
+        let kept = code_with(c"ultrafast", limit, true, threads, &steps);
+        let plain = code_with(c"ultrafast", limit, false, threads, &steps);
+        assert!(kept.keeps && !plain.keeps);
         let gain = kept.psnr - plain.psnr;
-        assert!(gain > -0.2, "run {run}: {gain:.2} dB: {steps:?}");
-        sum += gain;
-        different += (kept.stream != plain.stream) as usize;
+        assert!(
+            gain > [-0.2, -1.0][two],
+            "run {run}: {gain:.2} dB: {steps:?}"
+        );
+        sums[two] += gain;
+        different += (threads == 1 && kept.stream != plain.stream) as usize;
     }
-    assert!(sum / 60.0 > -0.02, "{:.3} dB on average", sum / 60.0);
+    let [one, two] = sums.map(|sum| sum / 30.0);
+    assert!(
+        one > -0.02 && two > -0.1,
+        "{one:.3} dB on average, {two:.3} with two threads"
+    );
     assert!(different > 10, "only {different} streams differ");
 }
