@@ -1,0 +1,79 @@
+# Deploys the documentation site (docs/, a Cloudflare Worker) from main. Without the two Cloudflare
+# secrets it builds nothing and says so. It never runs on a pull request.
+name: Deploy docs
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'docs/**'
+      - '.github/workflows/docs-deploy.yml'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: docs-deploy
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    if: github.repository == 'kyora-sh/starfold' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: docs
+    steps:
+      - name: Cloudflare secrets
+        id: cloudflare
+        working-directory: .
+        env:
+          TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          ACCOUNT: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          missing=
+          [ -n "$TOKEN" ] || missing="$missing CLOUDFLARE_API_TOKEN"
+          [ -n "$ACCOUNT" ] || missing="$missing CLOUDFLARE_ACCOUNT_ID"
+          if [ -z "$missing" ]; then
+            echo ready=true >>"$GITHUB_OUTPUT"
+          else
+            echo ready=false >>"$GITHUB_OUTPUT"
+            echo "::notice title=Docs not deployed::Missing repository secrets:$missing"
+            echo "Docs not deployed. Missing repository secrets:$missing" >>"$GITHUB_STEP_SUMMARY"
+          fi
+      - if: steps.cloudflare.outputs.ready == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - if: steps.cloudflare.outputs.ready == 'true'
+        run: cat .github/pins.env >> "$GITHUB_ENV"
+        working-directory: .
+      - if: steps.cloudflare.outputs.ready == 'true'
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+      - if: steps.cloudflare.outputs.ready == 'true'
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - if: steps.cloudflare.outputs.ready == 'true'
+        run: bun install --frozen-lockfile
+      - name: Build (the same Worker bundle CI builds)
+        if: steps.cloudflare.outputs.ready == 'true'
+        run: bunx opennextjs-cloudflare build
+      - name: Deploy
+        if: steps.cloudflare.outputs.ready == 'true'
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: bunx wrangler deploy
+      - name: The site answers
+        if: steps.cloudflare.outputs.ready == 'true'
+        run: |
+          url=https://$(sed -n 's/.*"pattern": "\([^"]*\)".*/\1/p' wrangler.jsonc)
+          # a new custom domain waits for its DNS record and certificate
+          curl -sSfL --retry 20 --retry-delay 15 --retry-all-errors -o /dev/null "$url"
+          echo "Deployed to $url" >>"$GITHUB_STEP_SUMMARY"
