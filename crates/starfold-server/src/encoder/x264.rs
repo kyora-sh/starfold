@@ -57,7 +57,7 @@ pub struct X264 {
     pts: i64,
     width: u32,
     height: u32,
-    sharpness: Sharpness,
+    pub(super) sharpness: Sharpness,
     /// The maps of the last two pictures that had one, the newest first. With sliced threads
     /// x264 still reads a picture's map while it deblocks, after `x264_encoder_encode` has
     /// returned. It waits for that in the next call and when it closes.
@@ -83,6 +83,17 @@ pub struct X264 {
 }
 
 unsafe impl Send for X264 {}
+
+/// The QP a picture's macroblocks were coded at on average. Unknown at 51, where x264 may have
+/// dropped more than that QP does, and without starfold's patches, which report it.
+pub(super) fn coded_qp(_pic: &ffi::x264_picture_t) -> i32 {
+    // Equal QPs can average a rounding error above themselves.
+    #[cfg(x264_coded_qp)]
+    if let qp @ 0..=50 = (_pic.f_qp_avg - 0.01).ceil() as i32 {
+        return qp;
+    }
+    MOTION_QP
+}
 
 /// The streams compared with stock x264's, which has no true QP.
 #[cfg(x264_true_qp)]
@@ -454,10 +465,10 @@ impl VideoEncoder for X264 {
                         self.sharpness.refined(qp, size as usize)
                     }
                     Some(_) => {}
-                    None => {
-                        let map = static_mbs.filter(|_| pic_out.b_keyframe == 0);
-                        self.sharpness.moved(MOTION_QP, map);
+                    None if pic_out.b_keyframe != 0 => {
+                        self.sharpness.keyed(MOTION_QP, coded_qp(&pic_out))
                     }
+                    None => self.sharpness.moved(MOTION_QP, static_mbs),
                 }
             }
             if crate::compat::is_set("STARFOLD_DEBUG_MARKER") {

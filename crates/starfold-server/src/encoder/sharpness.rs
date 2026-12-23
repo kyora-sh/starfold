@@ -13,7 +13,10 @@ const REFINE_COST_RANGE: (f64, f64) = (1.0, 15.0);
 /// same below 28 and less and less above it, down to almost nothing at 51 (1080p text,
 /// measured). A fixed QP reaches every macroblock whatever changed, so all of them count.
 pub(crate) struct Sharpness {
+    /// No macroblock is coarser than this.
     pub(crate) qp: Vec<u8>,
+    /// Where each likely stands: what sharpening it costs counts from here.
+    pub(crate) likely: Vec<u8>,
     cost: f64,
     pub(crate) off: bool,
 }
@@ -22,6 +25,7 @@ impl Sharpness {
     pub(crate) fn new(mbs: usize, qp: i32) -> Self {
         Sharpness {
             qp: vec![qp as u8; mbs],
+            likely: vec![qp as u8; mbs],
             cost: REFINE_COST,
             off: false,
         }
@@ -29,21 +33,31 @@ impl Sharpness {
 
     /// A frame went out under rate control at `qp`, touching what `static_mbs` doesn't mark.
     pub(crate) fn moved(&mut self, qp: i32, static_mbs: Option<&[u8]>) {
-        match static_mbs.filter(|m| m.len() == self.qp.len()) {
-            Some(m) => {
-                for (q, _) in self.qp.iter_mut().zip(m).filter(|(_, &s)| s == 0) {
-                    *q = qp as u8;
+        let map = static_mbs.filter(|m| m.len() == self.qp.len());
+        for qps in [&mut self.qp, &mut self.likely] {
+            match map {
+                Some(m) => {
+                    for (q, _) in qps.iter_mut().zip(m).filter(|(_, &s)| s == 0) {
+                        *q = qp as u8;
+                    }
                 }
+                None => qps.fill(qp as u8),
             }
-            None => self.qp.fill(qp as u8),
         }
+    }
+
+    /// A key picture went out, coded at `likely` on average; parts of it may be as coarse as `qp`.
+    #[cfg(feature = "x264")]
+    pub(crate) fn keyed(&mut self, qp: i32, likely: i32) {
+        self.qp.fill(qp as u8);
+        self.likely.fill(likely.clamp(0, qp) as u8);
     }
 
     /// Macroblock-steps from where the picture stands to `qp`, in units of `cost`. A block at
     /// 52 is one an encoder can't vouch for: it is a step above 51.
     fn steps(&self, qp: i32) -> f64 {
         let mut count = [0usize; 53];
-        for &q in &self.qp {
+        for &q in &self.likely {
             count[q.min(52) as usize] += 1;
         }
         let (mut total, mut below) = (0.0, 0);
@@ -81,7 +95,7 @@ impl Sharpness {
             };
             self.cost = cost.clamp(REFINE_COST_RANGE.0, REFINE_COST_RANGE.1);
         }
-        for q in &mut self.qp {
+        for q in self.qp.iter_mut().chain(&mut self.likely) {
             *q = (*q).min(qp as u8);
         }
     }
