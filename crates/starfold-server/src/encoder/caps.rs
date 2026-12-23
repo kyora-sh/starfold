@@ -360,9 +360,10 @@ fn describe(c: &EncoderCapability) -> String {
 /// The providers for this platform and build. `hardware` false keeps to the software
 /// encoders; the VA-API, NVENC, Media Foundation and Quick Sync probes are experimental and
 /// run only with `experimental`. Hardware probes run in a child process when this executable
-/// takes `--probe-encoders` (see [`super::isolate`]), else in the server itself; Quick Sync's
-/// only ever in a helper process, so without one it is unavailable, and in the stream's own
-/// rate control mode: constant bitrate if `capped` (`--max-kbps` above 0), else constant QP.
+/// takes `--probe-encoders` (see [`super::isolate`]), else in the server itself; VA-API's and
+/// Quick Sync's only ever in another process, as their streams, so without one they are
+/// unavailable. Quick Sync's runs in the stream's own rate control mode: constant bitrate if
+/// `capped` (`--max-kbps` above 0), else constant QP.
 pub fn host_providers(
     hardware: bool,
     experimental: bool,
@@ -383,6 +384,8 @@ pub fn host_providers(
             v.push(Box::new(Disabled(b)));
         } else if let Some(c) = super::isolate::child(b, experimental, PROBE_TIMEOUT) {
             v.push(Box::new(c));
+        } else if b == Backend::Vaapi {
+            v.push(Box::new(NoHelper(b)));
         } else {
             v.push(p);
         }
@@ -445,6 +448,23 @@ impl ProbeProvider for Disabled {
             caps,
             diagnostics: Vec::new(),
         }
+    }
+}
+
+/// Stands in for the probe of a backend that only runs in helper processes, where this
+/// executable has none.
+struct NoHelper(Backend);
+
+impl ProbeProvider for NoHelper {
+    fn backend(&self) -> Backend {
+        self.0
+    }
+
+    fn probe(&self) -> Probe {
+        Probe::failed(
+            self.0,
+            "needs the helper process: this program doesn't run starfold's helpers",
+        )
     }
 }
 

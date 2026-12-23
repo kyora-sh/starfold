@@ -331,6 +331,32 @@ fn encode(
     )
 }
 
+/// The server completes and checks what a helper sends as it does Quick Sync's output: a
+/// session's own complete units come through it as they are.
+#[test]
+fn a_helpers_units_pass_the_server_unchanged() {
+    type Slice = fn(bool) -> Vec<u8>;
+    let codecs: [(Codec, i32, Slice); 3] = [
+        (Codec::H264, ffi::PROFILE_H264_HIGH, h264_slice),
+        (Codec::Hevc, ffi::PROFILE_HEVC_MAIN, hevc_slice),
+        (Codec::Av1, ffi::PROFILE_AV1_0, av1_tile_group),
+    ];
+    for (codec, profile, slice) in codecs {
+        let (fake, _) = Fake::new(profile, slice);
+        let mut enc = session(Box::new(fake), &cfg(codec, 1920, 1080)).unwrap();
+        let color = crate::encoder::ColorInfo::SRGB_BT601_LIMITED;
+        let mut server = hw::Stream::new("VA-API", codec, (1920, 1080), color, true);
+        for key in [true, false, true, false] {
+            let own = encode(enc.as_mut(), 1920, 1080, key).unwrap().remove(0);
+            let sent = server.unit(own.data.clone(), own.pts_ms, key);
+            let sent = sent.unwrap().unwrap();
+            assert_eq!(sent.data, own.data, "{codec:?}");
+            assert_eq!(sent.keyframe, own.keyframe, "{codec:?}");
+            assert_eq!(sent.config, own.config, "{codec:?}");
+        }
+    }
+}
+
 fn find(frame: &[(i32, Vec<u8>)], kind: i32) -> Vec<Vec<u8>> {
     frame
         .iter()

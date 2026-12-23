@@ -26,7 +26,7 @@ const QUICK: Timing = Timing {
 };
 
 fn policy() -> &'static Policy {
-    Box::leak(Box::new(Policy::new(QUICK)))
+    Box::leak(Box::new(Policy::new(&super::KIND, QUICK)))
 }
 
 /// A shell `printf` of `r` as the helper would write it.
@@ -401,7 +401,7 @@ fn a_fatal_probe_status_ends_quick_sync_whatever_passed_before() {
 }
 
 /// One helper that won't exit counts once, however many paths end it: the give-up, then
-/// its encoder dropped.
+/// its encoder dropped, which doesn't wait for it again.
 #[test]
 fn a_stuck_helper_counts_once() {
     let p = policy();
@@ -411,7 +411,9 @@ fn a_stuck_helper_counts_once() {
     until(Duration::from_secs(4), || {
         p.off().is_some_and(|o| o.contains("did not exit"))
     });
+    let t = Instant::now();
     drop(held);
+    assert!(t.elapsed() < QUICK.grace, "{:?}", t.elapsed());
     drop(b);
     let off = p.off().expect("Quick Sync off");
     assert!(off.contains("; 1 helper(s) did not exit"), "{off}");
@@ -423,10 +425,10 @@ fn a_stuck_helper_counts_once() {
 fn no_helper_is_put_in_a_job_after_it_is_created() {
     let needle = concat!("Assign", "ProcessToJobObject");
     for (name, src) in [
-        ("proc.rs", include_str!("proc.rs")),
-        ("remote.rs", include_str!("remote.rs")),
+        ("proc.rs", include_str!("../remote/proc.rs")),
+        ("remote/mod.rs", include_str!("../remote/mod.rs")),
         ("probe.rs", include_str!("probe.rs")),
-        ("helper.rs", include_str!("helper.rs")),
+        ("helper.rs", include_str!("../remote/helper.rs")),
         ("mod.rs", include_str!("mod.rs")),
     ] {
         assert!(!src.contains(needle), "{name} calls {needle}");

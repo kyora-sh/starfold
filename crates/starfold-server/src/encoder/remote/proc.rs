@@ -2,14 +2,23 @@
 //! written without ever blocking, the shared section frames go through, and the means to
 //! kill it. On Windows the helper is created inside a job object that kills it when the
 //! server's handle closes, so it never outlives the server, and it inherits only its three
-//! standard handles. On Unix (the tests' fakes) it leads its own process group.
+//! standard handles. On Linux it leads its own process group, inherits its standard
+//! descriptors and the section's, and leaves by itself once the server's end of its stdin is
+//! gone ([`super::helper`]).
 
 use std::io::{Read, Write};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+const POLL: Duration = Duration::from_micros(200);
+
 /// A pipe end that never waits: `None` when nothing can be read or written right now.
 pub trait Ready: Send {
+    /// Lets a moment pass before the next read, returning before `until` if it can tell
+    /// that there is something to read.
+    fn wait(&self, _until: Instant) {
+        std::thread::sleep(POLL);
+    }
     /// Reads what is there: `Some(0)` at the end.
     fn read_ready(&mut self, buf: &mut [u8]) -> std::io::Result<Option<usize>>;
     /// Writes what fits: `None` when nothing does.
@@ -33,7 +42,7 @@ pub fn write_by(p: &mut dyn Ready, mut buf: &[u8], until: Instant) -> Result<(),
             Ok(Some(0)) => return Err(Unwritten::Closed("closed its stdin".into())),
             Ok(Some(n)) => buf = &buf[n..],
             Ok(None) if Instant::now() >= until => return Err(Unwritten::Late),
-            Ok(None) => std::thread::sleep(Duration::from_micros(200)),
+            Ok(None) => std::thread::sleep(POLL),
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
             Err(e) => return Err(Unwritten::Closed(format!("could not be written to ({e})"))),
         }
@@ -111,8 +120,10 @@ pub struct Pipes {
     pub rx: Box<dyn Ready>,
 }
 
+#[cfg(all(unix, test))]
+pub use unix::spawn;
 #[cfg(unix)]
-pub use unix::{spawn, Section};
+pub use unix::{spawn_helper, Mapped, Section};
 #[cfg(windows)]
 pub use win::{spawn_helper, Section};
 
@@ -124,7 +135,13 @@ struct Inner {
 
 #[cfg(unix)]
 impl Inner {
+    /// Kills the helper's process group, unless something else reaped the helper: its pid
+    /// may be another process's by then.
     fn kill(&mut self) {
+        use crate::encoder::isolate::{finished, lost};
+        if finished(&mut self.child).is_err_and(|e| lost(&e)) {
+            return;
+        }
         if let Ok(pid) = libc::pid_t::try_from(self.child.id()) {
             unsafe {
                 libc::kill(-pid, libc::SIGKILL);
@@ -140,8 +157,12 @@ impl Inner {
 #[cfg(unix)]
 mod unix {
     use super::*;
-    use std::os::fd::AsRawFd;
+    use std::os::fd::{AsRawFd, FromRawFd, RawFd};
+    use std::os::unix::process::CommandExt;
     use std::process::{Command, Stdio};
+
+    /// The longest one [`Ready::wait`] lasts, so that a give-up elsewhere is seen.
+    const LOOK: Duration = Duration::from_millis(20);
 
     fn nonblocking(fd: i32) -> std::io::Result<()> {
         let ok = unsafe {
@@ -157,7 +178,17 @@ mod unix {
 
     struct Fd<T>(T);
 
-    impl<T: Read + Write + Send> Ready for Fd<T> {
+    impl<T: Read + Write + Send + AsRawFd> Ready for Fd<T> {
+        fn wait(&self, until: Instant) {
+            let left = until.saturating_duration_since(Instant::now()).min(LOOK);
+            let mut p = libc::pollfd {
+                fd: self.0.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            unsafe { libc::poll(&mut p, 1, left.as_millis() as i32 + 1) };
+        }
+
         fn read_ready(&mut self, buf: &mut [u8]) -> std::io::Result<Option<usize>> {
             match self.0.read(buf) {
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
@@ -176,6 +207,18 @@ mod unix {
     /// Stdin only writes and stdout only reads; each side of [`Fd`] needs both traits.
     struct WriteOnly(std::process::ChildStdin);
     struct ReadOnly(std::process::ChildStdout);
+
+    impl AsRawFd for WriteOnly {
+        fn as_raw_fd(&self) -> RawFd {
+            self.0.as_raw_fd()
+        }
+    }
+
+    impl AsRawFd for ReadOnly {
+        fn as_raw_fd(&self) -> RawFd {
+            self.0.as_raw_fd()
+        }
+    }
 
     impl Read for WriteOnly {
         fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
@@ -211,7 +254,7 @@ mod unix {
 
     /// Starts `cmd` as a helper in a process group of its own.
     pub fn spawn(mut cmd: Command) -> Result<(Proc, Pipes), NotStarted> {
-        std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+        cmd.process_group(0);
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit());
@@ -245,9 +288,51 @@ mod unix {
         Ok((proc, pipes))
     }
 
-    /// Shared memory the frames go through. The tests' fakes don't map it, so it is
-    /// anonymous here; only Windows hands it to the helper.
+    /// Starts this executable as a helper for `backend` that keeps `section` open under the
+    /// number [`Section::share`] gives. The running file itself is executed, so a helper is
+    /// never another version's after an upgrade in place.
+    pub fn spawn_helper(
+        backend: crate::encoder::Backend,
+        section: &Section,
+    ) -> Result<(Proc, Pipes), NotStarted> {
+        let fd = section.file.as_raw_fd();
+        let mut cmd = Command::new("/proc/self/exe");
+        cmd.arg0("starfold")
+            .arg(super::super::HELPER_FLAG)
+            .arg(backend.name());
+        unsafe {
+            cmd.pre_exec(move || match libc::fcntl(fd, libc::F_SETFD, 0) {
+                0 => Ok(()),
+                _ => Err(std::io::Error::last_os_error()),
+            });
+        }
+        spawn(cmd)
+    }
+
+    fn map(fd: RawFd, len: usize, access: i32) -> Result<*mut u8, String> {
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len.max(1),
+                access,
+                libc::MAP_SHARED,
+                fd,
+                0,
+            )
+        };
+        if ptr == libc::MAP_FAILED {
+            return Err(format!(
+                "no {len}-byte frame section: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        Ok(ptr.cast())
+    }
+
+    /// Shared memory the frames go through: an unnamed file, closed in every child but the
+    /// helper, its size sealed so that no process can cut it under the server.
     pub struct Section {
+        file: std::fs::File,
         ptr: *mut u8,
         len: usize,
     }
@@ -256,34 +341,29 @@ mod unix {
 
     impl Section {
         pub fn new(len: usize) -> Result<Section, String> {
-            let ptr = unsafe {
-                libc::mmap(
-                    std::ptr::null_mut(),
-                    len.max(1),
-                    libc::PROT_READ | libc::PROT_WRITE,
-                    libc::MAP_SHARED | libc::MAP_ANONYMOUS,
-                    -1,
-                    0,
-                )
-            };
-            if ptr == libc::MAP_FAILED {
-                return Err(format!(
-                    "no {len}-byte frame section: {}",
-                    std::io::Error::last_os_error()
-                ));
+            let failed = |e: std::io::Error| format!("no {len}-byte frame section: {e}");
+            let flags = libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING;
+            let fd = unsafe { libc::memfd_create(c"starfold-frame".as_ptr(), flags) };
+            if fd < 0 {
+                return Err(failed(std::io::Error::last_os_error()));
             }
-            Ok(Section {
-                ptr: ptr.cast(),
-                len,
-            })
+            let file = unsafe { std::fs::File::from_raw_fd(fd) };
+            file.set_len(len.max(1) as u64).map_err(failed)?;
+            let seals = libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_SEAL;
+            if unsafe { libc::fcntl(fd, libc::F_ADD_SEALS, seals) } != 0 {
+                return Err(failed(std::io::Error::last_os_error()));
+            }
+            let ptr = map(fd, len, libc::PROT_READ | libc::PROT_WRITE)?;
+            Ok(Section { file, ptr, len })
         }
 
         pub fn slice(&mut self) -> &mut [u8] {
             unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) }
         }
 
+        /// The section's descriptor in a helper [`spawn_helper`] started with it.
         pub fn share(&self, _: &Proc) -> Result<u64, String> {
-            Ok(0)
+            Ok(self.file.as_raw_fd() as u64)
         }
     }
 
@@ -294,20 +374,61 @@ mod unix {
             }
         }
     }
+
+    /// The helper's side of the section, mapped read-only.
+    pub struct Mapped {
+        ptr: *const u8,
+        len: usize,
+    }
+
+    impl Mapped {
+        pub fn open(fd: u64, len: usize) -> Result<Mapped, String> {
+            let fd = RawFd::try_from(fd)
+                .ok()
+                .filter(|&fd| fd > 2)
+                .ok_or_else(|| format!("descriptor {fd} is no frame section"))?;
+            let file = unsafe { std::fs::File::from_raw_fd(fd) };
+            let size = file
+                .metadata()
+                .map_err(|e| format!("the frame section: {e}"))?
+                .len();
+            if size < len as u64 {
+                return Err(format!("a {size}-byte frame section, {len} bytes needed"));
+            }
+            let ptr = map(fd, len, libc::PROT_READ)?;
+            Ok(Mapped { ptr, len })
+        }
+
+        pub fn slice(&self) -> &[u8] {
+            unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+        }
+    }
+
+    impl Drop for Mapped {
+        fn drop(&mut self) {
+            unsafe {
+                libc::munmap(self.ptr.cast_mut().cast(), self.len.max(1));
+            }
+        }
+    }
 }
 
 /// `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`: the only handles the child inherits.
+#[cfg(any(windows, test))]
 pub const HANDLE_LIST: usize = 0x0002_0002;
 /// `PROC_THREAD_ATTRIBUTE_JOB_LIST`: the jobs the child is created in (Windows 10 1607 /
 /// Server 2016 and later).
+#[cfg(any(windows, test))]
 pub const JOB_LIST: usize = 0x0002_000D;
 /// What a helper needs of Windows, said where it isn't there.
+#[cfg(windows)]
 pub const NEEDS: &str = "needs Windows 10 1607 / Server 2016 or later";
 
 /// The attributes a helper is created with, as (attribute, value, size) for
 /// UpdateProcThreadAttribute: its three standard handles as the only ones it inherits, and
 /// its job, which it is a member of from creation on: there is no moment it exists outside
 /// it, and no separate step that could put it there or fail to.
+#[cfg(any(windows, test))]
 pub fn attributes<H>(inherit: &[H; 3], job: &[H; 1]) -> [(usize, *const H, usize); 2] {
     [
         (
@@ -607,7 +728,7 @@ mod win {
     /// Forwards the helper's stderr to the log, a line at a time and bounded.
     fn forward(stderr: std::fs::File, pid: u32) {
         let _ = std::thread::Builder::new()
-            .name("qsv-helper-log".into())
+            .name("encoder-helper-log".into())
             .spawn(move || {
                 use std::io::BufRead;
                 let lines = std::io::BufReader::new(stderr.take(1 << 20)).lines();

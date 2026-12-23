@@ -1,13 +1,14 @@
-//! Quick Sync from the server's side: every call into Intel's runtime happens in a helper
-//! process, one per encoder, and the server only talks to it ([`super::proto`]) and kills it.
-//! A call already inside the driver can't be stopped in the process that made it; a process
-//! can be ended.
+//! A hardware encoder in a helper process, from the server's side: every call into the
+//! driver happens in the helper, one per encoder, and the server only talks to it
+//! ([`proto`]) and kills it. A call already inside the driver can't be stopped in the process
+//! that made it, nor a crash there survived; a process can be ended. VA-API on Linux and
+//! Quick Sync on Windows run this way.
 //!
 //! - Every request has a deadline: opening 10 s, a frame or a rate change 2 s. The caller
 //!   waits for the reply until then, and a watchdog thread holds the server to it as well;
 //!   a reply read at or past its deadline is a miss, however long it waited to be read.
 //! - A missed deadline, or a helper reporting that the device hung, failed or was lost,
-//!   gives Quick Sync up for the process: every helper is signalled at once, then all are
+//!   gives that backend up for the process: every helper is signalled at once, then all are
 //!   reaped against one deadline, the reason is logged and returned (it shows in `/stats`),
 //!   streams fall back to software, and no helper starts again. A helper still there after
 //!   that is kept and counted in the reason.
@@ -17,15 +18,40 @@
 //! - One frame at a time, as the other hardware encoders: `encode` returns that frame's
 //!   picture, so nothing coded is left waiting in the pipe when capture goes idle.
 
-use super::proc::{end_all, write_by, NotStarted, Pipes, Proc, Section, Unwritten};
-use super::proto::{Decoder, Open, Rate, Reply, Request};
+pub mod helper;
+pub mod proc;
+pub mod proto;
+
 use crate::encoder::hw;
 use crate::encoder::{
-    AccessUnit, Codec, ColorInfo, EncodeError, EncodeOptions, EncoderConfig, FrameView, RateConfig,
-    VideoEncoder,
+    AccessUnit, Backend, Codec, ColorInfo, EncodeError, EncodeOptions, EncoderConfig, FrameView,
+    RateConfig, VideoEncoder,
 };
+use proc::{end_all, write_by, NotStarted, Pipes, Proc, Section, Unwritten};
+use proto::{Decoder, Open, Rate, Reply, Request};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+/// The hidden flag that makes this executable an encoder helper; the backend's name follows.
+pub const HELPER_FLAG: &str = "--encoder-helper";
+
+/// Which encoder helpers run, and what the server says and checks of it.
+pub struct Kind {
+    pub backend: Backend,
+    /// Its name in prose.
+    pub name: &'static str,
+    pub codecs: &'static [Codec],
+}
+
+/// The device a session opens on.
+pub enum Device<'a> {
+    /// A DXGI adapter.
+    #[cfg(any(windows, test))]
+    Luid(u64),
+    /// A render node's path.
+    #[cfg_attr(windows, allow(dead_code))]
+    Node(&'a str),
+}
 
 /// How long a helper may take.
 #[derive(Clone, Copy, Debug)]
@@ -44,7 +70,6 @@ pub const TIMING: Timing = Timing {
 
 /// How often the watchdog looks.
 const WATCH: Duration = Duration::from_millis(20);
-const POLL: Duration = Duration::from_micros(200);
 /// How long a closed helper may take to leave on its own before it is killed.
 const CLOSE: Duration = Duration::from_millis(200);
 
@@ -77,9 +102,9 @@ pub enum Then {
 /// Starts the thread that enforces `policy`'s deadlines.
 pub type StartWatchdog = fn(&'static Policy) -> std::io::Result<()>;
 
-/// Quick Sync's state in this process: whether it is given up, its helpers, their
-/// deadlines.
+/// A backend's state in this process: whether it is given up, its helpers, their deadlines.
 pub struct Policy {
+    kind: &'static Kind,
     state: Mutex<State>,
     timing: Timing,
     start_watchdog: StartWatchdog,
@@ -87,18 +112,23 @@ pub struct Policy {
 
 fn watchdog_thread(p: &'static Policy) -> std::io::Result<()> {
     std::thread::Builder::new()
-        .name("qsv-watchdog".into())
+        .name(format!("{}-watchdog", p.kind.backend.name()))
         .spawn(move || p.watch())
         .map(|_| ())
 }
 
 impl Policy {
-    pub const fn new(timing: Timing) -> Policy {
-        Policy::with_watchdog(timing, watchdog_thread)
+    pub const fn new(kind: &'static Kind, timing: Timing) -> Policy {
+        Policy::with_watchdog(kind, timing, watchdog_thread)
     }
 
-    pub const fn with_watchdog(timing: Timing, start_watchdog: StartWatchdog) -> Policy {
+    pub const fn with_watchdog(
+        kind: &'static Kind,
+        timing: Timing,
+        start_watchdog: StartWatchdog,
+    ) -> Policy {
         Policy {
+            kind,
             state: Mutex::new(State {
                 off: None,
                 deaths: 0,
@@ -117,7 +147,7 @@ impl Policy {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Why Quick Sync is off in this process, if it is, with the helpers that did not exit.
+    /// Why the backend is off in this process, if it is, with the helpers that did not exit.
     pub fn off(&self) -> Option<String> {
         let mut s = self.lock();
         s.stuck.retain(|p| !p.exited());
@@ -134,16 +164,17 @@ impl Policy {
         self.lock().spawned
     }
 
-    /// Turns Quick Sync off for good: every missed deadline and every stopped device, from
-    /// any helper or the probe, ends here. Under the lock it only marks Quick Sync off and
+    /// Turns the backend off for good: every missed deadline and every stopped device, from
+    /// any helper or the probe, ends here. Under the lock it only marks the backend off and
     /// signals every helper, and `also` if it isn't one of them; they are reaped against one
     /// deadline after it, and only then is anything logged. The first reason stays.
     pub fn give_up(&self, why: &str, also: Option<&Arc<Proc>>) {
+        let (id, name) = (self.kind.backend.name(), self.kind.name);
         let (live, first) = {
             let mut s = self.lock();
             let first = s.off.is_none();
             if first {
-                s.off = Some(format!("qsv given up: {why}"));
+                s.off = Some(format!("{id} given up: {why}"));
             }
             let mut live: Vec<Arc<Proc>> = std::mem::take(&mut s.live)
                 .into_iter()
@@ -161,19 +192,20 @@ impl Policy {
         let stuck = left.len();
         self.keep(left);
         if first {
-            log::error!("qsv given up: {why}; Quick Sync is off until starfold restarts");
+            log::error!("{id} given up: {why}; {name} is off until starfold restarts");
         }
         if stuck > 0 {
-            log::error!("{stuck} Quick Sync helper(s) did not exit after being killed");
+            log::error!("{stuck} {name} helper(s) did not exit after being killed");
         }
     }
 
-    /// `p` missed its deadline for `what`: Quick Sync is given up, `p` with every helper.
+    /// `p` missed its deadline for `what`: the backend is given up, `p` with every helper.
     pub fn missed(&self, p: &Arc<Proc>, what: &str) {
         let why = format!("helper {} missed its deadline ({what})", p.id());
         self.give_up(&why, Some(p));
     }
 
+    #[cfg(any(windows, test))]
     pub fn timing(&self) -> Timing {
         self.timing
     }
@@ -192,7 +224,7 @@ impl Policy {
         }
     }
 
-    /// Kills one helper and reaps it within the grace; one that stays turns Quick Sync off.
+    /// Kills one helper and reaps it within the grace; one that stays turns the backend off.
     pub fn end(&self, p: &Arc<Proc>) {
         let left = end_all(std::slice::from_ref(p), self.timing.grace);
         if !left.is_empty() {
@@ -204,7 +236,7 @@ impl Policy {
         }
     }
 
-    /// A helper died on its own or broke the protocol; the second time, Quick Sync is off.
+    /// A helper died on its own or broke the protocol; the second time, the backend is off.
     fn died(&self, why: &str) {
         let deaths = {
             let mut s = self.lock();
@@ -214,7 +246,10 @@ impl Policy {
         if deaths >= 2 {
             self.give_up(&format!("a second helper failed ({why})"), None);
         } else {
-            log::warn!("a Quick Sync helper failed: {why}; one more may start");
+            log::warn!(
+                "a {} helper failed: {why}; one more may start",
+                self.kind.name
+            );
         }
     }
 
@@ -232,7 +267,8 @@ impl Policy {
                 drop(s);
                 self.end(&proc);
                 return Err(format!(
-                    "the Quick Sync watchdog didn't start ({e}), so no helper runs"
+                    "the {} watchdog didn't start ({e}), so no helper runs",
+                    self.kind.name
                 ));
             }
             s.watchdog = true;
@@ -249,9 +285,9 @@ impl Policy {
 
     /// The one way a helper's entry changes once it is registered (a give-up takes them all).
     /// Under the lock the clock is read first: an entry at or past its deadline is a miss,
-    /// however the helper's work ended or how long that took to be seen, so Quick Sync is
+    /// however the helper's work ended or how long that took to be seen, so the backend is
     /// given up with that helper and `then` is not applied. Whether `then` was applied;
-    /// false too if Quick Sync is off or `id` is no longer listed.
+    /// false too if the backend is off or `id` is no longer listed.
     pub(super) fn settle(&self, id: u64, then: Then) -> bool {
         let (proc, what) = {
             let mut s = self.lock();
@@ -283,8 +319,8 @@ impl Policy {
         }
     }
 
-    /// One look of the watchdog: a helper past its deadline gives Quick Sync up. Whether
-    /// Quick Sync is off.
+    /// One look of the watchdog: a helper past its deadline gives the backend up. Whether
+    /// the backend is off.
     pub(super) fn look(&self) -> bool {
         let late = {
             let s = self.lock();
@@ -302,9 +338,6 @@ impl Policy {
         self.lock().off.is_some()
     }
 }
-
-/// This process's Quick Sync.
-pub static POLICY: Policy = Policy::new(TIMING);
 
 /// An I420 picture laid out as the helper reads it from the section: Y, then U, then V,
 /// each at its own width.
@@ -327,7 +360,7 @@ fn copy_planes(f: &FrameView<'_>, dst: &mut [u8]) {
     }
 }
 
-/// A Quick Sync encoder in a helper process.
+/// An encoder in a helper process.
 pub struct Remote {
     policy: &'static Policy,
     id: u64,
@@ -340,8 +373,8 @@ pub struct Remote {
     stream: hw::Stream,
     /// Why this helper is no longer used.
     gone: Option<String>,
-    /// The implementation the helper opened, and whether it runs LowPower, as its session
-    /// read it back (None: the runtime didn't say).
+    /// What the helper opened (Quick Sync's implementation, VA-API's node and driver), and
+    /// whether it runs LowPower (None: the runtime didn't say).
     pub name: String,
     pub low_power: Option<bool>,
     /// Whether the helper's session holds its cap, as it said when it opened; false once a
@@ -365,27 +398,40 @@ fn rate_of(r: &RateConfig) -> Rate {
 }
 
 impl Remote {
-    /// Starts a helper with `spawn` and opens a session for `cfg` on adapter `luid`, unless
-    /// Quick Sync is off in `policy`: then nothing starts.
+    /// [`Remote::start`] on adapter `luid`, for a helper that is handed the section later.
+    #[cfg(any(windows, test))]
     pub fn open(
         policy: &'static Policy,
         spawn: impl FnOnce() -> Result<(Proc, Pipes), NotStarted>,
         cfg: &EncoderConfig,
         luid: u64,
     ) -> Result<Remote, EncodeError> {
+        Remote::start(policy, |_| spawn(), cfg, Device::Luid(luid))
+    }
+
+    /// Starts a helper with `spawn`, given the section its frames go through, and opens a
+    /// session for `cfg` on `device`, unless the backend is off in `policy`: then nothing
+    /// starts.
+    pub fn start(
+        policy: &'static Policy,
+        spawn: impl FnOnce(&Section) -> Result<(Proc, Pipes), NotStarted>,
+        cfg: &EncoderConfig,
+        device: Device<'_>,
+    ) -> Result<Remote, EncodeError> {
+        let kind = policy.kind;
         if let Some(off) = policy.off() {
             return Err(EncodeError(off));
         }
-        if !matches!(cfg.codec, Codec::H264 | Codec::Hevc) {
+        if !kind.codecs.contains(&cfg.codec) {
             return Err(EncodeError(format!(
-                "Quick Sync here encodes H.264 and HEVC, not {:?}",
-                cfg.codec
+                "{} here encodes {:?}, not {:?}",
+                kind.name, kind.codecs, cfg.codec
             )));
         }
         let slot = slot_size(cfg.width, cfg.height);
         let section = Section::new(slot).map_err(EncodeError)?;
         policy.lock().spawned += 1;
-        let (proc, pipes) = match spawn() {
+        let (proc, pipes) = match spawn(&section) {
             Ok(p) => p,
             Err(n) => {
                 if !n.left.is_empty() {
@@ -414,7 +460,7 @@ impl Remote {
             size: (cfg.width, cfg.height),
             rate,
             stream: hw::Stream::new(
-                "Quick Sync",
+                kind.name,
                 cfg.codec,
                 (cfg.width, cfg.height),
                 ColorInfo::SRGB_BT601_LIMITED,
@@ -430,6 +476,11 @@ impl Remote {
             opened: String::new(),
         };
         let shared = r.section.share(&r.proc).map_err(EncodeError)?;
+        let (luid, node) = match device {
+            #[cfg(any(windows, test))]
+            Device::Luid(l) => (l, String::new()),
+            Device::Node(n) => (0, n.to_string()),
+        };
         let open = Request::Open(Open {
             codec: cfg.codec,
             width: cfg.width,
@@ -440,6 +491,7 @@ impl Remote {
             slots: 1,
             section: shared,
             luid,
+            node,
         });
         match r.request(&open, "opening", policy.timing.open)? {
             Reply::Opened {
@@ -447,10 +499,10 @@ impl Remote {
                 holds_cap,
                 name,
             } => {
-                let codec = if cfg.codec == Codec::Hevc {
-                    "HEVC"
-                } else {
-                    "H.264"
+                let codec = match cfg.codec {
+                    Codec::Hevc => "HEVC",
+                    Codec::Av1 => "AV1",
+                    _ => "H.264",
                 };
                 let mode = match low_power {
                     Some(true) => "on",
@@ -458,7 +510,8 @@ impl Remote {
                     None => "unknown",
                 };
                 let line = format!(
-                    "qsv helper {}: opened {name} for {codec}, LowPower {mode}",
+                    "{} helper {}: opened {name} for {codec}, LowPower {mode}",
+                    kind.backend.name(),
                     r.proc.id()
                 );
                 log::info!("{line}");
@@ -486,13 +539,13 @@ impl Remote {
         self.proc.id()
     }
 
-    /// The error once this helper or Quick Sync is done.
+    /// The error once this helper or the backend is done.
     fn stopped(&mut self) -> EncodeError {
         let why = self
             .policy
             .off()
             .or_else(|| self.gone.clone())
-            .unwrap_or_else(|| "the Quick Sync helper is gone".into());
+            .unwrap_or_else(|| format!("the {} helper is gone", self.policy.kind.name));
         self.gone.get_or_insert(why.clone());
         EncodeError(why)
     }
@@ -504,7 +557,7 @@ impl Remote {
         Ok(())
     }
 
-    /// The helper reported an error: the device stopping gives Quick Sync up.
+    /// The helper reported an error: the device stopping gives the backend up.
     fn refused(&mut self, stopped: bool, reason: String) -> EncodeError {
         if stopped {
             self.policy.give_up(&reason, Some(&self.proc));
@@ -536,7 +589,7 @@ impl Remote {
         }
     }
 
-    /// Sends `req` and waits for its reply, `deadline` at most: past it, Quick Sync is
+    /// Sends `req` and waits for its reply, `deadline` at most: past it, the backend is
     /// given up, even if the reply is there by the time it is read.
     fn request(
         &mut self,
@@ -593,7 +646,7 @@ impl Remote {
                 }
                 Ok(Some(n)) => self.dec.push(&chunk[..n]),
                 Ok(None) if Instant::now() >= until => return Ok(None),
-                Ok(None) => std::thread::sleep(POLL),
+                Ok(None) => self.pipes.rx.wait(until),
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
                 Err(e) => return Err(self.broke(&format!("could not be read ({e})"))),
             }
@@ -674,17 +727,20 @@ impl VideoEncoder for Remote {
 
 impl Drop for Remote {
     /// Closes the helper's stdin, gives it a moment to leave, then ends it either way. One
-    /// found dead before that died on its own: it counts.
+    /// found dead before that died on its own: it counts. One that was ended already gets
+    /// no second grace: it may be stuck in the kernel.
     fn drop(&mut self) {
-        self.policy.settle(self.id, Then::Forget);
-        let died = self.gone.is_none() && self.policy.off().is_none() && self.proc.exited();
+        let ours = self.policy.settle(self.id, Then::Forget);
+        let died = ours && self.gone.is_none() && self.proc.exited();
         let pipes = std::mem::replace(&mut self.pipes, closed());
         drop(pipes);
         let end = Instant::now() + CLOSE;
         while Instant::now() < end && !self.proc.exited() {
             std::thread::sleep(Duration::from_millis(5));
         }
-        self.policy.end(&self.proc);
+        if ours {
+            self.policy.end(&self.proc);
+        }
         if died {
             self.policy
                 .died(&format!("helper {} exited while idle", self.proc.id()));
@@ -695,7 +751,7 @@ impl Drop for Remote {
 /// Pipes that are already closed, standing in for a helper's after its own are dropped.
 fn closed() -> Pipes {
     struct Closed;
-    impl super::proc::Ready for Closed {
+    impl proc::Ready for Closed {
         fn read_ready(&mut self, _: &mut [u8]) -> std::io::Result<Option<usize>> {
             Ok(Some(0))
         }

@@ -30,6 +30,7 @@ fn open(codec: Codec, w: u32, h: u32) -> Open {
         slots: 2,
         section: 7,
         luid: 0x1234,
+        node: String::new(),
     }
 }
 
@@ -48,6 +49,11 @@ fn bodies(bytes: &[u8]) -> Vec<Vec<u8>> {
 fn requests_and_replies_round_trip() {
     let reqs = [
         Request::Open(open(Codec::Hevc, 1920, 1080)),
+        Request::Open(Open {
+            luid: 0,
+            node: "/dev/dri/renderD129".into(),
+            ..open(Codec::Av1, 1280, 720)
+        }),
         Request::Frame {
             slot: 1,
             pts: -5,
@@ -152,9 +158,9 @@ impl Frames for Pictures {
 
 fn session_on(
     fake: Fake,
-) -> impl FnOnce(&EncoderConfig, u64) -> Result<(Session, String), EncodeError> {
-    move |cfg, luid| {
-        assert_eq!(luid, 0x1234);
+) -> impl FnOnce(&EncoderConfig, &Open) -> Result<(Session, String), EncodeError> {
+    move |cfg, o| {
+        assert_eq!(o.luid, 0x1234);
         Ok((Session::new(Box::new(fake), cfg)?, "fake-gen".into()))
     }
 }
@@ -509,7 +515,7 @@ mod remote {
     };
 
     fn policy(t: Timing) -> &'static Policy {
-        Box::leak(Box::new(Policy::new(t)))
+        Box::leak(Box::new(Policy::new(&super::super::KIND, t)))
     }
 
     /// A shell `printf` of `r` as the helper would write it.
@@ -832,7 +838,11 @@ mod remote {
 
     #[test]
     fn a_watchdog_that_does_not_start_lets_no_helper_run() {
-        let p: &'static Policy = Box::leak(Box::new(Policy::with_watchdog(QUICK, no_threads)));
+        let p: &'static Policy = Box::leak(Box::new(Policy::with_watchdog(
+            &super::super::KIND,
+            QUICK,
+            no_threads,
+        )));
         for _ in 0..2 {
             let pid = Arc::new(AtomicU32::new(0));
             let seen = pid.clone();
@@ -967,7 +977,11 @@ mod remote {
     #[test]
     fn a_probe_helper_that_hangs_is_killed_at_its_deadline() {
         let verified: &'static Verified = Box::leak(Box::default());
-        let p: &'static Policy = Box::leak(Box::new(Policy::with_watchdog(QUICK, |_| Ok(()))));
+        let p: &'static Policy = Box::leak(Box::new(Policy::with_watchdog(
+            &super::super::KIND,
+            QUICK,
+            |_| Ok(()),
+        )));
         let started = Arc::new(AtomicBool::new(false));
         let t = Instant::now();
         let found = prober(p, verified, true, "sleep 30".into(), started).probe();
@@ -983,7 +997,11 @@ mod remote {
 
     #[test]
     fn the_watchdog_alone_gives_up_on_an_overdue_helper() {
-        let p: &'static Policy = Box::leak(Box::new(Policy::with_watchdog(QUICK, |_| Ok(()))));
+        let p: &'static Policy = Box::leak(Box::new(Policy::with_watchdog(
+            &super::super::KIND,
+            QUICK,
+            |_| Ok(()),
+        )));
         let other = start(p, format!("{}; sleep 30", opened()));
         let enc = start(p, format!("{}; sleep 30", opened()));
         let (pid, other_pid) = (enc.pid(), other.pid());

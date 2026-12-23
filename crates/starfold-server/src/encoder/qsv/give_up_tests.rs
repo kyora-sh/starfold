@@ -29,7 +29,7 @@ const T: Timing = Timing {
 const HANG: &str = "Quick Sync stopped: MFXVideoCORE_SyncOperation failed: MFX_ERR_GPU_HANG (-21)";
 
 fn policy() -> &'static Policy {
-    Box::leak(Box::new(Policy::new(T)))
+    Box::leak(Box::new(Policy::new(&super::KIND, T)))
 }
 
 fn held_back(_: &'static Policy) -> std::io::Result<()> {
@@ -38,7 +38,7 @@ fn held_back(_: &'static Policy) -> std::io::Result<()> {
 
 /// A policy whose watchdog never runs: only the caller holds the deadline.
 fn unwatched(t: Timing) -> &'static Policy {
-    Box::leak(Box::new(Policy::with_watchdog(t, held_back)))
+    Box::leak(Box::new(Policy::with_watchdog(&super::KIND, t, held_back)))
 }
 
 fn says(r: &Reply) -> String {

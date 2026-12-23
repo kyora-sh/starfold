@@ -7,14 +7,13 @@
 //! Windows only. `--encoder auto` never picks it, only `--encoder qsv` does.
 //!
 //! The runtime is only ever loaded and called in another process: the probe's child, and
-//! for streaming one helper per encoder ([`remote`], [`helper`]), which the server kills
-//! when it stops answering.
+//! for streaming one helper per encoder ([`remote`]), which the server kills when it stops
+//! answering.
 
 mod driver;
 mod ffi;
 #[cfg(all(test, unix))]
 mod give_up_tests;
-mod helper;
 #[cfg(test)]
 mod helper_tests;
 #[cfg(windows)]
@@ -22,13 +21,10 @@ mod locate;
 #[cfg(test)]
 mod low_power_tests;
 mod probe;
-mod proc;
-mod proto;
 #[cfg(all(test, unix))]
 mod r1_tests;
 #[cfg(test)]
 mod rate_reset_tests;
-mod remote;
 mod session;
 #[cfg(test)]
 mod tests;
@@ -37,24 +33,53 @@ use super::caps::{
     Acceleration, Chroma, EncoderCapability, EncoderLimits, PixelFormat, ProbeStatus,
     ProfileCapability,
 };
-use super::{Backend, Codec};
+use super::remote::{self, proc, Kind, Policy, TIMING};
 #[cfg(test)]
-use super::{EncodeError, EncoderConfig, VideoEncoder};
+use super::remote::{helper, proto};
+use super::{Backend, Codec, EncodeError};
+#[cfg(test)]
+use super::{EncoderConfig, VideoEncoder};
 
-/// The hidden flag that makes this executable a Quick Sync helper.
-pub const HELPER_FLAG: &str = "--encoder-helper";
+#[cfg(windows)]
+pub use windows_impl::{helper_main, open, provider};
 
-#[cfg(windows)]
-pub use helper::main as helper_main;
-#[cfg(windows)]
-pub use windows_impl::{open, provider};
-#[cfg(windows)]
-use windows_impl::{open_session, probe_here};
+/// Quick Sync as its helpers run it.
+pub static KIND: Kind = Kind {
+    backend: Backend::Qsv,
+    name: "Quick Sync",
+    codecs: &[Codec::H264, Codec::Hevc],
+};
+
+/// This process's Quick Sync.
+pub static POLICY: Policy = Policy::new(&KIND, TIMING);
 
 /// Why Quick Sync is off in this process, as it stands now.
 #[cfg(windows)]
 pub fn off() -> Option<String> {
-    remote::POLICY.off()
+    POLICY.off()
+}
+
+impl remote::helper::Served for session::Session {
+    const BACKEND: Backend = Backend::Qsv;
+
+    fn low_power(&self) -> Option<bool> {
+        self.low_power_read
+    }
+
+    fn note(&self) -> Option<String> {
+        let why = self.low_power_why.as_ref()?;
+        Some(format!(
+            "LowPower asked: the runtime refused the full encoder ({why})"
+        ))
+    }
+
+    fn stopped(&self) -> bool {
+        session::Session::stopped(self).is_some()
+    }
+
+    fn stops(e: &EncodeError) -> bool {
+        e.0.starts_with(driver::STOPPED)
+    }
 }
 
 /// More than any runtime lists; bounds what is read from its descriptions.
@@ -312,10 +337,10 @@ mod windows_impl {
     use super::super::{isolate, Backend, EncodeError, EncoderConfig, VideoEncoder};
     use super::driver::{MfxRuntime, STOPPED};
     use super::probe::{self, VERIFIED};
-    use super::remote::{Remote, POLICY};
+    use super::remote::{helper, Remote, HELPER_FLAG};
     use super::session::Session;
     use super::{caps, ffi, locate, pick, proc, read_impl, runtime_path, Adapter, ImplInfo};
-    use super::{probe_config, PROBE_UNCAPPED, SAMPLE_SIDE};
+    use super::{probe_config, POLICY, PROBE_UNCAPPED, SAMPLE_SIDE};
     use std::time::Duration;
     /// More implementations than one runtime has.
     const MAX_IMPLS: u32 = 16;
@@ -501,6 +526,24 @@ mod windows_impl {
         let drv =
             MfxRuntime::open(rt, imp.acceleration, imp.vendor_impl_id).map_err(EncodeError)?;
         Ok((Session::new(Box::new(drv), cfg)?, imp.name))
+    }
+
+    /// The helper's side, given what follows `qsv`: serves the server on stdin and stdout.
+    /// With `--probe`, runs the Quick Sync probe here instead and prints its report, as a
+    /// probe child does: at constant bitrate, or at constant QP with [`PROBE_UNCAPPED`]
+    /// after it.
+    pub fn helper_main(args: &[String]) -> i32 {
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let probe = |capped| isolate::report_main(Backend::Qsv, || probe_here(capped));
+        match args[..] {
+            [] => helper::serve_here(|cfg, o| open_session(cfg, o.luid)),
+            ["--probe"] => probe(true),
+            ["--probe", PROBE_UNCAPPED] => probe(false),
+            _ => {
+                eprintln!("{HELPER_FLAG} qsv takes [--probe [{PROBE_UNCAPPED}]]");
+                helper::BAD_REQUEST
+            }
+        }
     }
 
     /// Opens a Quick Sync encoder for `cfg` in a helper process, on the adapter the probe
