@@ -5,7 +5,7 @@ description: Which encoder starfold picks, the two builds, hardware encoders and
 
 ## What `auto` picks
 
-`--encoder auto` (the default) takes each codec from its hardware encoder where there is one that isn't experimental, such as VideoToolbox on a Mac. The **base stream** (the one recordings and protocol 1 viewers get, and the fallback) comes from hardware H.264 if found, else from x264 if the binary includes it, else from libaom as AV1. The server and the browser negotiate HEVC or AV1 where both have them.
+`--encoder auto` (the default) takes each codec from its hardware encoder where there is one that isn't experimental, such as VideoToolbox on a Mac. The **base stream** (the one recordings and protocol 1 viewers get, and the fallback) comes from hardware H.264 if found, else from x264 if the binary includes it, else from libaom as AV1. Each viewer gets the best stream its browser decodes: on a Mac HEVC or H.264 from VideoToolbox; elsewhere AV1 from libaom, or in the x264 build H.264 from x264 where the browser can't decode AV1 itself.
 
 | Build                                                       | Base stream without hardware H.264                                  | Licence          |
 | ----------------------------------------------------------- | ------------------------------------------------------------------- | ---------------- |
@@ -13,6 +13,15 @@ description: Which encoder starfold picks, the two builds, hardware encoders and
 | x264 (`--features x264`, or the `starfold-x264-*` archives) | H.264 from x264; browsers that decode AV1 still get AV1 from libaom | GPL-3.0-or-later |
 
 `starfold --version` names the software encoders a binary includes.
+
+## How the codec is chosen
+
+The server tells each viewer the exact streams its encoders can make at this screen's size, best first: hardware before software, then AV1, HEVC, H.264. The page tries each on its decoder (`VideoDecoder.isConfigSupported`) and answers with the ones that work; the server gives it the first of those that it encodes, within the limit below.
+
+- AV1 that WebCodecs can't decode is decoded with dav1d, compiled to WebAssembly, on the viewer's CPU. That is the last resort, after every codec WebCodecs takes.
+- At most two encodes run at once: the base stream and one better one. A viewer whose first choice would need a third gets the best of the two it can decode.
+- A stream that fails in a viewer's decoder isn't offered to that viewer again; it gets its next choice.
+- The choice is made again when the server's offers change, such as after a resize or when a hardware encoder fails over to software.
 
 ## Protocol 1 viewers
 
@@ -28,7 +37,19 @@ The VA-API (Linux), NVENC (Linux, Windows), Media Foundation (Windows) and Intel
 starfold --experimental-hw-probes --encoder vaapi
 ```
 
-On Linux the stream is encoded on the CPU by default.
+On Linux and Windows the stream is encoded on the CPU by default: AV1 with libaom, and in a build with x264 the base stream is H.264 with x264 while browsers that decode AV1 get AV1 with libaom.
+
+| Encoder          | `--encoder`       | Platform                                 | Codecs           | Picked by `auto` |
+| ---------------- | ----------------- | ---------------------------------------- | ---------------- | ---------------- |
+| VideoToolbox     | `videotoolbox`    | macOS                                    | H.264, HEVC      | yes              |
+| VA-API           | `vaapi`           | Linux                                    | H.264, HEVC, AV1 | no, experimental |
+| NVENC            | `nvenc`           | Linux, Windows                           | H.264, HEVC, AV1 | no, experimental |
+| Media Foundation | `mediafoundation` | Windows                                  | H.264, HEVC, AV1 | no, experimental |
+| Intel Quick Sync | `qsv`             | Windows x86_64                           | H.264, HEVC      | no, experimental |
+| libaom           | `libaom`          | all, in every build                      | AV1              | yes              |
+| x264             | `x264`            | all (x86_64, aarch64), in the x264 build | H.264            | yes              |
+
+Which codecs a hardware encoder really has depends on the machine: the probe asks it.
 
 ## Quality and bitrate
 
@@ -39,8 +60,13 @@ On Linux the stream is encoded on the CPU by default.
 
 ## Threads
 
-Unless `--encoder-threads` is given, libaom picks its own thread count from the picture size and the host's CPUs: 4 for a picture up to 1080p, 8 above it, at most the CPUs but never under 2 per encoder. Other software encoders take cores/4 threads, from 1 to 4, and x264 at least 2 from 4 cores up.
-
-4K at 30 fps with libaom needs 8 or more CPUs. On fewer, the server sends fewer frames: it never queues captures behind a slow encode, skips the rest and carries what changed in them into the next frame.
+Unless `--encoder-threads` is given, libaom picks its own thread count from the picture size and
+the host's CPUs: 4 for a picture up to 1080p, 8 above it (1440p, 4K), at most the CPUs, but never
+under 2 per encoder (so 2 on a 1-CPU host); two libaom encoders running at once share the CPUs,
+each with at least 2, so together they can take more threads than there are CPUs.
+4K at 30 fps with libaom needs 8 or more CPUs. On fewer, the server sends fewer frames: it never
+queues captures behind a slow encode (one running, at most one waiting), skips the rest and
+carries what changed in them into the next frame. Other software encoders take `ncpu/4` threads,
+from 1 to 4, and x264 at least 2 from 4 CPUs up.
 
 `--adaptive-threads` encodes on one thread and fans out only under sustained heavy motion.

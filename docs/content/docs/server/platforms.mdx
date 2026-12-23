@@ -22,13 +22,38 @@ sudo apt install libyuv0 libopus0 libpulse0
 DISPLAY=:1 starfold
 ```
 
-starfold captures with MIT-SHM GetImage into a shared-memory segment of its own, which the X server has to attach. It can't over TCP (`DISPLAY=host:N`; use `DISPLAY=:N`), from another IPC namespace, or as another user: starfold then stops at start and names these causes.
+starfold captures with MIT-SHM GetImage into a 0600 shared-memory segment of its own, which the X server has to attach. It can't over TCP (`DISPLAY=host:N`; use `DISPLAY=:N`), from another IPC namespace, or as another user: starfold then stops at start and names these causes. After the attach it checks that the server writes into its segment, not into another one with the same id on the server's side.
 
-The repository's `xvfb.nix` builds a patched Xvfb for pixel-precise scroll input; stock Xvfb scrolls by wheel notches.
+On Linux, starfold connects to a local X display only through its socket file
+`/tmp/.X11-unix/X<N>`, not the abstract socket. An X server that can't create that file (in a
+`/tmp/.X11-unix` it may not write to, as in some containers) listens on the abstract socket only,
+and starfold can't connect: make `/tmp/.X11-unix` a directory with mode 1777 before starting the X
+server (`sudo mkdir -p -m 1777 /tmp/.X11-unix && sudo chmod 1777 /tmp/.X11-unix`).
+
+The repository's `xvfb.nix` builds a patched Xvfb for pixel-precise scroll input (`nix-build -E 'with import <nixpkgs> {}; callPackage ./xvfb.nix {}'`); stock Xvfb scrolls by wheel notches.
 
 ### Reading Xvfb's framebuffer in place
 
-With `STARFOLD_DIRECT_FB=1` in its environment and Xvfb started with `-shmem`, starfold reads the screen in place from Xvfb's framebuffer instead of with GetImage. On one VM (4 vCPUs, a 1920x1080 full-screen animation at 60 fps) that saved about 1 ms per frame and about a tenth of a core. `STARFOLD_NO_DIRECT_FB` turns it off and wins. starfold reads a segment only if it can tie it to the X server it is connected to; otherwise it uses GetImage and logs why once.
+With `STARFOLD_DIRECT_FB=1` in its environment and Xvfb started with `-shmem`, starfold reads the screen in place from Xvfb's framebuffer instead of with GetImage. On one VM (4 vCPUs, a 1920x1080 full-screen animation at 60 fps) that saved about 1 ms per frame and about a tenth of a core; both paths kept 60 fps. `STARFOLD_NO_DIRECT_FB` turns it off and wins over `STARFOLD_DIRECT_FB=1`. A segment is
+read only if all of these hold, else starfold uses GetImage and logs why once:
+
+- the X connection is a local socket whose peer credentials give the X server's pid, and
+  `/proc/self` is this process;
+- after starfold attaches the segment, it was created by that pid, has the size listed, and that
+  pid maps it now (the same device and inode in `/proc/<pid>/maps` as starfold's own mapping);
+- its XWD header names the screen being served (Xvfb writes `Xvfb <host>:<display>.<screen>`) and
+  the image fits in the segment;
+- a strip of its pixels matches what the X server returns for that screen.
+
+Its known limits:
+
+- A stale segment whose creator's pid number the live X server now holds passes if that server
+  maps it (a client can make it attach one through MIT-SHM).
+- The X server's maps are read before starfold attaches the segment.
+- `/proc` is checked by pid number: an ancestor pid namespace's `/proc` in which this process has
+  the same number passes.
+- Whatever answers on the X connection (a relay, a process holding the socket's name) is trusted,
+  as on every capture path.
 
 <Callout type="warn">
 	Xvfb creates its `-shmem` segments with mode 0777: every local user can read
@@ -40,31 +65,44 @@ Linux-only flags: `--microphone-fifo`, `--round-corners`, `--round-windows`, `--
 
 ## macOS
 
-starfold streams the Mac's own screen with ScreenCaptureKit, takes input with CGEvent, and carries the clipboard and system audio. macOS asks starfold (or the terminal that starts it) for the Screen Recording and Accessibility permissions. An archive's binary is not notarized, so clear its download quarantine first:
+starfold streams the Mac's own screen with ScreenCaptureKit, which is why it listens on `127.0.0.1` unless `--addr` says otherwise, takes input with CGEvent, and carries the clipboard and system audio. macOS asks starfold (or the terminal that starts it) for the Screen Recording and Accessibility permissions. An archive's binary is not notarized, so clear its download quarantine first:
 
 ```sh
 xattr -d com.apple.quarantine starfold
 ./starfold --port=6901
 ```
 
+If the display is asleep at startup, starfold tries to wake it for up to 30 seconds.
+Connecting a viewer or sending input also wakes the display. A locked Mac stays locked.
+If the display falls asleep during capture, starfold may exit. Run it under `launchd` with
+`KeepAlive` to restart it automatically and wake the display again.
+
 For the microphone, install a loopback device (`brew install blackhole-2ch`) and pick it as the input in the apps that should hear you.
 
-| macOS flag             | Default                     |                                                                     |
-| ---------------------- | --------------------------- | ------------------------------------------------------------------- |
-| `--display`            | main display                | an index (0 is the main display) or a display ID; logged at startup |
-| `--capture-scale`      | native, within the budget   | streamed pixels per point                                           |
-| `--max-capture-pixels` | `4096000` (2560x1600)       | pixel budget for the automatic scale                                |
-| `--microphone-device`  | first loopback device found | output device (name or prefix) to play the browser microphone into  |
-| `--resize-scale`       | the capture scale           | so a viewer's window maps to the same number of points on the Mac   |
-| `--show-cursor`        | off; on with `--read-only`  | include the host cursor in the video stream                         |
+| macOS flag             | Default                     |                                                                                        |
+| ---------------------- | --------------------------- | -------------------------------------------------------------------------------------- |
+| `--display`            | main display                | an index (0 is the main display) or a display ID; logged at startup                    |
+| `--capture-scale`      | native, within the budget   | streamed pixels per point                                                              |
+| `--max-capture-pixels` | `4096000` (2560x1600)       | pixel budget for the automatic scale, which bounds the encoding work on large displays |
+| `--microphone-device`  | first loopback device found | output device (name or prefix) to play the browser microphone into                     |
+| `--resize-scale`       | the capture scale           | so a viewer's window maps to the same number of points on the Mac                      |
+| `--show-cursor`        | off; on with `--read-only`  | include the host cursor in the video stream                                            |
 
-`--audio-device-name`, `--microphone-fifo` and the rounded-corner flags don't apply.
+`--audio-device-name`, `--microphone-fifo` and the rounded-corner flags don't apply. `--listen-unix` and `starfold attach` are Linux-only.
+
+To build on a Mac:
+
+```sh
+brew install opus pkgconf esbuild cmake nasm   # plus x264 for --features x264
+cargo build --release
+./target/release/starfold --port=6901
+```
 
 ## Windows
 
-starfold streams a Windows desktop (Windows 10 version 1703 or later) with DXGI Desktop Duplication, takes input with SendInput, and carries clipboard text and images and WASAPI system audio. It streams the desktop of the session it runs in, so start it in the user's session, not as a service; Windows hides the lock screen and UAC prompts from it unless it runs as SYSTEM.
+starfold streams a Windows desktop (Windows 10 version 1703 or later, for per-monitor DPI awareness v2) with DXGI Desktop Duplication, takes input with SendInput, and carries clipboard text and images and WASAPI system audio. It streams the desktop of the session it runs in, so start it in the user's session, not as a service; Windows hides the lock screen and UAC prompts from it unless it runs as SYSTEM.
 
-For the microphone, install a virtual audio cable such as VB-CABLE: starfold plays into "CABLE Input" and apps record from "CABLE Output".
+For the microphone, install a virtual audio cable such as [VB-CABLE](https://vb-audio.com/Cable/): starfold plays into "CABLE Input" and apps record from "CABLE Output".
 
 | Windows flag          | Default                   |                                                                    |
 | --------------------- | ------------------------- | ------------------------------------------------------------------ |
@@ -73,9 +111,11 @@ For the microphone, install a virtual audio cable such as VB-CABLE: starfold pla
 | `--microphone-device` | first virtual cable found | output device (name or prefix) to play the browser microphone into |
 | `--resize-scale`      | the display's scaling     | so a viewer's window maps to the same size on the desktop          |
 
-Dynamic resolution picks the largest display mode that fits the viewer's window, and Windows restores the original mode when starfold exits. The experimental Quick Sync encoder (`--encoder qsv`, 64-bit only) needs Windows 10 1607 / Server 2016 or later.
+Dynamic resolution picks the largest display mode that fits the viewer's window, and Windows restores the original mode when starfold exits. `--microphone-fifo` and the rounded-corner flags don't apply, and `--listen-unix` and `starfold attach` are Linux-only.
 
-To build on Windows, use Rust, vcpkg, cmake, perl, nasm and esbuild:
+The experimental Intel Quick Sync encoder (`--encoder qsv`, 64-bit only) runs in helper processes that are created inside a job object, which needs Windows 10 1607 / Server 2016 or later; on an older system Quick Sync is unavailable.
+
+To build on Windows, use Rust, [vcpkg](https://vcpkg.io), cmake, perl, nasm and esbuild (add `x264` to the `vcpkg install` for `--features x264`):
 
 ```powershell
 vcpkg install libyuv opus --triplet x64-windows-static-md

@@ -60,7 +60,7 @@ def libaom_files(read, base, old, new, before, sha):
             reported = match(r'^ +assert_eq!\(version, "(v[0-9.]+)"\);$', text)
             text = replace(text, f'"{reported}"', f'"v{new}"')
         yield path, text
-    for path in ["README.md", "THIRD_PARTY.md"]:
+    for path in ["docs/content/docs/install/server.mdx", "THIRD_PARTY.md"]:
         text = replace(read(path), before, sha)
         if old != release:
             text = replace(text, f"upstream libaom main (unreleased, after v{release})", f"libaom v{new}")
@@ -85,7 +85,7 @@ def x264_files(read, old, sha, rev, new, abi, checksum):
     text = replace(read(build), old, sha)
     text = replace(text, f"{rev[1:]} {old[:7]}", f"{new[1:]} {sha[:7]}")
     yield build, replace(text, "for " + rev, "for " + new)
-    for path in [f"{x264}/README.md", "README.md", "THIRD_PARTY.md", "docs/content/docs/install/server.mdx"]:
+    for path in [f"{x264}/README.md", "THIRD_PARTY.md", "docs/content/docs/install/server.mdx"]:
         text = read(path)
         if path.startswith(x264):
             text = replace(text, old, sha)

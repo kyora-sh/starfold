@@ -357,7 +357,7 @@ fn refused_start(at: &Path) -> (Option<i32>, String) {
 /// Another user makes the directory first (in sticky /tmp, where it then can't be moved by
 /// us or replaced by anyone else): starfold refuses to start and names its owner and mode,
 /// and the directory is left as it was. Clients that connect by path check the listener's
-/// uid themselves (README), so the impostor gets nothing from them either.
+/// uid themselves (the docs' unix socket page), so the impostor gets nothing from them either.
 #[test]
 fn a_directory_another_user_made_first_is_refused() {
     sudo_works();

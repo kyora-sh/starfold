@@ -1,6 +1,6 @@
 ---
 title: Auth and network
-description: The password, TLS, host and origin checks, reverse proxies and the unix socket.
+description: The password, TLS, host and origin checks, reverse proxies and which ports to open.
 ---
 
 ## The password
@@ -8,7 +8,7 @@ description: The password, TLS, host and origin checks, reverse proxies and the 
 starfold asks for a password before it shows the desktop or takes input, files or API calls. Give it one with `--basic-auth-password`, `STARFOLD_PASSWORD` or `SELKIES_BASIC_AUTH_PASSWORD`; otherwise it makes one up when it starts and prints a link that signs you in. There are three ways in:
 
 - **The link**: `http://host:6901/?token=<password>`. The page passes the password on to its own connections, so the link also works as an iframe's `src`.
-- **The browser's sign-in prompt**: any user name (unless `--basic-auth-user` names one) and the password.
+- **The browser's sign-in prompt**: any user name (unless `--basic-auth-user` names one) and the password. Password managers offer to save it.
 - **For programs**: `Authorization: Bearer <password>`, or `curl -u :<password>`.
 
 The page's scripts and `/healthz` load without it. Behind a proxy that signs people in itself, `--enable-basic-auth=false` turns starfold's login off.
@@ -34,106 +34,39 @@ starfold --allowed-hosts=desktop.example.com --allowed-origins=https://app.examp
 
 ## Behind a reverse proxy, under a path
 
-A proxy that serves starfold under a path, such as `https://example.com/desktop/`, and forwards the path unchanged needs `--base-path=/desktop`. starfold then serves its pages under `/desktop/` only and prints its link with the prefix. Every request goes through the same host, origin and password checks.
+A proxy that serves starfold under a path, such as `https://example.com/desktop/`, and
+forwards the path unchanged needs `--base-path=/desktop`. starfold then serves its pages
+under `/desktop/` only and prints its link with the prefix. Every request, `/desktop`
+itself included, goes through the same host, origin and password checks as without a
+prefix; once they pass, `/desktop` is sent on to `/desktop/` and paths outside the prefix
+are not found. A proxy that strips the prefix before forwarding needs no flag, but has to
+send `/desktop` on to `/desktop/` itself: the page's URLs are relative, so from
+`/desktop` they would resolve at the site's root.
 
-A proxy that strips the prefix before forwarding needs no flag, but has to redirect `/desktop` to `/desktop/` itself: the page's URLs are relative.
-
-`--base-path` is given once, as a prefix such as `/desktop` (letters, digits, `.`, `_`, `~` or `-` between single slashes). Given twice, empty, `/` or in any other shape, the server does not start: it exits with code 2 and says why.
+Give `--base-path` once, with a prefix such as `/desktop` (letters, digits, `.`, `_`, `~`
+or `-` between single slashes, at most 1024 bytes; one trailing slash is dropped). Given
+twice, without a value, empty, `/` or in any other shape, the server does not start: it
+exits with code 2 and says why on stderr, even beside `--help` or `--version`; leave the
+flag out to serve at the root. (This is about starting the server; the encoder-probe child
+the server runs for itself opens no listener and ignores the flag.) The prefix is part of every request line, so it counts against the length a
+request line may have (64 KiB in starfold, often less in a proxy).
 
 For hops that carry binary WebSocket messages only, `--framed` sends every message as binary with a kind byte; the page then needs `?framed=1`.
 
 ## Read-only viewers
 
-With `--read-only`, a viewer cannot change the desktop, file contents or recordings: `POST /input` and the `/record` routes are refused with 403, and uploads are off. Every route and message is decided in one table, and anything not in it is refused.
+With `--read-only`, a viewer cannot change the desktop, file contents or recordings: `POST /input` and the `/record` routes are refused with 403, and uploads are off. Every route and message is decided in one table, and anything not in it is refused. Watching still influences delivery as any viewer does (keyframe requests, its refresh rate, its acknowledgements).
 
 ## On a unix socket (Linux)
 
-`--listen-unix DIR` serves the same routes, with the same login and host checks, on a unix socket: starfold makes `DIR` for its user alone (mode 0700) and listens on `DIR/s`. `--listen-tcp=false` turns TCP off.
+`--listen-unix DIR` serves the same routes, with the same login and host checks, on a unix socket that only a peer with starfold's own uid may use, and `--listen-tcp=false` turns TCP off. `starfold attach DIR` relays one connection between that socket and its stdin and stdout. [Unix socket](/server/unix-socket) has the checks, the client's side and what is not claimed.
 
-```sh
-starfold --listen-unix /run/sf/view --listen-tcp=false   # the server, once
-starfold attach /run/sf/view                             # per connection, same uid
-```
+## Ports to open
 
-Only a peer with starfold's own uid is let in (`SO_PEERCRED`); the same uid is not separated from starfold. With the default `--listen-unix-mode=0600`, no other uid can connect at all except root or a process with a capability that overrides file permissions. starfold refuses `--listen-unix` unless the user namespace's uid map is the identity map and every directory from `/` to `DIR` belongs to its user or root and lets no other user rename entries in it.
+| Port                                             | What it carries                                                                       |
+| ------------------------------------------------ | ------------------------------------------------------------------------------------- |
+| TCP 6901 (`--addr`, `--port`)                    | the page, the WebSocket and the HTTP API                                              |
+| UDP 6901 (`--listen-quic`)                       | video and audio on QUIC, encrypted; without it they stay on the WebSocket             |
+| none by default (`--listen-media-tcp HOST:PORT`) | video and audio on a plain TCP connection, not encrypted: loopback, a LAN or a tunnel |
 
-`starfold attach DIR` connects to `DIR/s` and relays bytes between it and its stdin and stdout, one connection per run, after the same checks, and only if the listener has its own uid. It is for hosts that hand each connection to a process of their own, such as a pod exec stream. It does not authenticate what it relays: the server's login and host checks apply, so a host relaying a browser's requests sends `Host: localhost`.
-
-To send one request yourself, use curl on the socket, or keep `attach`'s stdin open until the reply is in: on 0.3.2, `attach` prints nothing when its stdin ends before the server has answered.
-
-```sh
-curl -u ":$STARFOLD_PASSWORD" --unix-socket /run/sf/view/s http://localhost/stats
-{ printf 'GET /stats HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer %s\r\nConnection: close\r\n\r\n' "$STARFOLD_PASSWORD"; sleep 2; } |
-  starfold attach /run/sf/view
-```
-
-The repository README's section on the unix socket lists every check and what is not claimed.
-
-## Media on its own TCP connection
-
-`--listen-media-tcp HOST:PORT` (off by default) lets a viewer receive its video and audio on a
-plain TCP connection beside its WebSocket, which keeps input, acks, the clipboard and codec
-negotiation. A viewer gets a one-time token on its logged-in WebSocket and opens the
-connection with it; the token works once, within 10 s, for that viewer, and the connection
-ends with the WebSocket. The connection is not encrypted and does not go through a TLS proxy
-in front of the WebSocket: use it on loopback, a LAN or a tunnel. The repository README's
-section on it describes the messages.
-
-## Media on QUIC
-
-A viewer can receive its video and audio on QUIC, over UDP, with the same one-time token from
-its logged-in WebSocket; input, acks, the clipboard and codec negotiation stay on the
-WebSocket. The server listens for it by default on the UDP port with the TCP listener's
-address and number (UDP 6901 beside TCP 6901), so a server on loopback listens on loopback
-only. To use it from another machine, open that UDP port beside the TCP one.
-`--listen-quic HOST:PORT` moves it, `--listen-quic=false` turns it off, and a server with
-`--listen-tcp=false` has none unless `--listen-quic` names an address. A UDP port that can't
-be had leaves one line in the log, and the server runs on with the media on the WebSocket.
-
-Behind a reverse proxy, an HTTP tunnel or a preview URL, only the WebSocket reaches the
-server: the viewer's QUIC handshake gets no answer and its media stays on the WebSocket,
-where it was all along. The native bench viewer gives QUIC 1.5 s to finish its handshake and
-then keeps the WebSocket for the session.
-
-The browser client reaches QUIC through WebTransport, on the same UDP port. It tries when its
-WebTransport can pin a certificate hash, which is Chrome and Edge 100 and later, Firefox 125
-and later and Safari 26.4 and later
-([MDN browser compatibility data](https://github.com/mdn/browser-compat-data/blob/main/api/WebTransport.json)),
-and only in a secure context: a page on `https://`, `localhost` or `127.0.0.1`. Any other
-browser or page never tries. A session not ready within 1.5 s, or any error before that,
-and the media stays on the WebSocket until the page's next socket; it never left it
-meanwhile. The page's stats (`media`) say which transport it ended on. The browser's
-session is HTTP/3 with one WebTransport session at `/media`: before the token the server
-sends only its HTTP/3 settings and the 200 that opens it, and any other request is closed
-with no reason.
-
-Before a viewer's token the UDP port sends only what QUIC requires, and to an address that
-has not answered it, never more than it was sent: a Retry to a first Initial, so a forged
-source address gets one packet several times smaller than the one that asked; the handshake
-only to an address that answered the Retry, which a forged one can't; a version negotiation
-to a full-size packet of an unknown version; a stateless reset, smaller than its cause, to a
-packet for a connection that has ended; nothing to anything else. A browser's connection
-also gets the server's HTTP/3 settings and the 200 that opens its session. The certificate
-names no one, and a connection without a valid token is closed with code 1, no reason and no
-media, including one that breaks HTTP/3. A token comes only from a WebSocket that passed the
-host, origin and login checks. Because a browser needs it from the handshake on, a native
-viewer (ALPN `starfold-media`) may also open up to three streams and send datagrams; the
-server reads only its token's stream, holds at most 1 KiB of its stream data and 1200 bytes
-of datagrams, and drops them.
-
-The connection is encrypted with a self-signed certificate that the server makes and
-replaces every 6 days; the viewer gets its SHA-256 in the offer and accepts no other. The
-server paces the QUIC connection with BBR. On a link emulator with a 40 ms round trip and
-1920x1080 at 60 fps at 8 Mbit/s (`bench/netem.sh` with the native bench viewer, three runs
-per cell), frame arrival latency and frame rate were:
-
-| loss | transport | p50 ms | p95 ms | unique fps |
-| ---- | --------- | ------ | ------ | ---------- |
-| 0 %  | QUIC      | 33.4   | 36.9   | 60.0       |
-| 0 %  | WebSocket | 32.5   | 36.0   | 60.0       |
-| 1 %  | QUIC      | 32.6   | 73.8   | 59.8       |
-| 1 %  | WebSocket | 145.0  | 441.9  | 28.5       |
-| 3 %  | QUIC      | 42.1   | 91.2   | 56.8       |
-| 3 %  | WebSocket | 517.5  | 1142.4 | 7.5        |
-
-The repository README's section on it describes the streams.
+Behind a reverse proxy, an HTTP tunnel or a preview URL only the WebSocket reaches the server, and everything travels on it. [Transport](/server/transport) has how a viewer gets each one and what the UDP port answers before a login.

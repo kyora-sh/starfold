@@ -1,0 +1,34 @@
+---
+title: File transfer
+description: The Files panel, what it can see, and how uploads are written.
+---
+
+File transfer is off unless `--files-root` names a folder. The Files panel then resolves
+every path it is given beneath that folder and refuses a path through a symlink, subject to
+the limits below.
+
+- An upload is written to a hidden `.starfold-upload-*` file and renamed when complete, never
+  over an existing file; a name taken meanwhile gets 409.
+- After a crash, hidden `.starfold-upload-*` files may remain in the upload folder. They can be
+  deleted when no starfold is running.
+- A filesystem with neither an exclusive rename nor hard links refuses uploads (501).
+- Hiding those temporary files is best effort: on filesystems with short names (FAT), a
+  signed-in viewer may be able to see an upload while it is in progress.
+- A path longer than `PATH_MAX` is refused before anything is created, and an upload needs room
+  for a 255-byte name under it.
+- On Linux and macOS, an upload is saved into the folder it was opened in, even if that folder
+  is moved (inside the root or out of it) before the upload completes. On Windows such an
+  upload may fail and leave its temporary file in the moved folder.
+- On Unix systems other than Linux and macOS, an entry's own name can't be looked up, so only
+  the name in the request is checked, and the root's length is measured at the path it was
+  started with.
+- On Windows a path is checked and then opened by name, so a folder changed in between can
+  affect what is opened.
+- With `--read-only`, uploads are refused whatever `--file-transfers` says, and the panel lists
+  and downloads files only when `--file-transfers` names `download` (`--file-transfers=download`,
+  or `--file-transfers=upload,download`, where uploads stay off). Viewers then cannot change a
+  file's contents, but reading one may update its access time, as any read does on a filesystem
+  mounted with `strictatime`.
+  **Behaviour change:** a server started with `--read-only` and `--files-root` but no
+  `--file-transfers` used to hand out files; it no longer does until `--file-transfers=download`
+  is added.

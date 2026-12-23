@@ -24,6 +24,14 @@ curl -u ":$STARFOLD_PASSWORD" -o shot.png localhost:6901/screenshot
 
 The answer's `X-Starfold-Seq` header is the screen's change count at the screenshot; pass it to `/wait?change&since=` to wait for anything after it.
 
+On Linux a screenshot shows the screen up to the last change the X server has reported (XDamage,
+as for `/wait`). While it reports none, every request gets the same PNG, with an `ETag`: send that
+back as `If-None-Match` and the answer is an empty 304. Pixels that change without a report, such as
+a process writing into the X server's framebuffer without an X request, show up only with the next
+change that is reported. No request forces a fresh picture. On macOS and Windows, with
+`STARFOLD_DIRECT_FB=1` in use, and when the X server has XDamage but refuses to watch the screen with
+it, every screenshot is made anew and has no `ETag`.
+
 ## Waiting for the screen
 
 `/wait` returns when the screen settles or changes, so an agent doesn't have to sleep after every action and hope it was long enough:
@@ -45,6 +53,8 @@ curl -u ":$STARFOLD_PASSWORD" "localhost:6901/wait?change&region=0,0,800,600"
 | `region`  | the whole screen | `x,y,w,h`: watch only that rectangle (to the 16-pixel block)                                         |
 | `timeout` | `10000`          | ms before it gives up; the answer then has `"timed_out":true`                                        |
 | `since`   |                  | a `seq` from an earlier `/wait`, `/input` or screenshot: return at once if anything changed after it |
+
+In the answer, `changed` says whether anything changed while waiting, and `seq` is the change count to pass on as `since`. A change can land before the request does, so to wait for what an action caused, pass the `since` from before it.
 
 A blinking text caret redraws about twice a second, so keep `idle` under 500 ms or leave the caret out of `region`. starfold already knows which parts of the screen change (XDamage, ScreenCaptureKit and DXGI report them), so waiting takes no screenshots or polling.
 
@@ -90,12 +100,8 @@ curl -u ":$STARFOLD_PASSWORD" -o clip.mp4 -X POST "localhost:6901/record/stop?id
 
 A recording is the stream starfold sends to viewers, saved as MP4 without re-encoding: H.264 from an H.264 encoder, AV1 from an AV1 one. It doesn't include the cursor, which viewers draw, except on macOS when the cursor is in the video. Only the holder of the id that start returned can stop a recording or get its clip: treat the id like a secret.
 
-- At most 2 recordings run at once; a third gets 429.
-- `--max-record-seconds` (default 300, at most 600) bounds the length.
-- If another encoder takes over mid-recording, the recording continues in a new MP4. Add `format=zip` to `/record` or `/record/stop` to get all of them with a `manifest.json`; without it you get the first. The `x-starfold-segments` and `x-starfold-record-end` headers say how many MP4s there were and why the recording ended.
-
-An AV1 MP4 plays in current Chrome, Edge and Firefox, in VLC and mpv, and with ffmpeg; Safari and QuickTime play it only where the hardware decodes AV1. To convert one: `ffmpeg -i clip.mp4 -c:v libx264 clip-h264.mp4`.
+[Recordings](/server/recordings) has the limits, the disk space a recording reserves, what it costs, players for AV1 clips and what `format=zip` returns.
 
 ## Files
 
-File transfer is off unless `--files-root` names a folder. Every path is resolved beneath that folder, and symlinks are never followed. Uploads go to `--upload-dir` (default `Downloads`, under the root) and never replace an existing file. The clients' `filesList`/`files_list`, `filesDownload`/`files_download` and `filesUpload`/`files_upload` wrap these routes.
+File transfer is off unless `--files-root` names a folder. Every path is resolved beneath that folder, and symlinks are never followed. Uploads go to `--upload-dir` (default `Downloads`, under the root) and never replace an existing file. [File transfer](/server/files) has the rules in full. The clients' `filesList`/`files_list`, `filesDownload`/`files_download` and `filesUpload`/`files_upload` wrap these routes.
