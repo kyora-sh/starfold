@@ -1,4 +1,73 @@
-//! MSB-first bit writing for the headers the encoder packs itself.
+//! MSB-first bit writing for the headers the encoder packs itself, and reading for those a
+//! probe decodes.
+
+/// Reads a NAL unit from its first header byte on, without the emulation prevention bytes.
+pub struct Reader {
+    d: Vec<u8>,
+    pos: usize,
+}
+
+impl Reader {
+    pub fn new(nal: &[u8]) -> Reader {
+        let mut d = Vec::with_capacity(nal.len());
+        let mut zeros = 0;
+        for &b in nal {
+            if zeros >= 2 && b == 3 {
+                zeros = 0;
+                continue;
+            }
+            zeros = if b == 0 { zeros + 1 } else { 0 };
+            d.push(b);
+        }
+        Reader { d, pos: 0 }
+    }
+
+    /// The bits read so far.
+    pub fn pos(&self) -> usize {
+        self.pos
+    }
+
+    pub fn u(&mut self, n: u32) -> Result<u32, String> {
+        let mut v = 0;
+        for _ in 0..n {
+            let byte = self.d.get(self.pos / 8).ok_or("a header is cut short")?;
+            v = v << 1 | (byte >> (7 - self.pos % 8) & 1) as u32;
+            self.pos += 1;
+        }
+        Ok(v)
+    }
+
+    pub fn skip(&mut self, n: u32) -> Result<(), String> {
+        (0..n).try_for_each(|_| self.u(1).map(|_| ()))
+    }
+
+    pub fn flag(&mut self) -> Result<bool, String> {
+        Ok(self.u(1)? == 1)
+    }
+
+    /// An Exp-Golomb number below 2^24: no header here holds a larger one.
+    pub fn ue(&mut self) -> Result<u32, String> {
+        let mut zeros = 0;
+        while !self.flag()? {
+            zeros += 1;
+            if zeros > 23 {
+                return Err("a header number out of range".into());
+            }
+        }
+        Ok((1 << zeros) - 1 + self.u(zeros)?)
+    }
+
+    pub fn se(&mut self) -> Result<i32, String> {
+        let k = self.ue()? as i32;
+        Ok(if k % 2 == 1 { (k + 1) / 2 } else { -k / 2 })
+    }
+
+    /// Whether anything is left before the stop bit.
+    pub fn more(&self) -> bool {
+        let last = self.d.iter().rposition(|&b| b != 0);
+        last.is_some_and(|i| self.pos < i * 8 + 7 - self.d[i].trailing_zeros() as usize)
+    }
+}
 
 #[derive(Default)]
 pub struct Bits {

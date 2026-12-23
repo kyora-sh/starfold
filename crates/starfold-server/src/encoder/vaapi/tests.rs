@@ -8,6 +8,9 @@ use crate::encoder::{h264 as h264_nal, AccessUnit, EncodeOptions, FrameView, Rat
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
+mod check;
+mod decode;
+
 struct Reader {
     d: Vec<u8>,
     pos: usize,
@@ -220,7 +223,16 @@ impl Driver for Fake {
         write_nv12(&mut dst, [s, s], [0, s * size.1 as usize], size, f)
     }
 
-    fn encode(&mut self, _: VaId, surface: VaId, ids: &[VaId]) -> Result<(), EncodeError> {
+    fn download(
+        &mut self,
+        _: VaId,
+        _: (u32, u32),
+        (w, h): (u32, u32),
+    ) -> Result<Vec<u8>, EncodeError> {
+        Ok(vec![0; w as usize * h as usize * 3 / 2])
+    }
+
+    fn run(&mut self, _: VaId, surface: VaId, ids: &[VaId]) -> Result<(), EncodeError> {
         let mut log = self.log.lock().unwrap();
         if self.fail_encode == Some(log.frames.len()) {
             self.fail_encode = None;
@@ -297,6 +309,12 @@ fn av1_tile_group(_: bool) -> Vec<u8> {
 
 fn cfg(codec: Codec, w: u32, h: u32) -> EncoderConfig {
     sample_config(Backend::Vaapi, codec, w, h, 30)
+}
+
+/// `c` at `fps` and the default rate.
+fn at_fps(c: EncoderConfig, fps: u32) -> EncoderConfig {
+    let rate = RateConfig::new(24.0, 30_000, fps);
+    EncoderConfig { fps, rate, ..c }
 }
 
 fn grey(w: u32, h: u32) -> (Vec<u8>, Vec<u8>) {
@@ -826,7 +844,7 @@ fn sessions_take_low_power_only_when_it_is_all_there_is() {
             let (mut fake, log) = Fake::new(profile, data);
             fake.profiles = vec![(profile, offered.clone())];
             fake.extra = extra.clone();
-            let r = sample_on(Box::new(fake), codec);
+            let r = sample_on(Box::new(fake), None, codec);
             let got = log.lock().unwrap().config.last().map(|c| c.1);
             match want {
                 Some(e) => {
@@ -1078,33 +1096,21 @@ fn h264_output_without_a_usable_slice_is_refused() {
 fn a_radeonsi_shaped_driver_passes_the_probe_sample() {
     type Slice = fn(bool) -> Vec<u8>;
     let h264: Slice = h264_slice;
-    for (profile, codec, slice, min, want) in [
-        (
-            ffi::PROFILE_H264_HIGH,
-            Codec::H264,
-            h264,
-            (128, 128),
-            (128, 128),
-        ),
-        (
-            ffi::PROFILE_HEVC_MAIN,
-            Codec::Hevc,
-            hevc_slice,
-            (130, 128),
-            (144, 128),
-        ),
+    for (profile, codec, slice, min) in [
+        (ffi::PROFILE_H264_HIGH, Codec::H264, h264, (128, 128)),
+        (ffi::PROFILE_HEVC_MAIN, Codec::Hevc, hevc_slice, (130, 128)),
     ] {
         let (mut fake, log) = Fake::new(profile, slice);
         fake.min = Some(min);
         fake.mesa = true;
         fake.vendor = MESA;
-        sample_on(Box::new(fake), codec).unwrap_or_else(|e| panic!("{codec:?}: {e}"));
-        assert_eq!(log.lock().unwrap().context, Some(want), "{codec:?}");
+        sample_on(Box::new(fake), None, codec).unwrap_or_else(|e| panic!("{codec:?}: {e}"));
+        assert_eq!(log.lock().unwrap().context, Some(SAMPLE), "{codec:?}");
     }
 }
 
 #[test]
-fn the_probe_sample_stays_128_unless_the_driver_needs_more() {
+fn the_probe_sample_grows_only_if_the_driver_needs_more() {
     for min in [None, Some((32, 32)), Some((128, 128))] {
         for (profile, codec, slice) in [
             (
@@ -1116,15 +1122,15 @@ fn the_probe_sample_stays_128_unless_the_driver_needs_more() {
         ] {
             let (mut fake, log) = Fake::new(profile, slice);
             fake.min = min;
-            sample_on(Box::new(fake), codec).unwrap_or_else(|e| panic!("{codec:?}: {e}"));
-            assert_eq!(log.lock().unwrap().context, Some((128, 128)), "{min:?}");
+            sample_on(Box::new(fake), None, codec).unwrap_or_else(|e| panic!("{codec:?}: {e}"));
+            assert_eq!(log.lock().unwrap().context, Some(SAMPLE), "{min:?}");
         }
     }
     let (mut fake, _) = Fake::new(ffi::PROFILE_H264_HIGH, h264_slice);
-    fake.min = Some((130, 200));
-    assert_eq!(sample_size(&mut fake, Codec::H264), (144, 208));
+    fake.min = Some((130, 390));
+    assert_eq!(sample_size(&mut fake, Codec::H264), (640, 400));
     fake.profiles.clear();
-    assert_eq!(sample_size(&mut fake, Codec::H264), (128, 128));
+    assert_eq!(sample_size(&mut fake, Codec::H264), SAMPLE);
 }
 
 #[test]
@@ -1168,7 +1174,12 @@ fn layouts_match_libva() {
         VAEncSegParamAV1,
         VAEncWarpedMotionParamsAV1,
         VAEncPictureParameterBufferAV1,
-        VAEncTileGroupBufferAV1
+        VAEncTileGroupBufferAV1,
+        VAPictureParameterBufferH264,
+        VAIQMatrixBufferH264,
+        VASliceParameterBufferH264,
+        VAPictureParameterBufferHEVC,
+        VASliceParameterBufferHEVC
     );
     let offsets: Vec<(&str, &str, usize)> = vec![
         (
@@ -1227,6 +1238,34 @@ fn layouts_match_libva() {
             offset_of!(ffi::VAEncPictureParameterBufferAV1, tile_group_obu_hdr_info),
         ),
         ("VAImage", "pitches", offset_of!(ffi::VAImage, pitches)),
+        (
+            "VAPictureParameterBufferH264",
+            "frame_num",
+            offset_of!(ffi::VAPictureParameterBufferH264, frame_num),
+        ),
+        (
+            "VASliceParameterBufferH264",
+            "chroma_offset_l1",
+            offset_of!(ffi::VASliceParameterBufferH264, chroma_offset_l1),
+        ),
+        (
+            "VAPictureParameterBufferHEVC",
+            "column_width_minus1",
+            offset_of!(ffi::VAPictureParameterBufferHEVC, column_width_minus1),
+        ),
+        (
+            "VAPictureParameterBufferHEVC",
+            "st_rps_bits",
+            offset_of!(ffi::VAPictureParameterBufferHEVC, st_rps_bits),
+        ),
+        (
+            "VASliceParameterBufferHEVC",
+            "slice_data_num_emu_prevn_bytes",
+            offset_of!(
+                ffi::VASliceParameterBufferHEVC,
+                slice_data_num_emu_prevn_bytes
+            ),
+        ),
         (
             "VACodedBufferSegment",
             "buf",
@@ -1318,6 +1357,29 @@ fn hardware_smoke() {
             Err(e) => eprintln!("{codec:?}: {e}"),
         }
     }
+}
+
+/// Real hardware: the check a stream has to pass, on every device, and how long it takes.
+/// Fails if one doesn't pass it for H.264.
+#[test]
+#[ignore = "needs a VA-API GPU (/dev/dri/renderD*)"]
+fn hardware_check() {
+    let mut failed = Vec::new();
+    for node in render_nodes().expect("no render node in /dev/dri") {
+        for codec in [Codec::H264, Codec::Hevc, Codec::Av1] {
+            for (w, h) in [(640, 352), (1366, 768), (1920, 1080), (3840, 2160)] {
+                for fps in [30, 60] {
+                    let c = at_fps(cfg(codec, w, h), fps);
+                    let start = std::time::Instant::now();
+                    let r = child_session(&hw::spec(&c, &node.display().to_string()));
+                    let what = format!("{} {codec:?} {w}x{h}@{fps}: {r:?}", node.display());
+                    eprintln!("{what}, {} ms", start.elapsed().as_millis());
+                    failed.extend((codec == Codec::H264 && r.is_err()).then_some(what));
+                }
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
 }
 
 /// Whether `a` is shaped as asked: an IDR with its parameter sets, or a P frame, and the
