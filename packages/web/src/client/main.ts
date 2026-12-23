@@ -18,6 +18,13 @@ import { setupToolbar } from './toolbar';
 import { createVideo } from './video';
 import { onDprChange } from './view';
 
+/**
+ * how long audio waits for the first picture; it starts without one after that (a hidden tab,
+ * no codec in common). making its context can hold the page's thread for 100 ms, and the worker
+ * doesn't start meanwhile.
+ */
+const AUDIO_WAIT_MS = 2000;
+
 function main() {
 	const canvas = el<HTMLCanvasElement>('screen');
 	const statusEl = el('status');
@@ -91,10 +98,14 @@ function main() {
 		firstFrame = true;
 		window.starfoldFirstFrame = performance.now();
 		window.dispatchEvent(new Event('starfold:firstframe'));
+		clearTimeout(audioTimer);
+		audio.start();
 	};
 	const video = createVideo(app, canvas, useVideo, cursor.apply, onFirstPaint);
 	const clipboard = createClipboard(app);
 	const audio = createAudio(app);
+	// Autoplay may be allowed (iframe allow="autoplay"), so it is tried without a gesture too.
+	const audioTimer = setTimeout(audio.start, AUDIO_WAIT_MS);
 	// Browsers only allow audio and clipboard writes after a user gesture.
 	const onInteract = () => {
 		audio.start();
@@ -219,9 +230,6 @@ function main() {
 				break;
 		}
 	});
-
-	// Autoplay may be allowed (iframe allow="autoplay"); try right away.
-	audio.start();
 }
 
 main();
