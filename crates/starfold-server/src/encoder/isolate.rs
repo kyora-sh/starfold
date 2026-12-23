@@ -5,7 +5,7 @@
 use super::caps::{Diagnostic, EncoderCapability, Probe, ProbeProvider};
 use super::Backend;
 use serde::{Deserialize, Serialize};
-use std::io::{Read, Write};
+use std::io::{PipeWriter, Read, Write};
 use std::process::{ChildStdout, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
@@ -111,17 +111,73 @@ pub struct Report {
 
 /// What the parent writes on a child's stdin once the child can't outlive it.
 pub const GO: u8 = b'g';
+/// What it writes with [`GO`] if it then keeps the pipe open for as long as it lives.
+const STAY: u8 = b's';
 /// The exit code of a child whose stdin closed without [`GO`].
 pub const NO_GO: i32 = 3;
 
 /// The child's side, given the arguments after [`FLAG`]; returns the exit code. It does
 /// nothing before [`GO`] arrives: no probing, spawning or library loading.
 pub fn child_main(args: &[String]) -> i32 {
-    let mut go = [0u8];
-    if std::io::stdin().read_exact(&mut go).is_err() || go != [GO] {
+    if !may_go() {
         return NO_GO;
     }
     probe_main(args)
+}
+
+/// Waits for [`GO`]. A server that sent [`STAY`] with it is watched from then on; one from
+/// before an upgrade in place doesn't.
+fn may_go() -> bool {
+    let mut said = [0u8; 2];
+    let n = loop {
+        match std::io::stdin().read(&mut said) {
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            r => break r.unwrap_or(0),
+        }
+    };
+    #[cfg(unix)]
+    if said[..n] == [GO, STAY] {
+        if let Err(e) = leave_with_the_server() {
+            eprintln!("{FLAG}: can't watch the server or empty stdin: {e}");
+        }
+    }
+    n > 0 && said[0] == GO
+}
+
+/// Kills this process and what it started, stuck in a driver or not, once the server's end
+/// of stdin is closed. Drivers get an empty stdin instead. Returns once the watch runs, as
+/// a library stuck in its constructor could keep a new thread from starting.
+#[cfg(unix)]
+fn leave_with_the_server() -> std::io::Result<()> {
+    use std::os::fd::{AsFd, AsRawFd};
+    let mut server = std::fs::File::from(std::io::stdin().as_fd().try_clone_to_owned()?);
+    let (up, started) = std::sync::mpsc::channel();
+    let watch = move || {
+        let _ = up.send(());
+        loop {
+            match server.read(&mut [0u8]) {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(_) => return,
+            }
+        }
+        unsafe {
+            if libc::getpgrp() == libc::getpid() {
+                libc::kill(0, libc::SIGKILL);
+            }
+            libc::_exit(NO_GO)
+        }
+    };
+    std::thread::Builder::new()
+        .name("probe-watch".into())
+        .spawn(watch)?;
+    let _ = started.recv();
+    let null = std::fs::File::open("/dev/null")?;
+    if unsafe { libc::dup2(null.as_raw_fd(), 0) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 fn probe_main(args: &[String]) -> i32 {
@@ -239,6 +295,9 @@ impl ProbeProvider for Child {
 /// On Unix the child leads its own process group, and whatever is left in that group is
 /// killed while the child is known to be unreaped, so its pid can't have been reused. On
 /// Windows the child starts in a job object, and everything in the job is killed.
+///
+/// The child's stdin starts with [`GO`], has one more byte for our own children after it and
+/// stays open until this returns: a command should read the first byte and no further.
 pub fn run(mut cmd: Command, backend: Backend, timeout: Duration) -> Probe {
     reap_stuck();
     if auto_reaps() {
@@ -584,11 +643,11 @@ fn finished(child: &mut std::process::Child) -> std::io::Result<bool> {
 /// this process. A child that is never confined (this process died first, or `confine`
 /// failed) reads the end of its stdin and exits without doing anything. `cmd` keeps a
 /// read end of that pipe, so writing [`GO`] to a child that already exited can't fail
-/// with `SIGPIPE`.
+/// with `SIGPIPE`. The child leaves once the returned end of the pipe is closed.
 fn start(
     cmd: &mut Command,
     confine: impl FnOnce(&std::process::Child) -> Result<(), String>,
-) -> Result<std::process::Child, String> {
+) -> Result<(std::process::Child, PipeWriter), String> {
     let (stdin, mut go) = std::io::pipe().map_err(|e| format!("no pipe for its stdin: {e}"))?;
     cmd.stdin(stdin);
     let mut child = cmd.spawn().map_err(|e| e.to_string())?;
@@ -598,19 +657,22 @@ fn start(
         let _ = reap(child);
         return Err(e);
     }
-    let _ = go.write_all(&[GO]);
-    Ok(child)
+    let _ = go.write_all(&[GO, STAY]);
+    Ok((child, go))
 }
 
-/// The child and whatever it starts, killed together.
+/// The child and whatever it starts, killed together, by the child itself if this process
+/// dies and its end of the pipe with it.
 #[cfg(unix)]
-struct Group;
+struct Group {
+    _stay: PipeWriter,
+}
 
 #[cfg(unix)]
 impl Group {
     fn spawn(cmd: &mut Command) -> Result<(std::process::Child, Group), String> {
         std::os::unix::process::CommandExt::process_group(cmd, 0);
-        start(cmd, |_| Ok(())).map(|c| (c, Group))
+        start(cmd, |_| Ok(())).map(|(c, _stay)| (c, Group { _stay }))
     }
 
     /// Kills the child's process group; the unreaped child keeps its id from being reused.
@@ -626,7 +688,10 @@ impl Group {
 /// A job object that kills what is in it once its last handle closes, so the child's
 /// descendants go with it, also when the server itself dies.
 #[cfg(windows)]
-struct Group(std::os::windows::io::OwnedHandle);
+struct Group {
+    job: std::os::windows::io::OwnedHandle,
+    _stay: PipeWriter,
+}
 
 #[cfg(windows)]
 impl Group {
@@ -640,7 +705,7 @@ impl Group {
         };
         let job = unsafe { CreateJobObjectW(None, windows::core::PCWSTR::null()) }
             .map_err(|e| format!("no job object: {e}"))?;
-        let group = Group(unsafe { OwnedHandle::from_raw_handle(job.0) });
+        let owned = unsafe { OwnedHandle::from_raw_handle(job.0) };
         let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
         limits.BasicLimitInformation.LimitFlags =
             JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION;
@@ -653,17 +718,17 @@ impl Group {
             )
         }
         .map_err(|e| format!("job object limits: {e}"))?;
-        let child = start(cmd, |c| {
+        let (child, _stay) = start(cmd, |c| {
             unsafe { AssignProcessToJobObject(job, HANDLE(c.as_raw_handle())) }
                 .map_err(|e| format!("couldn't put it in a job object: {e}"))
         })?;
-        Ok((child, group))
+        Ok((child, Group { job: owned, _stay }))
     }
 
     fn kill(&self, child: &mut std::process::Child) {
         use std::os::windows::io::AsRawHandle;
         use windows::Win32::Foundation::HANDLE;
-        let job = HANDLE(self.0.as_raw_handle());
+        let job = HANDLE(self.job.as_raw_handle());
         if unsafe { windows::Win32::System::JobObjects::TerminateJobObject(job, 1) }.is_err() {
             let _ = child.kill();
         }
