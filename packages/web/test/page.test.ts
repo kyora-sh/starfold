@@ -53,6 +53,9 @@ afterAll(() => {
 	for (const [k, v] of saved) g[k] = v;
 });
 
+/** a timer the page has cleared. */
+const GONE = { run() {}, ms: -1 };
+
 /** one frame: the callbacks waiting for it, not those they ask for. */
 function frame() {
 	const due = [...env.frames.values()];
@@ -63,16 +66,33 @@ function frame() {
 /** another test loads the page too, and a module runs once: the query makes this a copy of its own. */
 const PAGE = '../src/client/main?page';
 
+/**
+ * the page's timers are kept here and run by the test. nothing waits after the import, so the
+ * audio timer another test's page left behind cannot fire in between and be counted.
+ */
 test('the first picture is drawn before audio is opened', async () => {
-	await import(PAGE);
-	let painted = 0;
-	env.window.addEventListener('starfold:firstframe', () => painted++);
-	FakeWorker.all[0]!.emit({ t: 'painted' });
-	frame();
-	await Bun.sleep(5);
-	expect([painted, opened]).toEqual([1, 0]);
-	frame();
-	expect(opened).toBe(0);
-	await Bun.sleep(5);
-	expect(opened).toBe(1);
+	const timers = new Map<number, { run: () => void; ms: number }>();
+	const real = { setTimeout: g.setTimeout, clearTimeout: g.clearTimeout };
+	g.setTimeout = (run: () => void, ms = 0) => {
+		timers.set(timers.size + 1, { run, ms });
+		return timers.size;
+	};
+	g.clearTimeout = (id: number) => timers.get(id) && timers.set(id, GONE);
+	const due = () => [...timers.values()].filter((t) => t.ms === 0);
+	try {
+		await import(PAGE);
+		let painted = 0;
+		env.window.addEventListener('starfold:firstframe', () => painted++);
+		opened = 0;
+		FakeWorker.all[0]!.emit({ t: 'painted' });
+		frame();
+		expect([painted, opened, due().length]).toEqual([1, 0, 0]);
+		frame();
+		expect([opened, due().length]).toEqual([0, 1]);
+		due()[0]!.run();
+		expect(opened).toBe(1);
+		expect([...timers.values()].filter((t) => t.ms === 2000)).toEqual([]);
+	} finally {
+		Object.assign(g, real);
+	}
 });
