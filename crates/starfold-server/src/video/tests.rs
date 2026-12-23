@@ -88,7 +88,12 @@ struct Fake {
     /// Which open this encoder is (0 = the sample's), and every encode's (open, rate, keyframe).
     id: usize,
     encodes: Option<Encodes>,
+    /// Every requested keyframe's (target rate, whole picture's pixels, rate it ran at).
+    key_targets: Option<KeyTargets>,
+    target: (u32, u64),
 }
+
+type KeyTargets = Arc<StdMutex<Vec<(u32, u64, u32)>>>;
 
 type Encodes = Arc<StdMutex<Vec<(usize, u32, bool)>>>;
 
@@ -147,6 +152,10 @@ impl VideoEncoder for Fake {
         }
         if let (Some(left), Some(_)) = (&self.refinable, opts.refine) {
             let _ = left.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1));
+        }
+        if let (Some(k), true) = (&self.key_targets, opts.force_keyframe) {
+            let (target, pixels) = self.target;
+            k.lock().unwrap().push((target, pixels, self.kbps));
         }
         if let (Some(k), true) = (&self.keys, opts.force_keyframe) {
             k.0.fetch_add(1, Ordering::Relaxed);
@@ -208,6 +217,10 @@ impl VideoEncoder for Fake {
     fn holds_cap(&self) -> bool {
         self.holds
     }
+
+    fn set_target(&mut self, kbps: u32, pixels: u64) {
+        self.target = (kbps, pixels);
+    }
 }
 
 #[derive(Default)]
@@ -260,6 +273,7 @@ struct Opts {
     h264_hw_fail_once: Option<(usize, usize)>,
     /// Every hardware H.264 encode's (open, rate, keyframe).
     h264_hw_encodes: Option<Encodes>,
+    key_targets: Option<KeyTargets>,
 }
 
 fn fakes(o: Opts) -> Open {
@@ -303,6 +317,8 @@ fn fakes(o: Opts) -> Open {
                 holds: o.h264_hw_holding.map_or(o.h264_hw_holds, |f| f(earlier)),
                 id: earlier,
                 encodes: o.h264_hw_encodes.clone(),
+                key_targets: None,
+                target: (0, 0),
             }) as Box<dyn VideoEncoder>);
         }
         let hevc = c.codec == Codec::Hevc;
@@ -352,6 +368,8 @@ fn fakes(o: Opts) -> Open {
             holds: false,
             id: 0,
             encodes: None,
+            key_targets: o.key_targets.clone(),
+            target: (0, 0),
         }) as Box<dyn VideoEncoder>)
     })
 }
@@ -3788,6 +3806,34 @@ fn a_paint_over_doubles_the_cap_only_where_it_is_a_ceiling() {
     assert_eq!(job(true).cap(true), 4000, "holds its cap: the area share");
     assert_eq!(job(false).cap(false), 8000);
     assert_eq!(job(true).cap(false), 16000, "a ceiling: twice its share");
+}
+
+#[test]
+fn a_keyframe_shows_each_stripe_the_whole_target_and_picture_beside_the_raised_rate() {
+    for stripes in [1, 2] {
+        let seen = KeyTargets::default();
+        let hub = Hub::new();
+        let o = Opts {
+            key_targets: Some(seen.clone()),
+            ..Default::default()
+        };
+        let cfg = VideoConfig {
+            stripes,
+            ..config()
+        };
+        let mut eng = Engine::new(cfg, hub.clone(), W, H, &[H264], fakes(o)).unwrap();
+        seen.lock().unwrap().clear();
+        let (c, mut rx) = client(&hub);
+        join_legacy(&hub, &c);
+        push(&mut eng);
+        acked(&c, &mut rx);
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), stripes as usize);
+        for &(target, pixels, rate) in seen.iter() {
+            assert_eq!((target, pixels), (START_KBPS as u32, (W * H) as u64));
+            assert!(rate > target, "{rate}");
+        }
+    }
 }
 
 /// Motion, a paint-over and motion again on an encoder that does or doesn't hold its cap:

@@ -14,6 +14,7 @@
 //! its stored screen alone as GOLDEN. A keyframe starts over in slot 0.
 
 mod kept;
+mod photo;
 use kept::Kept;
 pub(crate) use kept::Plan;
 
@@ -40,6 +41,9 @@ const BUF_MS: u32 = 150;
 const BUF_INITIAL_MS: u32 = 75;
 const BUF_OPTIMAL_MS: u32 = 90;
 const SPEED: c_int = 9;
+/// The speed of a photo-like key picture, at a finer quantizer (`photo`): about half the time
+/// and fewer bytes for the same sharpness there, softer letters on text.
+const PHOTO_KEY_SPEED: c_int = 10;
 /// The quantizer of the ladder's last rung (H.264 QP 12 and below): on video, the one that
 /// settles where x264's paint-over does.
 const FINEST_Q: c_int = 4;
@@ -160,6 +164,11 @@ pub struct Aom {
     cfg: Box<ffi::aom_codec_enc_cfg_t>,
     pts: i64,
     duration: u64,
+    speed: c_int,
+    /// Whether photo-like key pictures get their own speed: not at another `--preset`.
+    pub(super) photo_keys: bool,
+    /// The target rate and the whole picture's pixels.
+    target: (u32, u64),
     announced: bool,
     fresh: bool,
     capped: bool,
@@ -315,6 +324,9 @@ impl Aom {
                 cfg,
                 pts: -1,
                 duration: (1000 / c.fps.max(1)).max(1) as u64,
+                speed,
+                photo_keys: speed == SPEED,
+                target: (0, 0),
                 announced: false,
                 fresh: true,
                 capped: false,
@@ -330,7 +342,7 @@ impl Aom {
                 #[cfg(test)]
                 last_scroll: None,
             };
-            enc.controls(speed)?;
+            enc.controls()?;
             Ok(enc)
         }
     }
@@ -520,13 +532,13 @@ impl Aom {
         self.control(ffi::aome_enc_control_id_AV1E_SET_AQ_MODE, 3)
     }
 
-    fn controls(&mut self, speed: c_int) -> Result<(), EncodeError> {
+    fn controls(&mut self) -> Result<(), EncodeError> {
         use ffi::*;
         let color = ColorInfo::SRGB_BT601_LIMITED;
         let tiles = (self.cfg.g_threads.max(1)).ilog2().min(4) as c_int;
         let (w, h) = (self.cfg.g_w, self.cfg.g_h);
         for (id, v) in [
-            (aome_enc_control_id_AOME_SET_CPUUSED, speed),
+            (aome_enc_control_id_AOME_SET_CPUUSED, self.speed),
             (
                 aome_enc_control_id_AV1E_SET_TUNE_CONTENT,
                 aom_tune_content_AOM_CONTENT_SCREEN as c_int,
@@ -763,7 +775,20 @@ impl Aom {
             }
         }
         let search = !key && fixed.is_none() && !matches!(plan.screen, Screen::Back(_));
+        let photo = (key && self.photo_keys && photo::can_sharpen(self.target))
+            .then(|| photo::key_quantizer(p, self.cfg.rc_min_quantizer))
+            .flatten();
+        if let Some(q) = photo {
+            let mut cfg = *self.cfg;
+            cfg.rc_max_quantizer = q;
+            cfg.rc_min_quantizer = q;
+            self.configure(cfg, "photo key quantizer")?;
+            self.control(ffi::aome_enc_control_id_AOME_SET_CPUUSED, PHOTO_KEY_SPEED)?;
+        }
         let out = self.submit(&img, flags, p, still.filter(|_| !key), search);
+        if photo.is_some() {
+            self.control(ffi::aome_enc_control_id_AOME_SET_CPUUSED, self.speed)?;
+        }
         let q = match out {
             Ok(_) => self.last_quantizer(),
             Err(_) => Ok(0),
@@ -787,7 +812,10 @@ impl Aom {
         match fixed {
             Some(qp) if q == quantizer(qp as u8) => self.sharpness.refined(qp, bytes),
             Some(_) => self.sharpness.refined(as_qp(q), bytes),
-            None => self.sharpness.moved(MOTION_QP, still.filter(|_| !whole)),
+            None => {
+                let qp = photo.map_or(MOTION_QP, |q| as_qp(q as c_int));
+                self.sharpness.moved(qp, still.filter(|_| !whole))
+            }
         }
         Ok(out)
     }
@@ -818,6 +846,10 @@ impl VideoEncoder for Aom {
 
     fn refinable(&self, r: Refine) -> bool {
         self.sharpness.pick(finest(r)).is_some()
+    }
+
+    fn set_target(&mut self, kbps: u32, pixels: u64) {
+        self.target = (kbps, pixels);
     }
 
     fn drain(&mut self) -> Result<Vec<AccessUnit>, EncodeError> {
