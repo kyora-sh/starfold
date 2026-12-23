@@ -20,7 +20,6 @@ mod linux {
         self, AccessUnit, Backend, Codec, EncodeError, EncodeOptions, EncoderConfig, FrameView,
         RateConfig, VideoEncoder,
     };
-    use std::io::{BufRead, BufReader};
     use std::path::Path;
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
@@ -209,9 +208,9 @@ mod linux {
                 (c.name, cmd.spawn().unwrap())
             })
             .collect();
-        const LAST: &str = "the_helper_leaves_with_the_server";
+        const LAST: &str = "children_leave_with_the_server";
         if wanted(LAST) {
-            let ok = std::panic::catch_unwind(|| the_helper_leaves_with_the_server(&dir)).is_ok();
+            let ok = std::panic::catch_unwind(|| children_leave_with_the_server(&dir)).is_ok();
             println!("test {LAST} ... {}", if ok { "ok" } else { "FAILED" });
             failed.extend((!ok).then_some(LAST));
         }
@@ -477,44 +476,44 @@ mod linux {
         assert_no_driver_here();
     }
 
-    /// A server whose helper is stuck in the driver; it says so and waits to be killed.
+    /// A server with a child that gets stuck in the driver.
     fn is_killed() {
-        let mut enc = open().unwrap();
-        for n in 0..3 {
-            frame(enc.as_mut(), 1, n == 0).unwrap();
-        }
-        println!("{}", children(std::process::id())[0]);
-        let _ = frame(enc.as_mut(), 1, false);
+        until_it_fails(open().unwrap().as_mut());
     }
 
-    /// Killing the server takes a helper with it that is stuck in the driver.
-    fn the_helper_leaves_with_the_server(dir: &Path) {
-        let hung = dir.join("hung");
-        let mut server = case(dir, "is_killed", "hang@3", STREAM, ONE)
-            .env("FAKE_VA_HUNG", &hung)
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let mut line = String::new();
-        BufReader::new(server.stdout.take().unwrap())
-            .read_line(&mut line)
-            .unwrap();
-        let helper: u32 = line.trim().parse().unwrap();
-        let within = |secs, done: &dyn Fn() -> bool| {
-            let end = Instant::now() + Duration::from_secs(secs);
-            while !done() && Instant::now() < end {
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            done()
-        };
-        let gone = || {
-            std::fs::read_to_string(format!("/proc/{helper}/stat"))
-                .map_or(true, |s| s.contains(") Z "))
-        };
-        let stuck = within(5, &|| hung.exists()) && !gone();
-        server.kill().unwrap();
-        server.wait().unwrap();
-        assert!(stuck, "the helper was not in the driver");
-        assert!(within(5, &gone), "helper {helper} outlived the server");
+    /// Killing the server takes the child with it that is stuck in the driver: one that probes,
+    /// one that tries a session out or a stream's helper.
+    fn children_leave_with_the_server(dir: &Path) {
+        for (n, within) in [(0, PROBE), (0, PREFLIGHT), (3, STREAM)] {
+            let hung = dir.join(format!("hung{within}"));
+            let mut server = case(dir, "is_killed", &format!("hang@{n}"), within, ONE)
+                .env("FAKE_VA_HUNG", &hung)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            let child = || -> Option<u32> {
+                let id = std::fs::read_to_string(&hung).ok()?;
+                id.strip_suffix('\n')?.parse().ok()
+            };
+            let within_secs = |secs, done: &dyn Fn() -> bool| {
+                let end = Instant::now() + Duration::from_secs(secs);
+                while !done() && Instant::now() < end {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                done()
+            };
+            let stuck = within_secs(30, &|| child().is_some());
+            let gone = || {
+                std::fs::read_to_string(format!("/proc/{}/stat", child().unwrap_or(0)))
+                    .map_or(true, |s| s.contains(") Z "))
+            };
+            let alive = stuck && !gone();
+            server.kill().unwrap();
+            server.wait().unwrap();
+            assert!(alive, "{within}: no child was stuck in the driver");
+            let left = within_secs(5, &gone);
+            assert!(left, "{within}: child {:?} outlived the server", child());
+        }
     }
 }

@@ -338,8 +338,7 @@ fn fake_child() {
         std::thread::sleep(Duration::from_secs(60));
         std::process::exit(0);
     }
-    let mut go = [0u8];
-    if std::io::stdin().read_exact(&mut go).is_err() || go != [GO] {
+    if !may_go() {
         std::process::exit(NO_GO);
     }
     if mode == "gate" {
@@ -458,7 +457,7 @@ fn go_follows_confinement() {
     let mut cmd = fake("gate", &dir);
     cmd.stdout(Stdio::null());
     let went = dir.join("went");
-    let mut c = start(&mut cmd, |_| {
+    let (mut c, _stay) = start(&mut cmd, |_| {
         std::thread::sleep(Duration::from_millis(500));
         match went.exists() {
             true => Err("went before it was confined".into()),
@@ -481,6 +480,41 @@ fn go_follows_confinement() {
     assert!(status.is_some_and(|s| s.success()), "{status:?}");
     assert!(went.exists());
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A hung child whose server dies ends itself and what it started. One whose server never
+/// said that it stays runs on.
+#[cfg(unix)]
+#[test]
+fn hung_child_leaves_with_the_server() {
+    for (said, leaves) in [(&[GO, STAY][..], true), (&[GO], false)] {
+        let dir = scratch(if leaves { "probe-stay" } else { "probe-old" });
+        let mut cmd = fake("hang", &dir);
+        cmd.stdin(Stdio::piped()).stdout(Stdio::null());
+        std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+        let mut c = cmd.spawn().unwrap();
+        let mut server = c.stdin.take().unwrap();
+        server.write_all(said).unwrap();
+        let end = Instant::now() + Duration::from_secs(20);
+        while !dir.join("pid").exists() && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let held = held_pid(&dir);
+        assert!(c.try_wait().unwrap().is_none(), "left before its server");
+        drop(server);
+        let end = Instant::now() + Duration::from_secs(if leaves { 10 } else { 1 });
+        while c.try_wait().unwrap().is_none() && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let left = c.try_wait().unwrap().is_some();
+        if !left {
+            unsafe { libc::kill(-(c.id() as libc::pid_t), libc::SIGKILL) };
+            let _ = c.wait();
+        }
+        assert_eq!(left, leaves);
+        assert!(exits_soon(held), "pid {held} stayed");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }
 
 /// A child that can't be confined never gets [`GO`] and is gone when `start` returns.
