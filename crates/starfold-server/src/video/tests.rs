@@ -1310,6 +1310,30 @@ fn a_viewer_that_stops_acking_is_resynced() {
     }
 }
 
+/// `deliver` holds a viewer's route while it hands it a picture.
+#[test]
+fn a_stall_waits_for_a_picture_being_delivered() {
+    let (_hub, mut eng, c, mut rx) = watching(true);
+    push(&mut eng);
+    assert_eq!(videos(&drain(&mut rx)).len(), 1);
+    wait(&c, 4100);
+    let flags = || {
+        let [started, key] = [&c.started, &c.needs_keyframe].map(|f| f.load(Ordering::Relaxed));
+        (started, key, c.inflight.lock().len())
+    };
+    let clients = [c.clone()];
+    let delivering = c.route.lock();
+    let meanwhile = std::thread::scope(|s| {
+        s.spawn(|| flow_ok(&clients, 33.0));
+        std::thread::sleep(Duration::from_millis(100));
+        let meanwhile = flags();
+        drop(delivering);
+        meanwhile
+    });
+    assert_eq!(meanwhile, (true, false, 1));
+    assert_eq!(flags(), (false, true, 0));
+}
+
 /// The bound: a viewer whose acks stop while a keyframe is on its way is resynced in the
 /// first capture turn more than STALL_MS after its last ack or that keyframe, whichever is later.
 #[test]

@@ -1888,6 +1888,9 @@ fn flow_ok(clients: &[Arc<Client>], interval_ms: f64) -> bool {
                 n,
                 silence
             );
+            // Not halfway through `deliver`: a keyframe sent between these would clear the
+            // request, and the viewer would wait for a keyframe nobody asks for.
+            let _route = c.route.lock();
             c.inflight.lock().clear();
             c.needs_keyframe.store(true, Ordering::Relaxed);
             c.started.store(false, Ordering::Relaxed);
