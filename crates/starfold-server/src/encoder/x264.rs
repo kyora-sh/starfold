@@ -157,7 +157,7 @@ impl X264 {
             param.analyse.i_me_range = 64;
             // Per-macroblock "unchanged" hints from X damage let x264 skip analysis.
             param.analyse.b_mb_info = (!crate::compat::is_set("STARFOLD_NO_MBINFO")) as i32;
-            // Still blocks are then coded again only to get better; the paint-over codes them all.
+            // Still blocks are then coded again only where that can sharpen them.
             // x264 turns it off with deblocking or AQ, so only ultrafast has it.
             #[cfg(x264_true_qp)]
             {

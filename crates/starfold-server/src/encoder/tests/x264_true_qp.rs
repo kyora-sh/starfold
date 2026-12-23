@@ -25,6 +25,8 @@ struct Coded {
     last: Vec<u8>,
     /// Whether the opened encoder keeps the true QP.
     keeps: bool,
+    /// Per picture, the blocks not copied; only with `b_mb_info_update`.
+    coded: Vec<usize>,
 }
 
 /// A picture that stays still but for the edits, coded at each step.
@@ -148,6 +150,10 @@ fn code_with(
         psnr: 10.0 * (255.0 * 255.0 * (W * H) as f64 / error).log10(),
         last,
         keeps,
+        coded: maps
+            .iter()
+            .map(|map| map.iter().filter(|&&info| info == 0).count())
+            .collect(),
     }
 }
 
@@ -172,6 +178,20 @@ fn a_paint_over_codes_still_blocks_again_at_their_own_qp() {
     ];
     let sizes = code(true, 1, &steps).sizes;
     assert!(sizes[1] < 20 && sizes[2] > 50 && sizes[3] < 20, "{sizes:?}");
+}
+
+/// Another look at a block that needed no residual the last time gains nothing.
+#[test]
+fn a_paint_over_codes_only_blocks_with_a_residual_again() {
+    let mut steps = vec![(24.0, Some(12), None)];
+    for _ in 0..3 {
+        steps.extend([(30.0, None, None), (24.0, Some(12), None)]);
+    }
+    let update = |param: &mut ffi::x264_param_t| param.analyse.b_mb_info_update = 1;
+    let kept = code_with(c"ultrafast", update, true, 1, &steps);
+    let (coded, all) = (&kept.coded, W * H / 256);
+    assert_eq!((coded[1], coded[2], coded[3]), (0, all, 0));
+    assert!(coded[4] < all / 4 && coded[6] <= coded[4], "{coded:?}");
 }
 
 /// A still block among moving ones is coded with a residual, so its old QP no longer holds.

@@ -38,6 +38,7 @@ vcpkg_from_gitlab(
         0012-Let-the-caller-choose-which-references-to-retain.patch
         0013-Keep-the-QP-a-constant-macroblock-was-coded-at-while.patch
         0014-Report-the-average-QP-a-picture-was-coded-at.patch
+        0015-Copy-still-macroblocks-without-a-residual-at-a-forc.patch
 )
 
 function(mark_modified path)

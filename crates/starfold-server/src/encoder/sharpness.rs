@@ -11,7 +11,8 @@ const REFINE_COST_RANGE: (f64, f64) = (1.0, 15.0);
 
 /// How coarse each macroblock still is, and what sharpening them costs. A QP step costs the
 /// same below 28 and less and less above it, down to almost nothing at 51 (1080p text,
-/// measured). A fixed QP reaches every macroblock whatever changed, so all of them count.
+/// measured). A fixed QP reaches every macroblock coarser than it, changed or not, so all of
+/// those count.
 pub(crate) struct Sharpness {
     /// No macroblock is coarser than this.
     pub(crate) qp: Vec<u8>,
