@@ -119,6 +119,48 @@ mod linux {
             devices: ONE,
             run: a_program_without_helpers_has_none,
         },
+        Case {
+            name: "a_device_the_probe_refused_is_left_alone",
+            fault: "refuse@0",
+            within: PROBE,
+            devices: TWO,
+            run: a_device_the_probe_refused_is_left_alone,
+        },
+        Case {
+            name: "a_device_that_refuses_a_stream_is_passed_over",
+            fault: "refuse@0",
+            within: PREFLIGHT,
+            devices: TWO,
+            run: the_next_device_is_used,
+        },
+        Case {
+            name: "another_gpu_than_the_probes_is_refused",
+            fault: "other@0",
+            within: STREAM,
+            devices: ONE,
+            run: || another_than_the_probes_is_refused("Another GPU"),
+        },
+        Case {
+            name: "a_gpu_that_is_gone_is_refused",
+            fault: "gone@0",
+            within: STREAM,
+            devices: ONE,
+            run: || another_than_the_probes_is_refused("no CUDA device 0"),
+        },
+        Case {
+            name: "nothing_opens_without_a_probe",
+            fault: "",
+            within: STREAM,
+            devices: ONE,
+            run: nothing_opens_without_a_probe,
+        },
+        Case {
+            name: "the_first_good_device_is_used",
+            fault: "",
+            within: STREAM,
+            devices: TWO,
+            run: the_first_good_device_is_used,
+        },
     ];
 
     const WITHOUT_HELPERS: &str = "a_program_without_helpers_has_none";
@@ -199,7 +241,7 @@ mod linux {
             fault: "other@0",
             within: STREAM,
             devices: ONE,
-            run: another_driver_than_the_probes_is_refused,
+            run: || another_than_the_probes_is_refused("(Another driver)"),
         },
         Case {
             name: "nothing_opens_without_a_probe",
@@ -220,7 +262,7 @@ mod linux {
             fault: "other@0",
             within: PREFLIGHT,
             devices: TWO,
-            run: another_driver_is_left_alone,
+            run: the_next_device_is_used,
         },
         Case {
             name: "a_hang_in_the_probe_costs_its_device",
@@ -560,10 +602,17 @@ mod linux {
         assert_no_driver_here();
     }
 
-    /// Opens a stream and checks that its helper has the device `node` open and no other one.
-    fn streams_from(node: &str) {
+    /// Opens a stream and checks that it comes from device `n`: NVENC's fake says so in each
+    /// picture, for VA-API the helper has that device open and no other one.
+    fn streams_from(n: u8) {
         let mut enc = open_at(SIZE).unwrap();
-        assert_eq!(frame(enc.as_mut(), 1, true).unwrap().len(), 1);
+        let data = &frame(enc.as_mut(), 1, true).unwrap()[0].data;
+        assert_eq!(off(), None);
+        if backend() == Backend::Nvenc {
+            assert_eq!(data[data.len() - 2], n | 0x80);
+            return;
+        }
+        let node = format!("renderD{}", 128 + u32::from(n));
         let helper = children(std::process::id())[0];
         let open: Vec<_> = std::fs::read_dir(format!("/proc/{helper}/fd"))
             .unwrap()
@@ -572,15 +621,14 @@ mod linux {
             .filter(|f| f.starts_with("renderD"))
             .collect();
         assert!(
-            !open.is_empty() && open.iter().all(|f| f == node),
+            !open.is_empty() && open.iter().all(|f| *f == node),
             "{open:?}"
         );
-        assert_eq!(off(), None);
     }
 
     fn the_first_good_device_is_used() {
         assert_eq!(probe().len(), 2);
-        streams_from("renderD128");
+        streams_from(0);
     }
 
     /// The first device fails the probe, which says so for it alone, and the second streams.
@@ -591,7 +639,7 @@ mod linux {
         };
         assert!(d.device.as_ref().unwrap().ends_with("renderD128"), "{d:?}");
         assert!(d.reason.contains(why), "{d:?}");
-        streams_from("renderD129");
+        streams_from(1);
     }
 
     /// Neither the probe nor the check before a stream waits for the driver to be unloaded.
@@ -606,32 +654,32 @@ mod linux {
         assert_eq!(off(), None);
     }
 
-    /// The first device shows garbage in the probe and none later.
+    /// The first device fails the probe and nothing later.
     fn a_device_the_probe_refused_is_left_alone() {
         assert_eq!(probe().len(), 1);
-        streams_from("renderD129");
+        streams_from(1);
     }
 
-    /// The first device passes the probe and has another driver after it.
-    fn another_driver_is_left_alone() {
+    /// The first device passes the probe and is refused when a stream opens.
+    fn the_next_device_is_used() {
         assert_eq!(probe().len(), 2);
-        streams_from("renderD129");
+        streams_from(1);
     }
 
-    /// The node belongs to another device by the time the stream opens. It isn't tried again.
-    fn another_driver_than_the_probes_is_refused() {
+    /// The device is another one by the time the stream opens. It isn't tried again.
+    fn another_than_the_probes_is_refused(now: &str) {
         let why = open().err().unwrap().0;
-        assert!(why.contains("another driver now"), "{why}");
-        assert!(why.contains("(Another driver)"), "{why}");
+        assert!(why.contains("changed since the probe"), "{why}");
+        assert!(why.contains(now), "{why}");
         let why = open_at((640, 480)).err().unwrap().0;
-        assert!(why.contains("still has the same driver"), "{why}");
+        assert!(why.contains("or it changed since"), "{why}");
         assert_eq!(off(), None);
         assert_no_driver_here();
     }
 
     fn nothing_opens_without_a_probe() {
         let why = open_at(SIZE).err().unwrap().0;
-        assert!(why.contains("no device passed the VA-API probe"), "{why}");
+        assert!(why.contains("no device passed the"), "{why}");
         assert_no_driver_here();
     }
 

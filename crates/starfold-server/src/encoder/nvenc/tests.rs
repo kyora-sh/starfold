@@ -413,7 +413,8 @@ fn av1_output_needs_a_frame_of_the_asked_type() {
 fn child_sessions_need_a_device_ordinal() {
     for bad in [
         "h264:160x160@30,0,0,30,24,cuda",
-        "h264:160x160@30,0,0,30,24,-1",
+        "h264:160x160@30,0,0,30,24,0",
+        "h264:160x160@30,0,0,30,24,cuda:-1 A GPU",
         "h264:160x160@30,0,0,30,24",
     ] {
         assert!(
@@ -767,7 +768,7 @@ fn layouts_match_the_nvenc_header() {
 fn hardware_smoke() {
     for codec in [Codec::H264, Codec::Hevc, Codec::Av1] {
         let c = cfg(codec, 1280, 720, 4000);
-        match open_on(DEVICE, &c) {
+        match open_on(0, &c) {
             Ok(mut enc) => {
                 hw::sample(&mut enc, 1280, 720).unwrap();
                 eprintln!("{codec:?}: ok");

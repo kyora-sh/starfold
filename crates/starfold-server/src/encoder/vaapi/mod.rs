@@ -29,7 +29,7 @@ use super::caps::{
     Acceleration, Chroma, EncoderCapability, EncoderLimits, PixelFormat, Probe as Found,
     ProbeProvider, ProbeStatus, ProfileCapability,
 };
-use super::remote::{self, Kind, Policy, TIMING};
+use super::remote::{self, Kind, Policy, MOVED, TIMING};
 use super::{
     hw, isolate, AccessUnit, Backend, Codec, EncodeError, EncodeOptions, EncoderConfig, FrameView,
     RateConfig, VideoEncoder,
@@ -45,7 +45,7 @@ use session::{choose, Session};
 use std::ffi::c_int;
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::OnceLock;
 
 /// VA-API as its helpers run it.
 static KIND: Kind = Kind {
@@ -57,20 +57,6 @@ static KIND: Kind = Kind {
 
 /// This process's VA-API.
 static POLICY: Policy = Policy::new(&KIND, TIMING);
-
-/// How the refusal of a device starts that has another driver than the probe found.
-const MOVED: &str = "it has another driver now";
-
-/// The devices the probe verified each codec on, in the order it listed them.
-static VERIFIED: Mutex<Vec<(Codec, String)>> = Mutex::new(Vec::new());
-
-fn verified(codec: Codec) -> Vec<String> {
-    let v = VERIFIED.lock().unwrap_or_else(|e| e.into_inner());
-    v.iter()
-        .filter(|(c, _)| *c == codec)
-        .map(|(_, d)| d.clone())
-        .collect()
-}
 
 /// A device as the probe and the helpers name it: its render node and the driver on it.
 fn label(node: &str, vendor: &str) -> String {
@@ -98,26 +84,6 @@ fn driver_on(device: &str) -> Result<VaDriver, EncodeError> {
     }
     std::mem::forget(drv);
     Err(EncodeError(format!("{MOVED}: {now}")))
-}
-
-/// Leaves `device` alone until the next probe, so that no other size starts its new driver.
-fn forget(device: &str) {
-    let mut v = VERIFIED.lock().unwrap_or_else(|e| e.into_inner());
-    v.retain(|(_, d)| d != device);
-}
-
-/// Keeps the devices in `caps` that can carry a stream, by the registry's own rule.
-fn remember(caps: &[EncoderCapability]) {
-    let devices = caps
-        .iter()
-        .map(|c| EncoderCapability {
-            implemented: true,
-            ..c.clone()
-        })
-        .filter(EncoderCapability::eligible)
-        .map(|c| (c.codec, c.device_id))
-        .collect();
-    *VERIFIED.lock().unwrap_or_else(|e| e.into_inner()) = devices;
 }
 
 /// The probe in processes of its own, for [`open`] to keep to what it verifies.
@@ -167,7 +133,7 @@ impl ProbeProvider for Devices {
             Ok(nodes) => gather(nodes.iter().zip(self.each(&nodes))),
             Err(e) => Found::failed(Backend::Vaapi, e),
         };
-        remember(&found.caps);
+        POLICY.remember(&found.caps);
         found
     }
 
@@ -628,30 +594,7 @@ fn open_on(node: &Path, cfg: &EncoderConfig) -> Result<Box<dyn VideoEncoder>, En
 /// hangs there turns VA-API off, as while streaming. The server itself never loads or calls the
 /// driver.
 pub fn open(cfg: &EncoderConfig) -> Result<Box<dyn VideoEncoder>, EncodeError> {
-    POLICY.has_helpers()?;
-    let mut why = Vec::new();
-    for device in verified(cfg.codec) {
-        if off().is_some() {
-            break;
-        }
-        match POLICY.open(cfg, &device) {
-            Ok(e) => return Ok(Box::new(e)),
-            Err(e) => {
-                if e.0.contains(MOVED) {
-                    forget(&device);
-                }
-                why.push(format!("{device}: {e}"));
-            }
-        }
-    }
-    Err(EncodeError(match off() {
-        Some(off) => off,
-        None if why.is_empty() => format!(
-            "no device passed the VA-API probe for {:?} and still has the same driver",
-            cfg.codec
-        ),
-        None => why.join("; "),
-    }))
+    Ok(Box::new(POLICY.open(cfg)?))
 }
 
 /// The helper's side of [`open`]: serves the session the server asks for, on its device.

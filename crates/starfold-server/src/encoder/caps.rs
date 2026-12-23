@@ -391,6 +391,11 @@ pub fn host_providers(
                 v.push(super::vaapi::provider(c));
                 continue;
             }
+            #[cfg(any(target_os = "linux", windows))]
+            if b == Backend::Nvenc {
+                v.push(super::nvenc::provider(c));
+                continue;
+            }
             v.push(Box::new(c));
         } else if matches!(b, Backend::Vaapi | Backend::Nvenc) {
             v.push(Box::new(NoHelper(b)));

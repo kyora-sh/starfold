@@ -19,7 +19,7 @@ use super::caps::{
     ProbeProvider, ProbeStatus, ProfileCapability,
 };
 use super::remote::{self, Kind, Policy, TIMING};
-use super::{hw, Backend, Codec, EncodeError, EncoderConfig, VideoEncoder};
+use super::{hw, isolate, Backend, Codec, EncodeError, EncoderConfig, VideoEncoder};
 use driver::NvDriver;
 use ffi::guid;
 use ffi::{
@@ -331,6 +331,30 @@ impl Probing<'_> {
     }
 }
 
+/// The probe in a process of its own, for [`open`] to keep to the devices it verifies.
+pub fn provider(child: isolate::Child) -> Box<dyn ProbeProvider> {
+    Box::new(Remembered(child))
+}
+
+struct Remembered(isolate::Child);
+
+impl ProbeProvider for Remembered {
+    fn backend(&self) -> Backend {
+        self.0.backend()
+    }
+
+    fn probe(&self) -> Found {
+        let found = self.0.probe();
+        POLICY.remember(&found.caps);
+        found
+    }
+
+    fn bounded(&self) -> bool {
+        self.0.bounded()
+    }
+}
+
+/// Every device in this process, one after the other.
 pub struct Probe;
 
 impl ProbeProvider for Probe {
@@ -427,42 +451,42 @@ impl remote::helper::Served for Session {
 }
 
 fn open_on(device: c_int, cfg: &EncoderConfig) -> Result<Session, EncodeError> {
-    NvDriver::open(device).and_then(|d| Session::new(Box::new(d), cfg))
+    NvDriver::open(device, None).and_then(|d| Session::new(Box::new(d), cfg))
 }
 
-/// The CUDA device sessions open on.
-const DEVICE: c_int = 0;
-
-/// The CUDA device a session is asked for on.
+/// The number in a device's [`ffi::Cuda::label`].
 fn ordinal(device: &str) -> Option<c_int> {
-    device.parse().ok().filter(|&d| d >= 0)
+    let (number, _) = device.strip_prefix("cuda:")?.split_once(' ')?;
+    number.parse().ok().filter(|&d| d >= 0)
 }
 
-/// Opens an NVENC encoder for `cfg` in a helper process, on the first CUDA device. Each new
-/// session is first opened and run in a child process; one that crashes or fails there is
-/// never streamed from, and the caller falls back to its next encoder; one that hangs there
-/// turns NVENC off, as while streaming. The server itself never loads or calls the driver.
+/// A session for `cfg` on `device`, if the probe found the same GPU under its number.
+fn open_named(device: &str, cfg: &EncoderConfig) -> Result<Session, EncodeError> {
+    let i = ordinal(device).ok_or_else(|| EncodeError(format!("no CUDA device {device:?}")))?;
+    let drv = NvDriver::open(i, Some(device))?;
+    Session::new(Box::new(drv), cfg)
+}
+
+/// Opens an NVENC encoder for `cfg` in a helper process, on the first device that takes it of
+/// those the probe verified its codec on. On each, each new session is first opened and run in a
+/// child process; one that crashes or fails there is never streamed from, and the caller falls
+/// back to its next encoder; one that hangs there turns NVENC off, as while streaming. The server
+/// itself never loads or calls the driver.
 pub fn open(cfg: &EncoderConfig) -> Result<Box<dyn VideoEncoder>, EncodeError> {
-    Ok(Box::new(POLICY.open(cfg, &DEVICE.to_string())?))
+    Ok(Box::new(POLICY.open(cfg)?))
 }
 
 /// The helper's side of [`open`]: serves the session the server asks for, on its device.
 pub fn helper_main() -> i32 {
-    remote::helper::serve_here(|cfg, o| {
-        let device = ordinal(&o.device)
-            .ok_or_else(|| EncodeError(format!("no CUDA device {:?}", o.device)))?;
-        let drv = NvDriver::open(device)?;
-        let name = drv.name.clone();
-        Ok((Session::new(Box::new(drv), cfg)?, name))
-    })
+    remote::helper::serve_here(|cfg, o| Ok((open_named(&o.device, cfg)?, o.device.clone())))
 }
 
 /// The child's side of [`open`]: opens the session `spec` names on its device and
 /// encodes a sample, in-process.
 pub fn child_session(spec: &str) -> Result<(), String> {
     let (cfg, device) = hw::parse_spec(Backend::Nvenc, spec)
-        .and_then(|(c, d)| Some((c, ordinal(&d)?)))
+        .filter(|(_, d)| ordinal(d).is_some())
         .ok_or_else(|| format!("bad session {spec:?}"))?;
-    let mut enc = open_on(device, &cfg)?;
+    let mut enc = open_named(&device, &cfg)?;
     hw::sample(&mut enc, cfg.width, cfg.height).map_err(String::from)
 }

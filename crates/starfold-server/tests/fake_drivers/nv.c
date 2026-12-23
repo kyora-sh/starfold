@@ -1,11 +1,14 @@
-// a libcuda and a libnvidia-encode (each a copy of this file) with one H.264 encoder that codes
-// a picture as its headers and one byte taken from its luma.
+// a libcuda and a libnvidia-encode (each a copy of this file) with one H.264 encoder on each of
+// one or two GPUs, that codes a picture as its headers, its GPU's number and one byte taken from
+// its luma. besides the faults of fault.h, it can refuse a picture (refuse), be another GPU than
+// before, which hangs when it is asked for more than its name (other@0), or be gone (gone@0).
 #include "fault.h"
 
 enum { OK = 0, INVALID_PARAM = 8, WIDTH_MAX = 16, HEIGHT_MAX = 17, FORCE_IDR = 2, NV12 = 1 };
 
 typedef struct { uint32_t a; uint16_t b, c; uint8_t d[8]; } Guid;
 typedef struct { uint32_t version, which; } Caps;
+typedef struct { uint32_t version, type; int *gpu; } Open;
 typedef struct { uint32_t version; Guid codec, preset; uint32_t width, height; } Init;
 typedef struct { uint32_t version, width, height, heap, format, reserved; void *buffer; } Input;
 typedef struct { uint32_t version, size, heap, reserved; void *buffer; } Output;
@@ -26,23 +29,42 @@ static const uint8_t P[] = {0, 0, 0, 1, 0x41, 0x9a, 0x02};
 
 static uint8_t *input, out[64];
 static uint32_t width, height, size;
-static char session;
+static int gpus[] = {0, 1}, gpu;
 
-__attribute__((constructor)) static void loaded(void) { strcpy(device, "cuda:0"); }
+static void on(int i) { snprintf(device, sizeof device, "cuda:%d", gpu = i); }
+
+__attribute__((constructor)) static void loaded(void) { on(0); }
 
 int cuInit(unsigned flags) {
     say("a fake CUDA\n");
     if (faulty("init")) hang();
     return OK;
 }
-int cuDeviceGetCount(int *n) { *n = 1; return OK; }
-int cuDeviceGet(int *d, int i) { *d = i; return i != 0; }
-int cuDeviceGetName(char *name, int n, int d) { snprintf(name, n, "Fake GPU"); return OK; }
-int cuCtxCreate_v2(void **c, unsigned flags, int d) { *c = &session; return OK; }
-int cuCtxPopCurrent_v2(void **c) { *c = &session; return OK; }
+int cuDeviceGetCount(int *n) {
+    const char *nodes = getenv("FAKE_NODES");
+    *n = faulty("gone") ? 0 : nodes && strstr(nodes, "/two") ? 2 : 1;
+    return OK;
+}
+int cuDeviceGet(int *d, int i) { *d = i; return OK; }
+int cuDeviceGetName(char *name, int n, int d) {
+    on(d);
+    snprintf(name, n, faulty("other") ? "Another GPU" : "Fake GPU");
+    return OK;
+}
+int cuDeviceGetPCIBusId(char *id, int n, int d) { snprintf(id, n, "0000:0%d:00.0", d + 1); return OK; }
+int cuCtxCreate_v2(void **c, unsigned flags, int d) {
+    if (faulty("other")) hang();
+    *c = &gpus[d];
+    return OK;
+}
+int cuCtxPopCurrent_v2(void **c) { *c = NULL; return OK; }
 int cuCtxDestroy_v2(void *c) { return OK; }
 
-static int open_session(void *params, void **enc) { *enc = &session; return OK; }
+static int open_session(Open *params, void **enc) {
+    on(*params->gpu);
+    *enc = &gpus[gpu];
+    return OK;
+}
 static int one_codec(void *e, uint32_t *n) { *n = 1; return OK; }
 static int codecs(void *e, Guid *g, uint32_t room, uint32_t *n) { *g = H264; *n = 1; return OK; }
 static int one_of(void *e, Guid c, uint32_t *n) { *n = 1; return OK; }
@@ -71,10 +93,11 @@ static int lock_input(void *e, LockedInput *l) {
     return OK;
 }
 static int encode(void *e, Picture *p) {
-    if (p->width != width || p->height != height) return INVALID_PARAM;
+    if (p->width != width || p->height != height || faulty("refuse")) return INVALID_PARAM;
     int idr = p->flags & FORCE_IDR;
     size = idr ? sizeof IDR : sizeof P;
     memcpy(out, idr ? IDR : P, size);
+    out[size++] = gpu | 0x80;
     out[size++] = input[0] | 0x80;
     return OK;
 }

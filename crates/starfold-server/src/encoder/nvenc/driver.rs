@@ -3,6 +3,7 @@
 
 use super::ffi::{self, Api, Config, Cuda, Enc, Guid, InitParams};
 use crate::encoder::hw::write_nv12;
+use crate::encoder::remote::MOVED;
 use crate::encoder::{EncodeError, FrameView};
 use std::ffi::{c_int, c_void};
 use std::ptr;
@@ -25,8 +26,6 @@ pub trait Driver: Send {
 
 /// An encode session on its own CUDA context.
 pub struct NvDriver {
-    /// The device, as the probe names it.
-    pub name: String,
     api: Api,
     cuda: Cuda,
     ctx: *mut c_void,
@@ -40,15 +39,24 @@ pub struct NvDriver {
 unsafe impl Send for NvDriver {}
 
 impl NvDriver {
-    pub fn open(device: c_int) -> Result<NvDriver, EncodeError> {
+    /// Opens the CUDA device `device`, only if it still has the label `wanted` where that is
+    /// given.
+    pub fn open(device: c_int, wanted: Option<&str>) -> Result<NvDriver, EncodeError> {
         let api = Api::load().map_err(EncodeError)?;
         let cuda = Cuda::load().map_err(EncodeError)?;
-        if !(0..cuda.count().map_err(EncodeError)?).contains(&device) {
-            return Err(EncodeError(format!("no CUDA device {device}")));
+        let there = (0..cuda.count().map_err(EncodeError)?).contains(&device);
+        let now = match there {
+            true => cuda.label(device),
+            false => format!("no CUDA device {device}"),
+        };
+        if wanted.is_some_and(|w| w != now) {
+            return Err(EncodeError(format!("{MOVED}: {now}")));
+        }
+        if !there {
+            return Err(EncodeError(now));
         }
         let ctx = cuda.context(device).map_err(EncodeError)?;
         let mut d = NvDriver {
-            name: cuda.label(device),
             api,
             cuda,
             ctx,

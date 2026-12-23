@@ -9,6 +9,7 @@
 #include <string.h>
 #include <unistd.h>
 
+// the device a call is about, as the server names it.
 static char device[256];
 static int pictures;
 
