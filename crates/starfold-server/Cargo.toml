@@ -156,6 +156,11 @@ windows = { version = "0.101", features = [
 ] }
 windows-core = "0.101"
 
+# Runs itself again as the server's helpers, so it has a main of its own.
+[[test]]
+name = "vaapi_helper"
+harness = false
+
 [dev-dependencies]
 tokio-tungstenite = { version = "0.29", default-features = false, features = [
 	"handshake",

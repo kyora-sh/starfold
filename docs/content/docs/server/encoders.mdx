@@ -31,7 +31,7 @@ A protocol 1 viewer decodes only H.264. A build without an H.264 encoder (the de
 
 `--encoder` also takes `libaom`, `x264` (in the x264 build) or `videotoolbox` (macOS hardware). With `--encoder x264`, every viewer gets x264.
 
-The VA-API (Linux), NVENC (Linux, Windows), Media Foundation (Windows) and Intel Quick Sync (`qsv`, 64-bit Windows) encoders are experimental: start with `--experimental-hw-probes` and name one with `--encoder vaapi`, `nvenc`, `mediafoundation` or `qsv`. `auto` never picks them. `/stats` shows what the probe found.
+The VA-API (Linux), NVENC (Linux, Windows), Media Foundation (Windows) and Intel Quick Sync (`qsv`, 64-bit Windows) encoders are experimental: start with `--experimental-hw-probes` and name one with `--encoder vaapi`, `nvenc`, `mediafoundation` or `qsv`. `auto` never picks them. `/stats` shows what the probe found. VA-API and Quick Sync run in helper processes: when the driver hangs or crashes, starfold ends the helper and the stream goes on in software.
 
 ```sh
 starfold --experimental-hw-probes --encoder vaapi

@@ -1,7 +1,17 @@
 //! VA-API: discovery of every render node's encode entrypoints, and EXPERIMENTAL
 //! H.264, HEVC and AV1 encoders (8-bit 4:2:0, IDR + P, one reference). libva is loaded
-//! at runtime so hosts without it start as usual. None of this has run on real
-//! hardware yet: `--encoder auto` never picks it, only `--encoder vaapi` does.
+//! at runtime so hosts without it start as usual.
+//!
+//! The driver is only ever loaded and called in another process: the probe's child, and for
+//! streaming one helper per encoder ([`remote`]), which the server kills when it stops
+//! answering. A driver that hangs or crashes costs its helper, not the server.
+//!
+//! On real hardware, H.264 and HEVC have encoded for a minute each on an AMD Vega GPU (Mesa,
+//! #55, #57), and streams have run for minutes on an Intel N97 (H.264, #70) and on a virtual
+//! function of an Intel N100 (#65), both with Intel's media driver. That N100 was reset twice:
+//! by low-power encoding at constant bitrate (#60), and once more on the full entrypoint for a
+//! reason not found. AV1 has never run on a device. So `--encoder auto` never picks VA-API,
+//! only `--encoder vaapi` does.
 
 mod av1;
 mod bits;
@@ -17,7 +27,11 @@ use super::caps::{
     Acceleration, Chroma, EncoderCapability, EncoderLimits, PixelFormat, Probe as Found,
     ProbeProvider, ProbeStatus, ProfileCapability,
 };
-use super::{hw, Backend, Codec, EncodeError, EncoderConfig, VideoEncoder};
+use super::remote::{self, proc, Device, Kind, Policy, Remote, TIMING};
+use super::{
+    hw, isolate, AccessUnit, Backend, Codec, EncodeError, EncodeOptions, EncoderConfig, FrameView,
+    RateConfig, VideoEncoder,
+};
 use driver::{Driver, VaDriver};
 use ffi::{
     VAConfigAttrib, VADisplay, VAStatus, Va, ATTRIB_MAX_HEIGHT, ATTRIB_MAX_WIDTH,
@@ -28,6 +42,22 @@ use session::{choose, Session};
 use std::ffi::c_int;
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+/// VA-API as its helpers run it.
+static KIND: Kind = Kind {
+    backend: Backend::Vaapi,
+    name: "VA-API",
+    codecs: &[Codec::H264, Codec::Hevc, Codec::Av1],
+};
+
+/// This process's VA-API.
+static POLICY: Policy = Policy::new(&KIND, TIMING);
+
+/// Why VA-API is off in this process, as it stands now.
+pub fn off() -> Option<String> {
+    POLICY.off()
+}
 
 /// More than any driver reports; bounds what we allocate for its lists.
 const MAX_LIST: c_int = 256;
@@ -284,10 +314,19 @@ impl ProbeProvider for Probe {
     }
 }
 
+static NODES: OnceLock<PathBuf> = OnceLock::new();
+
+/// Looks for render nodes in `dir` from now on, for the tests that bring a driver of their
+/// own.
+pub fn render_nodes_in(dir: PathBuf) {
+    let _ = NODES.set(dir);
+}
+
 /// The render nodes in `/dev/dri`, sorted.
 fn render_nodes() -> Result<Vec<PathBuf>, String> {
-    let mut nodes: Vec<PathBuf> = std::fs::read_dir("/dev/dri")
-        .map_err(|e| format!("no /dev/dri: {e}"))?
+    let dir = NODES.get().map_or(Path::new("/dev/dri"), PathBuf::as_path);
+    let mut nodes: Vec<PathBuf> = std::fs::read_dir(dir)
+        .map_err(|e| format!("no {}: {e}", dir.display()))?
         .flatten()
         .map(|e| e.path())
         .filter(|p| {
@@ -352,16 +391,58 @@ fn verify(c: &mut EncoderCapability, node: &Path) {
 }
 
 /// A session for `cfg` on `drv`.
-pub(super) fn session(
-    mut drv: Box<dyn Driver>,
+fn session(
+    drv: Box<dyn Driver>,
     cfg: &EncoderConfig,
 ) -> Result<Box<dyn VideoEncoder>, EncodeError> {
+    served(drv, cfg).map(|s| s.enc)
+}
+
+/// A session as its helper serves it.
+struct Served {
+    enc: Box<dyn VideoEncoder>,
+    low_power: bool,
+}
+
+impl remote::helper::Served for Served {
+    const BACKEND: Backend = Backend::Vaapi;
+
+    fn low_power(&self) -> Option<bool> {
+        Some(self.low_power)
+    }
+}
+
+impl VideoEncoder for Served {
+    fn set_rate(&mut self, rate: RateConfig) -> Result<(), EncodeError> {
+        self.enc.set_rate(rate)
+    }
+
+    fn encode(
+        &mut self,
+        f: &FrameView<'_>,
+        opts: EncodeOptions<'_>,
+    ) -> Result<Vec<AccessUnit>, EncodeError> {
+        self.enc.encode(f, opts)
+    }
+
+    fn drain(&mut self) -> Result<Vec<AccessUnit>, EncodeError> {
+        self.enc.drain()
+    }
+
+    fn holds_cap(&self) -> bool {
+        self.enc.holds_cap()
+    }
+}
+
+fn served(mut drv: Box<dyn Driver>, cfg: &EncoderConfig) -> Result<Served, EncodeError> {
     let size = (cfg.width, cfg.height);
-    Ok(match cfg.codec {
+    let low_power;
+    let enc: Box<dyn VideoEncoder> = match cfg.codec {
         Codec::H264 => {
             let mut c = choose(drv.as_mut(), h264::PROFILES, size, &[])?;
             let slices = h264::H264::wants_slice_headers(&drv.vendor());
             c.packed = h264::H264::packed(c.packed, slices);
+            low_power = c.low_power();
             Box::new(Session::new(drv, &c, cfg, |c, rc| {
                 h264::H264::new(c, cfg, rc)
             })?)
@@ -369,6 +450,7 @@ pub(super) fn session(
         Codec::Hevc => {
             let mut c = choose(drv.as_mut(), hevc::PROFILES, size, hevc::EXTRA)?;
             c.packed = hevc::Hevc::packed(c.packed);
+            low_power = c.low_power();
             Box::new(Session::new(drv, &c, cfg, |c, rc| {
                 hevc::Hevc::new(c, cfg, rc)
             })?)
@@ -376,45 +458,72 @@ pub(super) fn session(
         Codec::Av1 => {
             let mut c = choose(drv.as_mut(), av1::PROFILES, size, av1::EXTRA)?;
             c.packed = av1::Av1::packed(c.packed);
+            low_power = c.low_power();
             Box::new(Session::new(drv, &c, cfg, |c, rc| {
                 av1::Av1::new(c, cfg, rc)
             })?)
         }
         #[allow(unreachable_patterns)]
         c => return Err(EncodeError(format!("VA-API has no {c:?} encoder"))),
-    })
+    };
+    Ok(Served { enc, low_power })
 }
 
 fn open_on(node: &Path, cfg: &EncoderConfig) -> Result<Box<dyn VideoEncoder>, EncodeError> {
     VaDriver::open(node).and_then(|d| session(Box::new(d), cfg))
 }
 
-/// Opens a VA-API encoder for `cfg` on the first render node that takes it. On each
-/// node, each new session is first opened and run in a child process (when this
-/// executable takes `--probe-encoders`); one that crashes, hangs or fails there is never
-/// opened here, and the caller falls back to its next encoder.
+/// Opens a VA-API encoder for `cfg` in a helper process, on the first render node that takes
+/// it. On each node, each new session is first opened and run in a child process; one that
+/// crashes or fails there is never streamed from, and the caller falls back to its next
+/// encoder; one that hangs there turns VA-API off, as while streaming. The server itself never
+/// loads or calls the driver.
 pub fn open(cfg: &EncoderConfig) -> Result<Box<dyn VideoEncoder>, EncodeError> {
+    if !isolate::self_exec() {
+        return Err(EncodeError(
+            "VA-API needs the helper process: this program doesn't run starfold's helpers".into(),
+        ));
+    }
     let nodes = render_nodes().map_err(EncodeError)?;
     let mut why = Vec::new();
     for node in nodes {
-        let r = hw::preflight(cfg, &node.display().to_string(), |spec| {
-            super::isolate::session(Backend::Vaapi, spec, super::caps::PROBE_TIMEOUT)
+        if off().is_some() {
+            break;
+        }
+        let name = node.display().to_string();
+        let r = hw::preflight(cfg, &name, |spec| {
+            isolate::session(Backend::Vaapi, spec, super::caps::PROBE_TIMEOUT)
         })
-        .and_then(|()| open_on(&node, cfg));
+        .and_then(|()| {
+            let spawn = |s: &proc::Section| proc::spawn_helper(Backend::Vaapi, s);
+            Remote::start(&POLICY, spawn, cfg, Device::Node(&name))
+        });
         match r {
-            Ok(e) => return Ok(e),
-            Err(e) => why.push(format!("{}: {e}", node.display())),
+            Ok(e) => return Ok(Box::new(e)),
+            Err(e) if e.0.contains(isolate::LATE) && off().is_none() => {
+                POLICY.give_up(&format!("{name}: {e}"), None);
+            }
+            Err(e) => why.push(format!("{name}: {e}")),
         }
     }
-    Err(EncodeError(if why.is_empty() {
-        "no render nodes in /dev/dri".into()
-    } else {
-        why.join("; ")
+    Err(EncodeError(match off() {
+        Some(off) => off,
+        None if why.is_empty() => "no render nodes in /dev/dri".into(),
+        None => why.join("; "),
     }))
 }
 
-/// The child's side of [`open`]: opens the session `spec` names on its node and encodes
-/// a sample, in-process.
+/// The helper's side of [`open`]: serves the session the server asks for, on its node.
+pub fn helper_main() -> i32 {
+    remote::helper::serve_here(|cfg, o| {
+        let mut drv = VaDriver::open(Path::new(&o.node))?;
+        let name = format!("{} ({})", o.node, drv.vendor());
+        Ok((served(Box::new(drv), cfg)?, name))
+    })
+}
+
+/// The preflight child's side of [`open`]: opens the session `spec` names on its node and
+/// encodes a sample, in-process.
 pub fn child_session(spec: &str) -> Result<(), String> {
     let (cfg, node) = hw::parse_spec(Backend::Vaapi, spec)
         .filter(|(_, n)| Path::new(n).is_absolute())

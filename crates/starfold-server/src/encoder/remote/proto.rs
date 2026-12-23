@@ -1,4 +1,4 @@
-//! What the server and a Quick Sync helper say to each other: length-prefixed binary
+//! What the server and an encoder helper say to each other: length-prefixed binary
 //! messages, requests on the helper's stdin, replies on its stdout. A message is a
 //! little-endian `u32` length, then that many bytes: a kind byte and its fields. Every
 //! length and count is capped, and the parsing has no `unsafe`, so a helper that writes
@@ -39,10 +39,12 @@ pub struct Open {
     /// Bytes per frame slot in the shared section: an I420 picture at the session's size.
     pub slot_size: u32,
     pub slots: u8,
-    /// The section's handle in the helper (Windows; 0 where there is none).
+    /// The section in the helper: its handle on Windows, its descriptor on Linux.
     pub section: u64,
-    /// The DXGI adapter to open on.
+    /// The DXGI adapter to open on (Windows, else 0).
     pub luid: u64,
+    /// The render node to open on (Linux, else empty).
+    pub node: String,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -84,6 +86,7 @@ pub enum Reply {
 fn codec_byte(c: Codec) -> u8 {
     match c {
         Codec::Hevc => 2,
+        Codec::Av1 => 3,
         _ => 1,
     }
 }
@@ -127,6 +130,7 @@ impl Request {
                 b.push(o.slots);
                 b.extend_from_slice(&o.section.to_le_bytes());
                 b.extend_from_slice(&o.luid.to_le_bytes());
+                put_text(&mut b, &o.node);
             }
             Request::Frame { slot, pts, key } => {
                 b.push(FRAME);
@@ -150,6 +154,7 @@ impl Request {
                 let codec = match c.u8()? {
                     1 => Codec::H264,
                     2 => Codec::Hevc,
+                    3 => Codec::Av1,
                     v => return Err(format!("unknown codec {v}")),
                 };
                 Request::Open(Open {
@@ -162,6 +167,7 @@ impl Request {
                     slots: c.u8()?,
                     section: c.u64()?,
                     luid: c.u64()?,
+                    node: c.text()?,
                 })
             }
             FRAME => Request::Frame {

@@ -19,6 +19,8 @@ pub const FLAG: &str = "--probe-encoders";
 pub const VERSION: u32 = 1;
 /// More than any probe prints; a child that writes more is not one of ours.
 const MAX_OUTPUT: u64 = 1 << 20;
+/// How the reason of a child killed at its timeout starts.
+pub const LATE: &str = "probe did not finish in";
 /// How long the child's output may stay open once it has exited or been killed.
 const CLOSE_GRACE: Duration = Duration::from_secs(1);
 /// How long a killed child may take to exit.
@@ -190,10 +192,10 @@ fn print_report(out: &mut dyn Write, backend: Backend, found: Probe) -> i32 {
 /// Where the report goes: the original stdout, with fd 1 pointed at stderr so whatever a
 /// driver prints can't be taken for it.
 #[cfg(unix)]
-fn report_sink() -> Box<dyn Write> {
+pub(super) fn report_sink() -> Box<dyn Write> {
     use std::os::fd::FromRawFd;
     unsafe {
-        let fd = libc::dup(1);
+        let fd = libc::fcntl(1, libc::F_DUPFD_CLOEXEC, 3);
         if fd < 0 || libc::dup2(2, 1) < 0 {
             return Box::new(std::io::stdout());
         }
@@ -202,7 +204,7 @@ fn report_sink() -> Box<dyn Write> {
 }
 
 #[cfg(not(unix))]
-fn report_sink() -> Box<dyn Write> {
+pub(super) fn report_sink() -> Box<dyn Write> {
     Box::new(std::io::stdout())
 }
 
@@ -269,10 +271,7 @@ pub fn run(mut cmd: Command, backend: Backend, timeout: Duration) -> Probe {
         match finished(&mut child) {
             Ok(true) => break None,
             Ok(false) if Instant::now() >= deadline => {
-                break Some(format!(
-                    "probe did not finish in {} s and was killed",
-                    timeout.as_secs()
-                ))
+                break Some(format!("{LATE} {} s and was killed", timeout.as_secs()))
             }
             Ok(false) => std::thread::sleep(Duration::from_millis(10)),
             Err(e) if lost(&e) => return Probe::failed(backend, format!("probe wait failed: {e}")),
@@ -341,7 +340,7 @@ fn reap(mut child: std::process::Child) -> Result<ExitStatus, String> {
 /// Whether a wait error means the child is no longer ours to signal: something else
 /// reaped it and its pid may be in use again.
 #[cfg(unix)]
-fn lost(e: &std::io::Error) -> bool {
+pub(super) fn lost(e: &std::io::Error) -> bool {
     e.raw_os_error() == Some(libc::ECHILD)
 }
 
@@ -550,7 +549,7 @@ pub fn parse(out: &[u8], backend: Backend) -> Probe {
 /// behind our back, as with an inherited `SIGCHLD` of `SIG_IGN`) means its pid is no
 /// longer ours to signal.
 #[cfg(unix)]
-fn finished(child: &mut std::process::Child) -> std::io::Result<bool> {
+pub(super) fn finished(child: &mut std::process::Child) -> std::io::Result<bool> {
     loop {
         let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
         let r = unsafe {
