@@ -153,9 +153,10 @@ pub(crate) enum Screen {
     /// A frame that predicts from this slot alone.
     Back(usize),
 }
-/// What a frame under rate control records for the blocks it touched: unknown, above any QP a
-/// pass can aim for. libaom skips the blocks whose source didn't change at whatever quantizer
-/// the frame runs, so the frame's own says nothing about them.
+/// What a frame under rate control records for the blocks it touched, unless it is a key
+/// picture: unknown, above any QP a pass can aim for. libaom skips the blocks whose source
+/// didn't change at whatever quantizer the frame runs, so the frame's own says nothing about
+/// them.
 const MOTION_QP: i32 = 52;
 
 pub struct Aom {
@@ -813,7 +814,7 @@ impl Aom {
             Some(qp) if q == quantizer(qp as u8) => self.sharpness.refined(qp, bytes),
             Some(_) => self.sharpness.refined(as_qp(q), bytes),
             None => {
-                let qp = photo.map_or(MOTION_QP, |q| as_qp(q as c_int));
+                let qp = if whole { as_qp(q) } else { MOTION_QP };
                 self.sharpness.moved(qp, still.filter(|_| !whole))
             }
         }
