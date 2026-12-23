@@ -6,7 +6,7 @@ use crate::input::InputEvent;
 use crate::negotiate::ClientMsg;
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::extract::State;
-use axum::http::header;
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::Router;
@@ -1167,38 +1167,37 @@ pub fn favicon(path: Option<&str>) -> Result<(Bytes, &'static str), String> {
     Ok((Bytes::from(bytes), ctype))
 }
 
-async fn favicon_route(State(s): State<AppState>) -> Response {
-    (
-        [
-            (header::CONTENT_TYPE, s.favicon_type),
-            (header::CACHE_CONTROL, "no-cache"),
-        ],
-        s.favicon,
-    )
-        .into_response()
+/// One of the page's files. Browsers keep it and ask on every load whether it changed: the ETag
+/// is the hash of its type and content, so after an upgrade the old copy never matches.
+fn page_file(headers: &HeaderMap, ctype: &'static str, body: Bytes) -> Response {
+    let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
+    hash.update(ctype.as_bytes());
+    hash.update(&body);
+    let etag = format!("\"{}\"", crate::quic::hex(hash.finish().as_ref()));
+    let mut res = if crate::record::names_etag(headers, &etag) {
+        StatusCode::NOT_MODIFIED.into_response()
+    } else {
+        ([(header::CONTENT_TYPE, ctype)], body).into_response()
+    };
+    let h = res.headers_mut();
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    h.insert(header::ETAG, HeaderValue::try_from(etag).unwrap());
+    res
 }
 
-async fn index(State(s): State<AppState>) -> Response {
-    (
-        [
-            (header::CONTENT_TYPE, "text/html; charset=utf-8"),
-            (header::CACHE_CONTROL, "no-cache"),
-        ],
-        s.index,
-    )
-        .into_response()
+async fn favicon_route(State(s): State<AppState>, headers: HeaderMap) -> Response {
+    page_file(&headers, s.favicon_type, s.favicon)
+}
+
+async fn index(State(s): State<AppState>, headers: HeaderMap) -> Response {
+    page_file(&headers, "text/html; charset=utf-8", s.index)
 }
 
 macro_rules! asset {
     ($name:literal, $ctype:literal) => {
-        get(|| async {
-            (
-                [
-                    (header::CONTENT_TYPE, $ctype),
-                    (header::CACHE_CONTROL, "no-cache"),
-                ],
-                include_bytes!(concat!(env!("OUT_DIR"), "/web/", $name)).as_slice(),
-            )
+        get(|headers: HeaderMap| async move {
+            let body = include_bytes!(concat!(env!("OUT_DIR"), "/web/", $name));
+            page_file(&headers, $ctype, Bytes::from_static(body))
         })
     };
 }
@@ -1206,28 +1205,14 @@ macro_rules! asset {
 /// Scripts bundled from packages/web/src by build.rs.
 macro_rules! bundled {
     ($name:literal) => {
-        get(|| async {
-            (
-                [
-                    (header::CONTENT_TYPE, "text/javascript"),
-                    (header::CACHE_CONTROL, "no-cache"),
-                ],
-                include_bytes!(concat!(env!("OUT_DIR"), "/web/", $name)).as_slice(),
-            )
-        })
+        asset!($name, "text/javascript")
     };
 }
 
 /// dav1d-wasm (packages/web/dav1d), fetched only by workers that decode AV1 with it.
-async fn dav1d_wasm() -> Response {
-    (
-        [
-            (header::CONTENT_TYPE, "application/wasm"),
-            (header::CACHE_CONTROL, "no-cache"),
-        ],
-        include_bytes!(concat!(env!("OUT_DIR"), "/web/dav1d.wasm")).as_slice(),
-    )
-        .into_response()
+async fn dav1d_wasm(headers: HeaderMap) -> Response {
+    let body = include_bytes!(concat!(env!("OUT_DIR"), "/web/dav1d.wasm"));
+    page_file(&headers, "application/wasm", Bytes::from_static(body))
 }
 
 pub fn router(state: AppState) -> Router {
@@ -1933,7 +1918,7 @@ mod tests {
 
     #[tokio::test]
     async fn dav1d_wasm_is_served_as_wasm() {
-        let r = dav1d_wasm().await;
+        let r = dav1d_wasm(HeaderMap::new()).await;
         assert_eq!(r.headers()[header::CONTENT_TYPE], "application/wasm");
         let body = axum::body::to_bytes(r.into_body(), usize::MAX)
             .await
@@ -4719,6 +4704,83 @@ mod tests {
             .map_or("", |(_, b)| b)
             .to_string();
         (status, body)
+    }
+
+    /// Status, ETag, content type and length of the body of a file asked for with
+    /// `If-None-Match: have`.
+    async fn load(port: u16, path: &str, have: &str) -> (u16, String, String, usize) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        let req = format!(
+            "GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nIf-None-Match: {have}\r\n\r\n"
+        );
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut buf = Vec::new();
+        s.read_to_end(&mut buf).await.unwrap();
+        let end = buf.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let head = String::from_utf8(buf[..end].to_vec()).unwrap();
+        let value = |name: &str| {
+            let line = head.lines().find_map(|l| l.strip_prefix(name));
+            line.unwrap_or("none").to_string()
+        };
+        assert_eq!(value("cache-control: "), "no-cache", "{path}");
+        let status = head.split(' ').nth(1).unwrap().parse().unwrap();
+        if status == 304 {
+            assert_eq!(value("content-length: "), "none", "{path}");
+        }
+        let len = buf.len() - end - 4;
+        (status, value("etag: "), value("content-type: "), len)
+    }
+
+    #[tokio::test]
+    async fn a_page_file_the_browser_has_is_not_sent_again() {
+        let port = served(false).await;
+        let js = "text/javascript";
+        for (path, of) in [
+            ("/client.js", js),
+            ("/worker.js", js),
+            ("/dav1d.js", js),
+            ("/dav1d.wasm", "application/wasm"),
+            ("/audio.js", js),
+            ("/mic.js", js),
+            ("/inter.woff2", "font/woff2"),
+            ("/", "text/html; charset=utf-8"),
+            ("/index.html", "text/html; charset=utf-8"),
+            ("/favicon.ico", "image/x-icon"),
+        ] {
+            let (status, etag, ctype, len) = load(port, path, "\"of another build\"").await;
+            assert_eq!((status, ctype.as_str()), (200, of), "{path}");
+            // The test state's page and icon are empty.
+            let empty = matches!(path, "/" | "/index.html" | "/favicon.ico");
+            assert_eq!(len == 0, empty, "{path}: {len}");
+            // A proxy that compresses makes it weak.
+            for have in [etag.clone(), format!("W/{etag}")] {
+                let again = load(port, path, &have).await;
+                assert_eq!(again, (304, etag.clone(), "none".into(), 0), "{path}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_changed_page_file_is_sent_whole() {
+        let file = |have: &HeaderMap, ctype, body: &'static str| {
+            page_file(have, ctype, Bytes::from_static(body.as_bytes()))
+        };
+        let mut have = HeaderMap::new();
+        let old = file(&have, "image/x-icon", "<svg/>");
+        have.insert(header::IF_NONE_MATCH, old.headers()[header::ETAG].clone());
+        let same = file(&have, "image/x-icon", "<svg/>");
+        assert_eq!(same.status(), StatusCode::NOT_MODIFIED);
+        for (ctype, body) in [("image/x-icon", "<new/>"), ("image/svg+xml", "<svg/>")] {
+            let new = file(&have, ctype, body);
+            assert_eq!(new.status(), StatusCode::OK, "{ctype} {body}");
+            assert_eq!(new.headers()[header::CONTENT_TYPE], ctype);
+            assert_ne!(new.headers()[header::ETAG], old.headers()[header::ETAG]);
+            let got = axum::body::to_bytes(new.into_body(), 100).await.unwrap();
+            assert_eq!(got, body);
+        }
     }
 
     #[tokio::test]

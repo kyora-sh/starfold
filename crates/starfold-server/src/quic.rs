@@ -170,7 +170,7 @@ fn make(now: SystemTime) -> io::Result<(quinn::ServerConfig, Cert)> {
     Ok((config, Cert { sha256, made: now }))
 }
 
-fn hex(b: &[u8]) -> String {
+pub(crate) fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 

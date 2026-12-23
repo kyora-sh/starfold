@@ -1035,7 +1035,7 @@ struct Shot {
 }
 
 /// Whether an `If-None-Match` names `etag` (compared weakly, as RFC 9110 asks for it).
-fn names_etag(headers: &HeaderMap, etag: &str) -> bool {
+pub(crate) fn names_etag(headers: &HeaderMap, etag: &str) -> bool {
     headers
         .get_all(header::IF_NONE_MATCH)
         .iter()
