@@ -1,15 +1,17 @@
-// a libva with one H.264 encoder that codes a picture as its packed headers and one byte
-// taken from its luma. FAKE_VA=<fault>@<n> makes it hang, abort or segv on the n-th picture
-// of a process, or hang while it initializes (init@0); FAKE_VA_IN limits that to processes
-// with this on their command line. It creates FAKE_VA_HUNG before it hangs, and is noisy on
-// stdout, as drivers are.
+// a libva with one H.264 encoder that codes a picture as its packed headers, the number it
+// keeps it under and one byte taken from its luma, and a decoder that looks it up again.
+// FAKE_VA=<fault>@<n> makes it hang, abort or segv on the n-th picture a process codes, code
+// a grey one or the one before instead (grey, stale), refuse a rate change (rate) or hang
+// while it initializes (init@0); FAKE_VA_IN limits that to processes with this on their
+// command line. It creates FAKE_VA_HUNG before it hangs, and is noisy on stdout, as drivers
+// are.
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
-enum { OK = 0, FAILED = 1, IDS = 4096, CODED = 21, SEQUENCE = 22, PACKED_DATA = 26, SURFACE = 100, OTHER };
+enum { OK = 0, FAILED = 1, IDS = 4096, CODED = 21, SEQUENCE = 22, PACKED_DATA = 26, MISC = 27, SLICE_DATA = 5, KEPT = 8, SURFACE = 100, OTHER };
 
 typedef struct { int kind; uint32_t value; } Attrib;
 typedef struct {
@@ -22,15 +24,18 @@ typedef struct {
 } Image;
 typedef struct { uint32_t size, bit_offset, status, reserved; void *buf, *next; uint32_t pad[4]; } Segment;
 
-static struct { int kind; size_t size; uint8_t *data; } objects[IDS];
-static uint32_t width, height, input, rendered[64];
+static struct { int used, kind; size_t size; uint8_t *data; } objects[IDS];
+static uint32_t width, height, input, rate, rendered[64];
 static int count, pictures;
+static struct { size_t size; uint8_t *data; } kept[KEPT];
+static int coding;
 static uint8_t out[1 << 16];
 static Segment segment;
 
 static uint32_t add(int kind, size_t size, const void *data) {
     for (uint32_t i = 1; i < IDS; i++) {
-        if (objects[i].kind) continue;
+        if (objects[i].used) continue;
+        objects[i].used = 1;
         objects[i].kind = kind;
         objects[i].size = size;
         objects[i].data = calloc(1, size + 1);
@@ -42,7 +47,7 @@ static uint32_t add(int kind, size_t size, const void *data) {
 
 static int drop(uint32_t id) {
     free(objects[id].data);
-    objects[id].kind = 0;
+    objects[id].used = 0;
     return OK;
 }
 
@@ -75,17 +80,17 @@ int vaInitialize(void *d, int *major, int *minor) {
 }
 int vaTerminate(void *d) { return OK; }
 const char *vaErrorStr(int s) { return "fake error"; }
-const char *vaQueryVendorString(void *d) { return "Fake VA driver"; }
+const char *vaQueryVendorString(void *d) { return "Mesa Gallium driver (fake)"; }
 int vaMaxNumProfiles(void *d) { return 1; }
-int vaMaxNumEntrypoints(void *d) { return 1; }
+int vaMaxNumEntrypoints(void *d) { return 2; }
 int vaQueryConfigProfiles(void *d, int *p, int *n) { *p = 7; *n = 1; return OK; }
-int vaQueryConfigEntrypoints(void *d, int p, int *e, int *n) { *e = 6; *n = p == 7; return OK; }
+int vaQueryConfigEntrypoints(void *d, int p, int *e, int *n) { e[0] = 6; e[1] = 1; *n = p == 7 ? 2 : 0; return OK; }
 int vaGetConfigAttributes(void *d, int p, int e, Attrib *a, int n) {
     for (int i = 0; i < n; i++) {
         switch (a[i].kind) {
         case 0: a[i].value = 1; break;
         case 5: a[i].value = 2 | 16; break;
-        case 10: a[i].value = 1 | 2; break;
+        case 10: a[i].value = 1 | 2 | 4; break;
         case 13: a[i].value = 1; break;
         case 18: case 19: a[i].value = 4096; break;
         default: a[i].value = 0x80000000;
@@ -130,22 +135,46 @@ int vaRenderPicture(void *d, uint32_t c, uint32_t *ids, int n) {
     for (int i = 0; i < n && count < 64; i++) rendered[count++] = ids[i];
     return OK;
 }
-int vaEndPicture(void *d, uint32_t c) {
+static void keep(int as, const uint8_t *data, size_t size) {
+    kept[as].data = realloc(kept[as].data, kept[as].size = size);
+    if (data) memcpy(kept[as].data, data, size);
+    else memset(kept[as].data, 128, size);
+}
+static int code(void) {
     size_t n = 0;
-    int idr = 0;
+    int as = pictures % KEPT;
     for (int i = 0; i < count; i++) {
-        uint32_t id = rendered[i];
-        idr |= objects[id].kind == SEQUENCE;
+        uint32_t id = rendered[i], *misc = (uint32_t *)objects[id].data;
+        if (objects[id].kind == MISC && misc[0] == 1) {
+            if (!rate) rate = misc[1];
+            if (rate != misc[1] && faulty("rate")) return FAILED;
+        }
         if (objects[id].kind != PACKED_DATA) continue;
         memcpy(out + n, objects[id].data, objects[id].size);
         n += objects[id].size;
     }
-    uint8_t slice[] = {0, 0, 0, 1, idr ? 0x65 : 0x41, 0x88, objects[input].data[0] | 0x80};
-    memcpy(out + n, slice, sizeof slice);
-    segment = (Segment){.size = n + sizeof slice, .buf = out};
+    if (faulty("stale")) as = (as + KEPT - 1) % KEPT;
+    else keep(as, faulty("grey") ? NULL : objects[input].data, objects[input].size);
+    out[n++] = as | 0x80;
+    out[n++] = objects[input].data[0] | 0x80;
+    segment = (Segment){.size = n, .buf = out};
+    coding = 1;
     return OK;
 }
+int vaEndPicture(void *d, uint32_t c) {
+    coding = 0;
+    for (int i = 0; i < count; i++) {
+        uint32_t id = rendered[i];
+        if (objects[id].kind != SLICE_DATA) continue;
+        int as = objects[id].data[objects[id].size - 2] & 0x7f;
+        if (as >= KEPT || kept[as].size != objects[input].size) return FAILED;
+        memcpy(objects[input].data, kept[as].data, kept[as].size);
+        return OK;
+    }
+    return code();
+}
 int vaSyncSurface(void *d, uint32_t s) {
+    if (!coding) return OK;
     if (write(1, "a picture\n", 10) < 0) return FAILED;
     if (faulty("hang")) hang();
     if (faulty("abort")) abort();
@@ -155,7 +184,7 @@ int vaSyncSurface(void *d, uint32_t s) {
 }
 int vaDeriveImage(void *d, uint32_t s, Image *image) {
     memset(image, 0, sizeof *image);
-    image->id = add(OTHER, 0, NULL);
+    image->id = add(OTHER, sizeof s, &s);
     memcpy(image->format, "NV12", 4);
     image->buf = s;
     image->width = width;
@@ -166,7 +195,15 @@ int vaDeriveImage(void *d, uint32_t s, Image *image) {
     image->offsets[1] = width * height;
     return OK;
 }
-int vaCreateImage(void *d, void *f, int w, int h, Image *image) { return FAILED; }
+int vaCreateImage(void *d, void *f, int w, int h, Image *image) {
+    uint32_t id = add(OTHER, (size_t)w * h * 3 / 2, NULL);
+    vaDeriveImage(d, id, image);
+    return OK;
+}
+int vaGetImage(void *d, uint32_t s, int x, int y, unsigned w, unsigned h, uint32_t image) {
+    memcpy(objects[*(uint32_t *)objects[image].data].data, objects[s].data, objects[s].size);
+    return OK;
+}
 int vaPutImage(void *d, uint32_t s, uint32_t i, int a, int b, unsigned c, unsigned e, int f, int g, unsigned h, unsigned j) {
     return FAILED;
 }

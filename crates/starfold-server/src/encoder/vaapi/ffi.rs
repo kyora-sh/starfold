@@ -17,6 +17,7 @@ pub const PROFILE_H264_CB: c_int = 13;
 pub const PROFILE_HEVC_MAIN: c_int = 17;
 pub const PROFILE_AV1_0: c_int = 32;
 
+pub const ENTRYPOINT_VLD: c_int = 1;
 pub const ENTRYPOINT_ENC_SLICE: c_int = 6;
 pub const ENTRYPOINT_ENC_SLICE_LP: c_int = 8;
 
@@ -45,6 +46,10 @@ pub const PACKED_SEQUENCE: u32 = 0x1;
 pub const PACKED_PICTURE: u32 = 0x2;
 pub const PACKED_SLICE: u32 = 0x4;
 
+pub const BUF_DEC_PICTURE: c_int = 0;
+pub const BUF_DEC_MATRIX: c_int = 1;
+pub const BUF_DEC_SLICE: c_int = 4;
+pub const BUF_DEC_DATA: c_int = 5;
 pub const BUF_CODED: c_int = 21;
 pub const BUF_SEQUENCE: c_int = 22;
 pub const BUF_PICTURE: c_int = 23;
@@ -72,6 +77,7 @@ pub const PROGRESSIVE: c_int = 0x1;
 pub const PICTURE_H264_INVALID: u32 = 0x1;
 pub const PICTURE_H264_SHORT_TERM_REFERENCE: u32 = 0x8;
 pub const PICTURE_HEVC_INVALID: u32 = 0x1;
+pub const PICTURE_HEVC_RPS_ST_CURR_BEFORE: u32 = 0x10;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
@@ -509,6 +515,151 @@ pub struct VAEncTileGroupBufferAV1 {
     pub va_reserved: [u32; 4],
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct VAPictureParameterBufferH264 {
+    pub curr_pic: VAPictureH264,
+    pub reference_frames: [VAPictureH264; 16],
+    pub picture_width_in_mbs_minus1: u16,
+    pub picture_height_in_mbs_minus1: u16,
+    pub bit_depth_luma_minus8: u8,
+    pub bit_depth_chroma_minus8: u8,
+    pub num_ref_frames: u8,
+    pub seq_fields: u32,
+    pub num_slice_groups_minus1: u8,
+    pub slice_group_map_type: u8,
+    pub slice_group_change_rate_minus1: u16,
+    pub pic_init_qp_minus26: i8,
+    pub pic_init_qs_minus26: i8,
+    pub chroma_qp_index_offset: i8,
+    pub second_chroma_qp_index_offset: i8,
+    pub pic_fields: u32,
+    pub frame_num: u16,
+    pub va_reserved: [u32; 8],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct VAIQMatrixBufferH264 {
+    pub scaling_list_4x4: [[u8; 16]; 6],
+    pub scaling_list_8x8: [[u8; 64]; 2],
+    pub va_reserved: [u32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct VASliceParameterBufferH264 {
+    pub slice_data_size: u32,
+    pub slice_data_offset: u32,
+    pub slice_data_flag: u32,
+    pub slice_data_bit_offset: u16,
+    pub first_mb_in_slice: u16,
+    pub slice_type: u8,
+    pub direct_spatial_mv_pred_flag: u8,
+    pub num_ref_idx_l0_active_minus1: u8,
+    pub num_ref_idx_l1_active_minus1: u8,
+    pub cabac_init_idc: u8,
+    pub slice_qp_delta: i8,
+    pub disable_deblocking_filter_idc: u8,
+    pub slice_alpha_c0_offset_div2: i8,
+    pub slice_beta_offset_div2: i8,
+    pub ref_pic_list0: [VAPictureH264; 32],
+    pub ref_pic_list1: [VAPictureH264; 32],
+    pub luma_log2_weight_denom: u8,
+    pub chroma_log2_weight_denom: u8,
+    pub luma_weight_l0_flag: u8,
+    pub luma_weight_l0: [i16; 32],
+    pub luma_offset_l0: [i16; 32],
+    pub chroma_weight_l0_flag: u8,
+    pub chroma_weight_l0: [[i16; 2]; 32],
+    pub chroma_offset_l0: [[i16; 2]; 32],
+    pub luma_weight_l1_flag: u8,
+    pub luma_weight_l1: [i16; 32],
+    pub luma_offset_l1: [i16; 32],
+    pub chroma_weight_l1_flag: u8,
+    pub chroma_weight_l1: [[i16; 2]; 32],
+    pub chroma_offset_l1: [[i16; 2]; 32],
+    pub va_reserved: [u32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct VAPictureParameterBufferHEVC {
+    pub curr_pic: VAPictureHEVC,
+    pub reference_frames: [VAPictureHEVC; 15],
+    pub pic_width_in_luma_samples: u16,
+    pub pic_height_in_luma_samples: u16,
+    pub pic_fields: u32,
+    pub sps_max_dec_pic_buffering_minus1: u8,
+    pub bit_depth_luma_minus8: u8,
+    pub bit_depth_chroma_minus8: u8,
+    pub pcm_sample_bit_depth_luma_minus1: u8,
+    pub pcm_sample_bit_depth_chroma_minus1: u8,
+    pub log2_min_luma_coding_block_size_minus3: u8,
+    pub log2_diff_max_min_luma_coding_block_size: u8,
+    pub log2_min_transform_block_size_minus2: u8,
+    pub log2_diff_max_min_transform_block_size: u8,
+    pub log2_min_pcm_luma_coding_block_size_minus3: u8,
+    pub log2_diff_max_min_pcm_luma_coding_block_size: u8,
+    pub max_transform_hierarchy_depth_intra: u8,
+    pub max_transform_hierarchy_depth_inter: u8,
+    pub init_qp_minus26: i8,
+    pub diff_cu_qp_delta_depth: u8,
+    pub pps_cb_qp_offset: i8,
+    pub pps_cr_qp_offset: i8,
+    pub log2_parallel_merge_level_minus2: u8,
+    pub num_tile_columns_minus1: u8,
+    pub num_tile_rows_minus1: u8,
+    pub column_width_minus1: [u16; 19],
+    pub row_height_minus1: [u16; 21],
+    pub slice_parsing_fields: u32,
+    pub log2_max_pic_order_cnt_lsb_minus4: u8,
+    pub num_short_term_ref_pic_sets: u8,
+    pub num_long_term_ref_pic_sps: u8,
+    pub num_ref_idx_l0_default_active_minus1: u8,
+    pub num_ref_idx_l1_default_active_minus1: u8,
+    pub pps_beta_offset_div2: i8,
+    pub pps_tc_offset_div2: i8,
+    pub num_extra_slice_header_bits: u8,
+    pub st_rps_bits: u32,
+    pub va_reserved: [u32; 8],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct VASliceParameterBufferHEVC {
+    pub slice_data_size: u32,
+    pub slice_data_offset: u32,
+    pub slice_data_flag: u32,
+    pub slice_data_byte_offset: u32,
+    pub slice_segment_address: u32,
+    pub ref_pic_list: [[u8; 15]; 2],
+    pub long_slice_flags: u32,
+    pub collocated_ref_idx: u8,
+    pub num_ref_idx_l0_active_minus1: u8,
+    pub num_ref_idx_l1_active_minus1: u8,
+    pub slice_qp_delta: i8,
+    pub slice_cb_qp_offset: i8,
+    pub slice_cr_qp_offset: i8,
+    pub slice_beta_offset_div2: i8,
+    pub slice_tc_offset_div2: i8,
+    pub luma_log2_weight_denom: u8,
+    pub delta_chroma_log2_weight_denom: i8,
+    pub delta_luma_weight_l0: [i8; 15],
+    pub luma_offset_l0: [i8; 15],
+    pub delta_chroma_weight_l0: [[i8; 2]; 15],
+    pub chroma_offset_l0: [[i8; 2]; 15],
+    pub delta_luma_weight_l1: [i8; 15],
+    pub luma_offset_l1: [i8; 15],
+    pub delta_chroma_weight_l1: [[i8; 2]; 15],
+    pub chroma_offset_l1: [[i8; 2]; 15],
+    pub five_minus_max_num_merge_cand: u8,
+    pub num_entry_point_offsets: u16,
+    pub entry_offset_to_subset_array: u16,
+    pub slice_data_num_emu_prevn_bytes: u16,
+    pub va_reserved: [u32; 2],
+}
+
 /// A zeroed value, for out-parameters and padding-free structs.
 pub fn zeroed<T: Copy>() -> T {
     unsafe { std::mem::zeroed() }
@@ -599,6 +750,8 @@ pub struct Va {
     pub derive_image: unsafe extern "C" fn(VADisplay, VaId, *mut VAImage) -> VAStatus,
     pub create_image:
         unsafe extern "C" fn(VADisplay, *mut VAImageFormat, c_int, c_int, *mut VAImage) -> VAStatus,
+    pub get_image:
+        unsafe extern "C" fn(VADisplay, VaId, c_int, c_int, c_uint, c_uint, VaId) -> VAStatus,
     pub put_image: unsafe extern "C" fn(
         VADisplay,
         VaId,
@@ -659,6 +812,7 @@ impl Va {
                 sync_surface: sym!(va, "vaSyncSurface"),
                 derive_image: sym!(va, "vaDeriveImage"),
                 create_image: sym!(va, "vaCreateImage"),
+                get_image: sym!(va, "vaGetImage"),
                 put_image: sym!(va, "vaPutImage"),
                 destroy_image: sym!(va, "vaDestroyImage"),
                 _va: va,

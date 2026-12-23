@@ -347,7 +347,7 @@ impl<P: Params> Session<P> {
             }
         }
         if res.is_ok() {
-            res = self.drv.encode(self.ctx, input, &ids);
+            res = self.drv.run(self.ctx, input, &ids);
         }
         for id in ids {
             self.drv.destroy_buffer(id);

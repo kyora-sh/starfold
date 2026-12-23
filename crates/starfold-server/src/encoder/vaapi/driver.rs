@@ -49,8 +49,16 @@ pub trait Driver: Send {
         size: (u32, u32),
         f: &FrameView<'_>,
     ) -> Result<(), EncodeError>;
-    /// Encodes `surface` with `buffers` and waits for it.
-    fn encode(&mut self, ctx: VaId, surface: VaId, buffers: &[VaId]) -> Result<(), EncodeError>;
+    /// Runs `buffers` on `surface`, the picture to encode or the one to decode into, and
+    /// waits for it.
+    fn run(&mut self, ctx: VaId, surface: VaId, buffers: &[VaId]) -> Result<(), EncodeError>;
+    /// The top left `shown` of a surface of `size`, as NV12 without padding.
+    fn download(
+        &mut self,
+        surface: VaId,
+        size: (u32, u32),
+        shown: (u32, u32),
+    ) -> Result<Vec<u8>, EncodeError>;
     /// The coded buffer's segments, concatenated.
     fn coded(&mut self, buf: VaId) -> Result<Vec<u8>, EncodeError>;
     fn destroy_buffer(&mut self, buf: VaId);
@@ -129,6 +137,29 @@ impl VaDriver {
         v
     }
 
+    /// An NV12 image to go through, of the size first asked for.
+    fn staging(&mut self, size: (u32, u32)) -> Result<VAImage, EncodeError> {
+        if let Some(i) = self.staging {
+            return Ok(i);
+        }
+        let mut fmt: ffi::VAImageFormat = ffi::zeroed();
+        fmt.fourcc = ffi::FOURCC_NV12;
+        fmt.byte_order = 1;
+        fmt.bits_per_pixel = 12;
+        let mut img: VAImage = ffi::zeroed();
+        self.check("vaCreateImage", unsafe {
+            (self.va.create_image)(
+                self.dpy,
+                &mut fmt,
+                size.0 as c_int,
+                size.1 as c_int,
+                &mut img,
+            )
+        })?;
+        self.staging = Some(img);
+        Ok(img)
+    }
+
     /// Maps `image`, writes the picture into it and unmaps it.
     fn fill(
         &mut self,
@@ -136,6 +167,45 @@ impl VaDriver {
         size: (u32, u32),
         f: &FrameView<'_>,
     ) -> Result<(), EncodeError> {
+        self.mapped(image, |dst| {
+            write_nv12(
+                dst,
+                [image.pitches[0] as usize, image.pitches[1] as usize],
+                [image.offsets[0] as usize, image.offsets[1] as usize],
+                (
+                    size.0.min(image.width as u32),
+                    size.1.min(image.height as u32),
+                ),
+                f,
+            )
+        })
+    }
+
+    /// The top left `shown` of `image`, without padding.
+    fn copy(&mut self, image: &VAImage, shown: (u32, u32)) -> Result<Vec<u8>, EncodeError> {
+        let (w, h) = (shown.0 as usize, shown.1 as usize);
+        self.mapped(image, |src| {
+            let mut out = Vec::with_capacity(w * h * 3 / 2);
+            for (plane, rows) in [(0, h), (1, h / 2)] {
+                let (at, pitch) = (image.offsets[plane] as usize, image.pitches[plane] as usize);
+                for row in 0..rows {
+                    let line = at + row * pitch;
+                    let line = src.get(line..line + w);
+                    out.extend_from_slice(
+                        line.ok_or_else(|| EncodeError("VA image is too small".into()))?,
+                    );
+                }
+            }
+            Ok(out)
+        })
+    }
+
+    /// Has `f` work on the memory of `image`, which must be NV12.
+    fn mapped<T>(
+        &mut self,
+        image: &VAImage,
+        f: impl FnOnce(&mut [u8]) -> Result<T, EncodeError>,
+    ) -> Result<T, EncodeError> {
         if image.format.fourcc != ffi::FOURCC_NV12 || image.num_planes < 2 {
             return Err(EncodeError("VA image is not NV12".into()));
         }
@@ -148,16 +218,7 @@ impl VaDriver {
             return Err(EncodeError("vaMapBuffer returned no memory".into()));
         }
         let dst = unsafe { std::slice::from_raw_parts_mut(p as *mut u8, image.data_size as usize) };
-        let r = write_nv12(
-            dst,
-            [image.pitches[0] as usize, image.pitches[1] as usize],
-            [image.offsets[0] as usize, image.offsets[1] as usize],
-            (
-                size.0.min(image.width as u32),
-                size.1.min(image.height as u32),
-            ),
-            f,
-        );
+        let r = f(dst);
         unsafe { (self.va.unmap_buffer)(self.dpy, image.buf) };
         r
     }
@@ -360,27 +421,7 @@ impl Driver for VaDriver {
             }
             self.derive = false;
         }
-        let img = match self.staging {
-            Some(i) => i,
-            None => {
-                let mut fmt: ffi::VAImageFormat = ffi::zeroed();
-                fmt.fourcc = ffi::FOURCC_NV12;
-                fmt.byte_order = 1;
-                fmt.bits_per_pixel = 12;
-                let mut img: VAImage = ffi::zeroed();
-                self.check("vaCreateImage", unsafe {
-                    (self.va.create_image)(
-                        self.dpy,
-                        &mut fmt,
-                        size.0 as c_int,
-                        size.1 as c_int,
-                        &mut img,
-                    )
-                })?;
-                self.staging = Some(img);
-                img
-            }
-        };
+        let img = self.staging(size)?;
         self.fill(&img, size, f)?;
         self.check("vaPutImage", unsafe {
             (self.va.put_image)(
@@ -399,7 +440,7 @@ impl Driver for VaDriver {
         })
     }
 
-    fn encode(&mut self, ctx: VaId, surface: VaId, buffers: &[VaId]) -> Result<(), EncodeError> {
+    fn run(&mut self, ctx: VaId, surface: VaId, buffers: &[VaId]) -> Result<(), EncodeError> {
         self.check("vaBeginPicture", unsafe {
             (self.va.begin_picture)(self.dpy, ctx, surface)
         })?;
@@ -412,6 +453,29 @@ impl Driver for VaDriver {
         self.check("vaSyncSurface", unsafe {
             (self.va.sync_surface)(self.dpy, surface)
         })
+    }
+
+    fn download(
+        &mut self,
+        surface: VaId,
+        size: (u32, u32),
+        shown: (u32, u32),
+    ) -> Result<Vec<u8>, EncodeError> {
+        if let Ok(img) = self.staging(size) {
+            let r = unsafe {
+                (self.va.get_image)(self.dpy, surface, 0, 0, size.0, size.1, img.image_id)
+            };
+            if r == 0 {
+                return self.copy(&img, shown);
+            }
+        }
+        let mut img: VAImage = ffi::zeroed();
+        self.check("vaDeriveImage", unsafe {
+            (self.va.derive_image)(self.dpy, surface, &mut img)
+        })?;
+        let r = self.copy(&img, shown);
+        unsafe { (self.va.destroy_image)(self.dpy, img.image_id) };
+        r
     }
 
     fn coded(&mut self, buf: VaId) -> Result<Vec<u8>, EncodeError> {

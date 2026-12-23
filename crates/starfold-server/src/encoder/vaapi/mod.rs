@@ -15,6 +15,8 @@
 
 mod av1;
 mod bits;
+mod check;
+mod decode;
 mod driver;
 mod ffi;
 mod h264;
@@ -32,6 +34,7 @@ use super::{
     hw, isolate, AccessUnit, Backend, Codec, EncodeError, EncodeOptions, EncoderConfig, FrameView,
     RateConfig, VideoEncoder,
 };
+use decode::Decoder;
 use driver::{Driver, VaDriver};
 use ffi::{
     VAConfigAttrib, VADisplay, VAStatus, Va, ATTRIB_MAX_HEIGHT, ATTRIB_MAX_WIDTH,
@@ -339,47 +342,58 @@ fn render_nodes() -> Result<Vec<PathBuf>, String> {
     Ok(nodes)
 }
 
-/// The side of the picture a probe encodes, unless the driver needs a larger one.
-const SAMPLE_SIDE: u32 = 128;
+/// The size of the pictures a probe encodes, unless the driver needs larger ones.
+const SAMPLE: (u32, u32) = (640, 352);
 
-/// The size of the picture a probe of `codec` encodes on `drv`: [`SAMPLE_SIDE`] square,
-/// grown to the driver's minimum for the profile and entrypoint a session picks, in
-/// whole macroblocks.
+/// The size of the pictures a probe of `codec` encodes on `drv`: [`SAMPLE`], grown to the
+/// driver's minimum for the profile and entrypoint a session picks, in whole macroblocks.
 fn sample_size(drv: &mut dyn Driver, codec: Codec) -> (u32, u32) {
-    let side = (SAMPLE_SIDE, SAMPLE_SIDE);
     let (profiles, extra) = match codec {
         Codec::H264 => (h264::PROFILES, &[][..]),
         Codec::Hevc => (hevc::PROFILES, hevc::EXTRA),
         Codec::Av1 => (av1::PROFILES, av1::EXTRA),
         #[allow(unreachable_patterns)]
-        _ => return side,
+        _ => return SAMPLE,
     };
-    let Some((w, h)) = choose(drv, profiles, side, extra)
+    let Some((w, h)) = choose(drv, profiles, SAMPLE, extra)
         .ok()
         .and_then(|c| drv.min_size(c.profile, c.entrypoint))
     else {
-        return side;
+        return SAMPLE;
     };
     (
-        w.max(SAMPLE_SIDE).next_multiple_of(16),
-        h.max(SAMPLE_SIDE).next_multiple_of(16),
+        w.max(SAMPLE.0).next_multiple_of(16),
+        h.max(SAMPLE.1).next_multiple_of(16),
     )
 }
 
-/// Encodes a sample of `codec` on `drv`, at a size the driver takes.
-fn sample_on(mut drv: Box<dyn Driver>, codec: Codec) -> Result<(), EncodeError> {
+/// Checks a session for `codec` on `drv`, at a size the driver takes.
+fn sample_on(
+    mut drv: Box<dyn Driver>,
+    decoder: Option<Decoder>,
+    codec: Codec,
+) -> Result<(), EncodeError> {
     let (w, h) = sample_size(drv.as_mut(), codec);
-    let cfg = hw::sample_config(Backend::Vaapi, codec, w, h, 30);
-    let mut enc = session(drv, &cfg)?;
-    hw::sample(enc.as_mut(), w, h)
+    let cfg = check::config(&hw::sample_config(Backend::Vaapi, codec, w, h, 30));
+    check::run(session(drv, &cfg)?.as_mut(), &cfg, decoder)
 }
 
-/// Marks `c` verified if a session on `node` encodes a sample, unavailable if not.
+/// What decodes the pictures of a session for `codec` on `node`; none for AV1, whose streams
+/// are only checked for their shape.
+fn decoder_on(node: &Path, codec: Codec) -> Result<Option<Decoder>, EncodeError> {
+    match Decoder::knows(codec) {
+        true => Decoder::open(Box::new(VaDriver::open(node)?), codec).map(Some),
+        false => Ok(None),
+    }
+}
+
+/// Marks `c` verified if a session on `node` passes the check, unavailable if not.
 fn verify(c: &mut EncoderCapability, node: &Path) {
     if !Backend::Vaapi.implements(c.codec) {
         return;
     }
-    let r = VaDriver::open(node).and_then(|d| sample_on(Box::new(d), c.codec));
+    let r = VaDriver::open(node)
+        .and_then(|d| sample_on(Box::new(d), decoder_on(node, c.codec)?, c.codec));
     match r {
         Ok(()) => {
             c.status = ProbeStatus::Verified;
@@ -474,10 +488,10 @@ fn open_on(node: &Path, cfg: &EncoderConfig) -> Result<Box<dyn VideoEncoder>, En
 }
 
 /// Opens a VA-API encoder for `cfg` in a helper process, on the first render node that takes
-/// it. On each node, each new session is first opened and run in a child process; one that
-/// crashes or fails there is never streamed from, and the caller falls back to its next
-/// encoder; one that hangs there turns VA-API off, as while streaming. The server itself never
-/// loads or calls the driver.
+/// it. On each node, each new session is first opened and checked in a child process; one that
+/// crashes, fails or codes something else than it was given ([`check`]) is never streamed from,
+/// and the caller falls back to its next encoder; one that hangs there turns VA-API off, as
+/// while streaming. The server itself never loads or calls the driver.
 pub fn open(cfg: &EncoderConfig) -> Result<Box<dyn VideoEncoder>, EncodeError> {
     if !isolate::self_exec() {
         return Err(EncodeError(
@@ -523,11 +537,12 @@ pub fn helper_main() -> i32 {
 }
 
 /// The preflight child's side of [`open`]: opens the session `spec` names on its node and
-/// encodes a sample, in-process.
+/// checks it, in-process.
 pub fn child_session(spec: &str) -> Result<(), String> {
     let (cfg, node) = hw::parse_spec(Backend::Vaapi, spec)
         .filter(|(_, n)| Path::new(n).is_absolute())
         .ok_or_else(|| format!("bad session {spec:?}"))?;
-    let mut enc = open_on(Path::new(&node), &cfg)?;
-    hw::sample(enc.as_mut(), cfg.width, cfg.height).map_err(String::from)
+    let (cfg, node) = (check::config(&cfg), Path::new(&node));
+    let mut enc = open_on(node, &cfg)?;
+    check::run(enc.as_mut(), &cfg, decoder_on(node, cfg.codec)?).map_err(String::from)
 }

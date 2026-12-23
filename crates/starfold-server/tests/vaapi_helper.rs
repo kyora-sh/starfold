@@ -28,47 +28,76 @@ mod linux {
     const NODES: &str = "FAKE_VA_NODES";
     const SIZE: (u32, u32) = (320, 240);
 
+    /// `fault` is what goes wrong in the processes with `within` on their command line.
     struct Case {
         name: &'static str,
         fault: &'static str,
+        within: &'static str,
         run: fn(),
     }
 
-    /// The preflight child codes two pictures: a fault on the fourth is the stream's own.
+    const STREAM: &str = encoder::HELPER_FLAG;
+    const PREFLIGHT: &str = isolate::FLAG;
+
     const CASES: &[Case] = &[
         Case {
             name: "streams",
             fault: "",
+            within: STREAM,
             run: streams,
         },
         Case {
             name: "a_hang_costs_the_helper",
             fault: "hang@3",
+            within: STREAM,
             run: a_hang_costs_the_helper,
         },
         Case {
             name: "an_abort_costs_the_helper",
             fault: "abort@3",
+            within: STREAM,
             run: a_death_costs_the_helper,
         },
         Case {
             name: "a_crash_costs_the_helper",
             fault: "segv@3",
+            within: STREAM,
             run: a_death_costs_the_helper,
         },
         Case {
             name: "a_hang_while_opening",
             fault: "init@0",
+            within: STREAM,
             run: a_hang_while_opening,
         },
         Case {
             name: "a_hang_in_the_preflight",
             fault: "hang@1",
+            within: PREFLIGHT,
             run: a_hang_in_the_preflight,
+        },
+        Case {
+            name: "a_grey_picture_is_noticed",
+            fault: "grey@4",
+            within: PREFLIGHT,
+            run: a_wrong_picture_is_noticed,
+        },
+        Case {
+            name: "a_stale_picture_is_noticed",
+            fault: "stale@6",
+            within: PREFLIGHT,
+            run: a_wrong_picture_is_noticed,
+        },
+        Case {
+            name: "a_refused_rate_change_is_noticed",
+            fault: "rate@3",
+            within: PREFLIGHT,
+            run: a_refused_rate_change_is_noticed,
         },
         Case {
             name: "a_program_without_helpers_has_no_vaapi",
             fault: "",
+            within: STREAM,
             run: a_program_without_helpers_has_no_vaapi,
         },
     ];
@@ -116,7 +145,7 @@ mod linux {
             .iter()
             .filter(|c| wanted(c.name))
             .map(|c| {
-                let mut cmd = case(&dir, c.name, c.fault);
+                let mut cmd = case(&dir, c.name, c.fault, c.within);
                 cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
                 (c.name, cmd.spawn().unwrap())
             })
@@ -140,15 +169,13 @@ mod linux {
         assert!(failed.is_empty(), "failed: {failed:?}");
     }
 
-    fn case(dir: &Path, name: &str, fault: &str) -> Command {
+    fn case(dir: &Path, name: &str, fault: &str, within: &str) -> Command {
         let mut cmd = Command::new(std::env::current_exe().unwrap());
         cmd.args([CASE, name])
             .env(NODES, dir.join("dri"))
             .env("LD_LIBRARY_PATH", dir)
-            .env("FAKE_VA", fault);
-        if fault.starts_with("init") {
-            cmd.env("FAKE_VA_IN", encoder::HELPER_FLAG);
-        }
+            .env("FAKE_VA", fault)
+            .env("FAKE_VA_IN", within);
         cmd
     }
 
@@ -302,6 +329,22 @@ mod linux {
         assert_no_driver_here();
     }
 
+    /// A driver that codes something else than it was given, in units that look right, is not
+    /// streamed from. VA-API stays on for other sizes.
+    fn a_wrong_picture_is_noticed() {
+        let why = open().err().unwrap().0;
+        assert!(why.contains("doesn't show what was coded"), "{why}");
+        assert_eq!(off(), None);
+        assert_no_driver_here();
+    }
+
+    fn a_refused_rate_change_is_noticed() {
+        let why = open().err().unwrap().0;
+        assert!(why.contains("picture 4"), "{why}");
+        assert_eq!(off(), None);
+        assert_no_driver_here();
+    }
+
     /// An executable that can't be its own helper never calls the driver itself.
     fn a_program_without_helpers_has_no_vaapi() {
         let why = open().err().unwrap().0;
@@ -322,7 +365,7 @@ mod linux {
     /// Killing the server takes a helper with it that is stuck in the driver.
     fn the_helper_leaves_with_the_server(dir: &Path) {
         let hung = dir.join("hung");
-        let mut server = case(dir, "is_killed", "hang@3")
+        let mut server = case(dir, "is_killed", "hang@3", STREAM)
             .env("FAKE_VA_HUNG", &hung)
             .stdout(Stdio::piped())
             .spawn()
