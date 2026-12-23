@@ -1145,6 +1145,7 @@ fn a_device_is_named_by_its_node_and_its_driver() {
 
 #[test]
 fn a_codec_streams_only_where_the_probe_verified_it() {
+    let policy = Policy::new(&KIND, TIMING);
     let on = |codec, device: &str| EncoderCapability {
         profiles: vec![ProfileCapability::new("main", 8, Chroma::Yuv420)],
         low_latency: Some(true),
@@ -1156,16 +1157,16 @@ fn a_codec_streams_only_where_the_probe_verified_it() {
     refused.status = ProbeStatus::Unavailable("no".into());
     let mut unknown_depth = on(Codec::Av1, "a");
     unknown_depth.profiles.clear();
-    remember(&[
+    policy.remember(&[
         on(Codec::H264, "a"),
         unknown_depth,
         refused,
         on(Codec::Hevc, "b"),
         on(Codec::H264, "c"),
     ]);
-    assert_eq!(verified(Codec::H264), ["a", "c"]);
-    assert_eq!(verified(Codec::Hevc), ["b"]);
-    assert_eq!(verified(Codec::Av1), [""; 0]);
+    assert_eq!(policy.verified(Codec::H264), ["a", "c"]);
+    assert_eq!(policy.verified(Codec::Hevc), ["b"]);
+    assert_eq!(policy.verified(Codec::Av1), [""; 0]);
 }
 
 #[test]

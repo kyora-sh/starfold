@@ -668,10 +668,13 @@ impl Api {
     }
 }
 
+type DeviceString = unsafe extern "system" fn(*mut c_char, c_int, c_int) -> c_int;
+
 pub struct Cuda {
     device_get_count: unsafe extern "system" fn(*mut c_int) -> c_int,
     device_get: unsafe extern "system" fn(*mut c_int, c_int) -> c_int,
-    device_get_name: unsafe extern "system" fn(*mut c_char, c_int, c_int) -> c_int,
+    device_get_name: DeviceString,
+    device_get_pci_bus_id: DeviceString,
     ctx_create: unsafe extern "system" fn(*mut *mut c_void, u32, c_int) -> c_int,
     ctx_pop_current: unsafe extern "system" fn(*mut *mut c_void) -> c_int,
     pub ctx_destroy: unsafe extern "system" fn(*mut c_void) -> c_int,
@@ -687,6 +690,7 @@ impl Cuda {
                 device_get_count: sym!(lib, "cuDeviceGetCount"),
                 device_get: sym!(lib, "cuDeviceGet"),
                 device_get_name: sym!(lib, "cuDeviceGetName"),
+                device_get_pci_bus_id: sym!(lib, "cuDeviceGetPCIBusId"),
                 ctx_create: sym!(lib, "cuCtxCreate_v2"),
                 ctx_pop_current: sym!(lib, "cuCtxPopCurrent_v2"),
                 ctx_destroy: sym!(lib, "cuCtxDestroy_v2"),
@@ -725,21 +729,24 @@ impl Cuda {
         Ok(ctx)
     }
 
-    /// Device `i` as the probe and the helpers name it.
+    /// Device `i` as the probe and the helpers name it: `cuda:<i> <GPU> (<PCI address>)`, so
+    /// that another GPU with this number isn't taken for it.
     pub fn label(&self, i: c_int) -> String {
-        format!("cuda:{i} {}", self.name(i))
+        let name = self.about(i, self.device_get_name);
+        let address = self.about(i, self.device_get_pci_bus_id);
+        format!("cuda:{i} {name} ({address})")
     }
 
-    fn name(&self, i: c_int) -> String {
+    fn about(&self, i: c_int, get: DeviceString) -> String {
         let mut dev: c_int = 0;
         let mut buf = [0 as c_char; 256];
         unsafe {
             if (self.device_get)(&mut dev, i) != 0
-                || (self.device_get_name)(buf.as_mut_ptr(), buf.len() as c_int, dev) != 0
+                || get(buf.as_mut_ptr(), buf.len() as c_int, dev) != 0
             {
                 return String::new();
             }
+            c_string(buf.as_ptr(), buf.len())
         }
-        unsafe { c_string(buf.as_ptr(), buf.len()) }
     }
 }

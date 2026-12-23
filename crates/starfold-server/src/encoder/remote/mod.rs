@@ -22,7 +22,7 @@ pub mod helper;
 pub mod proc;
 pub mod proto;
 
-use crate::encoder::caps::{Probe, PROBE_TIMEOUT};
+use crate::encoder::caps::{EncoderCapability, Probe, PROBE_TIMEOUT};
 use crate::encoder::{
     hw, isolate, AccessUnit, Backend, Codec, ColorInfo, EncodeError, EncodeOptions, EncoderConfig,
     FrameView, RateConfig, VideoEncoder,
@@ -50,8 +50,8 @@ pub enum Device<'a> {
     /// A DXGI adapter.
     #[cfg(any(windows, test))]
     Luid(u64),
-    /// What the backend calls it: for VA-API a render node and its driver, as the probe named
-    /// them, for NVENC the number of a CUDA device.
+    /// What the backend's probe calls it: for VA-API a render node and its driver, for NVENC a
+    /// CUDA device's number and its GPU.
     Named(&'a str),
 }
 
@@ -69,6 +69,9 @@ pub const TIMING: Timing = Timing {
     frame: Duration::from_secs(2),
     grace: Duration::from_secs(2),
 };
+
+/// How the refusal of a device starts that isn't the one the probe found under its name.
+pub const MOVED: &str = "it changed since the probe";
 
 /// How often the watchdog looks.
 const WATCH: Duration = Duration::from_millis(20);
@@ -107,6 +110,8 @@ pub type StartWatchdog = fn(&'static Policy) -> std::io::Result<()>;
 /// A backend's state in this process: whether it is given up, its helpers, their deadlines.
 pub struct Policy {
     kind: &'static Kind,
+    /// The devices the probe verified each codec on, in the order it listed them.
+    verified: Mutex<Vec<(Codec, String)>>,
     state: Mutex<State>,
     timing: Timing,
     start_watchdog: StartWatchdog,
@@ -131,6 +136,7 @@ impl Policy {
     ) -> Policy {
         Policy {
             kind,
+            verified: Mutex::new(Vec::new()),
             state: Mutex::new(State {
                 off: None,
                 deaths: 0,
@@ -161,7 +167,7 @@ impl Policy {
     }
 
     /// Refuses where this executable can't be its own helper: the server never loads a driver.
-    pub fn has_helpers(&self) -> Result<(), EncodeError> {
+    fn has_helpers(&self) -> Result<(), EncodeError> {
         if isolate::self_exec() {
             return Ok(());
         }
@@ -171,14 +177,65 @@ impl Policy {
         )))
     }
 
+    fn devices(&self) -> std::sync::MutexGuard<'_, Vec<(Codec, String)>> {
+        self.verified.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The devices a session for `codec` may open on, in order.
+    pub fn verified(&self, codec: Codec) -> Vec<String> {
+        let devices = self.devices();
+        let mine = devices.iter().filter(|(c, _)| *c == codec);
+        mine.map(|(_, d)| d.clone()).collect()
+    }
+
+    /// Keeps the devices in `caps` that can carry a stream, by the registry's own rule.
+    pub fn remember(&self, caps: &[EncoderCapability]) {
+        let devices = caps
+            .iter()
+            .map(|c| EncoderCapability {
+                implemented: true,
+                ..c.clone()
+            })
+            .filter(EncoderCapability::eligible)
+            .map(|c| (c.codec, c.device_id))
+            .collect();
+        *self.devices() = devices;
+    }
+
+    /// Opens a session for `cfg` on the first device that takes it of those the probe verified
+    /// its codec on. One that changed since is left alone until the next probe, so that no other
+    /// size starts its new driver.
+    pub fn open(&'static self, cfg: &EncoderConfig) -> Result<Remote, EncodeError> {
+        self.has_helpers()?;
+        let mut why = Vec::new();
+        for device in self.verified(cfg.codec) {
+            if self.off().is_some() {
+                break;
+            }
+            match self.open_on(cfg, &device) {
+                Ok(r) => return Ok(r),
+                Err(e) => {
+                    if e.0.contains(MOVED) {
+                        self.devices().retain(|(_, d)| *d != device);
+                    }
+                    why.push(format!("{device}: {e}"));
+                }
+            }
+        }
+        Err(EncodeError(match self.off() {
+            Some(off) => off,
+            None if why.is_empty() => format!(
+                "no device passed the {} probe for {:?}, or it changed since",
+                self.kind.name, cfg.codec
+            ),
+            None => why.join("; "),
+        }))
+    }
+
     /// Opens a session for `cfg` on `device` in a helper, once a child process has opened and
     /// checked one like it there. A child that hangs gives the backend up, as a helper does,
     /// before the next one waiting for its turn starts another.
-    pub fn open(&'static self, cfg: &EncoderConfig, device: &str) -> Result<Remote, EncodeError> {
-        self.has_helpers()?;
-        if let Some(off) = self.off() {
-            return Err(EncodeError(off));
-        }
+    fn open_on(&'static self, cfg: &EncoderConfig, device: &str) -> Result<Remote, EncodeError> {
         let backend = self.kind.backend;
         #[cfg(unix)]
         let spawn = |s: &Section| proc::spawn_helper(backend, s);
@@ -196,7 +253,6 @@ impl Policy {
             Some(found)
         })
         .and_then(|()| Remote::start(self, spawn, cfg, Device::Named(device)))
-        .map_err(|e| self.off().map_or(e, EncodeError))
     }
 
     /// Helpers started so far.
