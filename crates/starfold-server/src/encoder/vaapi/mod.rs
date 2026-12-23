@@ -119,20 +119,53 @@ fn remember(caps: &[EncoderCapability]) {
     *VERIFIED.lock().unwrap_or_else(|e| e.into_inner()) = devices;
 }
 
-/// The probe in a process of its own, for [`open`] to keep to what it verifies.
+/// The probe in processes of its own, for [`open`] to keep to what it verifies.
 pub fn provider(child: isolate::Child) -> Box<dyn ProbeProvider> {
-    Box::new(Remembered(child))
+    Box::new(Devices(child))
 }
 
-struct Remembered(isolate::Child);
+/// Probes every device at once, each in a child of its own: a driver that hangs or crashes
+/// costs its device alone.
+struct Devices(isolate::Child);
 
-impl ProbeProvider for Remembered {
+impl Devices {
+    fn each(&self, nodes: &[PathBuf]) -> Vec<Found> {
+        let failed = |e: String| Found::failed(Backend::Vaapi, format!("probe didn't start: {e}"));
+        let timeout = self.0.timeout;
+        std::thread::scope(|s| {
+            let mut running = Vec::new();
+            for node in nodes {
+                let cmd = (self.0.command)().map(|mut cmd| {
+                    cmd.arg(isolate::DEVICE).arg(node);
+                    cmd
+                });
+                let probe = move || match cmd {
+                    Ok(cmd) => isolate::run(cmd, Backend::Vaapi, timeout),
+                    Err(e) => failed(e),
+                };
+                let name = "probe-device".to_string();
+                let thread = std::thread::Builder::new().name(name);
+                running.push(thread.spawn_scoped(s, probe));
+            }
+            let done = running.into_iter().map(|r| match r {
+                Ok(t) => t.join().unwrap_or_else(|_| failed("it panicked".into())),
+                Err(e) => failed(e.to_string()),
+            });
+            done.collect()
+        })
+    }
+}
+
+impl ProbeProvider for Devices {
     fn backend(&self) -> Backend {
         self.0.backend()
     }
 
     fn probe(&self) -> Found {
-        let found = self.0.probe();
+        let found = match devices() {
+            Ok(nodes) => gather(nodes.iter().zip(self.each(&nodes))),
+            Err(e) => Found::failed(Backend::Vaapi, e),
+        };
         remember(&found.caps);
         found
     }
@@ -337,6 +370,7 @@ unsafe fn vendor_string(va: &Va, dpy: VADisplay) -> String {
     String::from_utf8_lossy(std::slice::from_raw_parts(s as *const u8, n)).into_owned()
 }
 
+/// Every device in this process, one after the other.
 pub struct Probe;
 
 impl ProbeProvider for Probe {
@@ -345,56 +379,63 @@ impl ProbeProvider for Probe {
     }
 
     fn probe(&self) -> Found {
-        let nodes = match render_nodes() {
-            Ok(n) => n,
-            Err(e) => return Found::failed(Backend::Vaapi, e),
-        };
-        if nodes.is_empty() {
-            return Found::failed(Backend::Vaapi, "no render nodes in /dev/dri");
+        match devices() {
+            Ok(nodes) => gather(nodes.iter().map(|n| (n, probe_on(n)))),
+            Err(e) => Found::failed(Backend::Vaapi, e),
         }
-        let va = match Va::load() {
-            Ok(v) => v,
-            Err(e) => return Found::failed(Backend::Vaapi, e),
-        };
-        let mut found = Found::default();
-        for node in nodes {
-            let name = node.display().to_string();
-            let file = match std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(&node)
-            {
-                Ok(f) => f,
-                Err(e) => {
-                    found.note(Backend::Vaapi, Some(&name), format!("can't open: {e}"));
-                    continue;
-                }
-            };
-            let dpy = unsafe { (va.get_display_drm)(file.as_raw_fd()) };
-            if dpy.is_null() {
-                found.note(Backend::Vaapi, Some(&name), "vaGetDisplayDRM failed");
-                continue;
-            }
-            match unsafe { query(&va, dpy) } {
-                Ok((eps, vendor)) => {
-                    let mut caps = caps(&label(&name, &vendor), &eps);
-                    drop(file);
-                    for c in caps
-                        .iter_mut()
-                        .filter(|c| c.status == ProbeStatus::Discovered)
-                    {
-                        verify(c, &node);
-                    }
-                    if caps.is_empty() {
-                        found.note(Backend::Vaapi, Some(&name), "no encode entrypoints");
-                    }
-                    found.caps.extend(caps);
-                }
-                Err(e) => found.note(Backend::Vaapi, Some(&name), e),
-            }
-        }
-        found
     }
+}
+
+/// Puts what the probes of single devices found together.
+fn gather<'a>(each: impl Iterator<Item = (&'a PathBuf, Found)>) -> Found {
+    let mut all = Found::default();
+    for (node, found) in each {
+        all.caps.extend(found.caps);
+        for d in found.diagnostics {
+            let device = d.device.unwrap_or_else(|| node.display().to_string());
+            all.note(Backend::Vaapi, Some(&device), d.reason);
+        }
+    }
+    all
+}
+
+/// Probes the device `node` in this process.
+pub fn probe_on(node: &Path) -> Found {
+    let failed = |e: String| Found::failed(Backend::Vaapi, e);
+    let va = match Va::load() {
+        Ok(v) => v,
+        Err(e) => return failed(e),
+    };
+    let file = match std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(node)
+    {
+        Ok(f) => f,
+        Err(e) => return failed(format!("can't open: {e}")),
+    };
+    let dpy = unsafe { (va.get_display_drm)(file.as_raw_fd()) };
+    if dpy.is_null() {
+        return failed("vaGetDisplayDRM failed".into());
+    }
+    let (eps, vendor) = match unsafe { query(&va, dpy) } {
+        Ok(r) => r,
+        Err(e) => return failed(e),
+    };
+    drop(file);
+    let mut found = Found {
+        caps: caps(&label(&node.display().to_string(), &vendor), &eps),
+        ..Default::default()
+    };
+    if found.caps.is_empty() {
+        return failed("no encode entrypoints".into());
+    }
+    for c in &mut found.caps {
+        if c.status == ProbeStatus::Discovered {
+            verify(c, node);
+        }
+    }
+    found
 }
 
 static NODES: OnceLock<PathBuf> = OnceLock::new();
@@ -420,6 +461,14 @@ fn render_nodes() -> Result<Vec<PathBuf>, String> {
         .collect();
     nodes.sort();
     Ok(nodes)
+}
+
+/// The render nodes to probe, or why there are none.
+fn devices() -> Result<Vec<PathBuf>, String> {
+    match render_nodes()? {
+        n if n.is_empty() => Err("no render nodes in /dev/dri".into()),
+        n => Ok(n),
+    }
 }
 
 /// The size of the pictures a probe encodes, unless the driver needs larger ones.

@@ -3,7 +3,7 @@
 // FAKE_VA=<fault>@<n> makes it hang, abort or segv on the n-th picture a process codes, code a
 // grey one or the one before instead (grey, stale), refuse a rate change (rate) or hang while
 // it initializes (init@0), or be another driver, which hangs when it is asked for more than its
-// name or shut down (other@0); FAKE_VA_IN limits that to processes with this on their command
+// name or shut down (other@0), or hang when it is unloaded (exit@0); FAKE_VA_IN limits that to processes with this on their command
 // line, FAKE_VA_ON to devices with this in their path. It writes its process id to FAKE_VA_HUNG
 // before it hangs, and is noisy on stdout, as drivers are.
 #include <stdint.h>
@@ -73,6 +73,11 @@ static void hang(void) {
     FILE *f = mark ? fopen(mark, "w") : NULL;
     if (f) { fprintf(f, "%d\n", getpid()); fclose(f); }
     for (;;) pause();
+}
+
+__attribute__((destructor)) static void unloaded(void) {
+    pictures = 0;
+    if (faulty("exit")) hang();
 }
 
 static void only_named(void) { if (faulty("other")) hang(); }

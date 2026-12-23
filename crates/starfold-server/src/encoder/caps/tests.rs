@@ -113,6 +113,8 @@ fn denied_device_skips_only_that_device() {
         .collect();
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].device_id, "/dev/dri/renderD129");
+    let e = r.check(Backend::Vaapi, Codec::H264).unwrap_err();
+    assert!(e.contains("renderD128: can't open"), "{e}");
 }
 
 #[cfg(not(windows))]

@@ -1,6 +1,6 @@
 //! Hardware probes in a child process: the server runs its own binary again with
-//! `--probe-encoders <backend>`, once per backend, so a driver that crashes or hangs
-//! costs that backend and nothing else.
+//! `--probe-encoders <backend>`, once per backend and for VA-API once per device, so a
+//! driver that crashes or hangs costs that backend or device and nothing else.
 
 use super::caps::{Diagnostic, EncoderCapability, Probe, ProbeProvider};
 use super::Backend;
@@ -100,6 +100,9 @@ pub fn session(backend: Backend, spec: &str, timeout: Duration) -> Option<Probe>
 /// sample, rather than probe.
 pub const SESSION: &str = "--session";
 
+/// After [`FLAG`] and `vaapi`: probe the device at this path and no other one.
+pub const DEVICE: &str = "--device";
+
 /// What a child prints: one line of JSON.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Report {
@@ -123,6 +126,17 @@ pub fn child_main(args: &[String]) -> i32 {
         return NO_GO;
     }
     probe_main(args)
+}
+
+/// Ends a child whose report is out, without the exit handlers of the libraries a driver
+/// loaded: one that hangs there would hold the child until its deadline.
+pub(crate) fn exit(code: i32) -> ! {
+    #[cfg(unix)]
+    unsafe {
+        libc::_exit(code)
+    }
+    #[cfg(not(unix))]
+    std::process::exit(code)
 }
 
 /// Waits for [`GO`]. A server that sent [`STAY`] with it is watched from then on; one from
@@ -183,6 +197,17 @@ fn leave_with_the_server() -> std::io::Result<()> {
 fn probe_main(args: &[String]) -> i32 {
     if let Some(i) = args.iter().position(|a| a == SESSION) {
         return session_main(args.first().map(String::as_str), args.get(i + 1));
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(i) = args.iter().position(|a| a == DEVICE) {
+        let vaapi = args.first().is_some_and(|b| b == Backend::Vaapi.name());
+        let Some(node) = args.get(i + 1).filter(|_| vaapi) else {
+            eprintln!("{FLAG}: {DEVICE} takes vaapi and a device");
+            return 2;
+        };
+        let mut out = report_sink();
+        let found = super::vaapi::probe_on(std::path::Path::new(node));
+        return print_report(&mut out, Backend::Vaapi, found);
     }
     let experimental = args.iter().any(|a| a == "--experimental-hw-probes");
     let Some(p) = args.first().and_then(|name| {

@@ -301,7 +301,10 @@ impl Registry {
                 self.diagnostics
                     .iter()
                     .filter(|d| d.backend == backend)
-                    .map(|d| d.reason.clone()),
+                    .map(|d| match &d.device {
+                        Some(device) => format!("{device}: {}", d.reason),
+                        None => d.reason.clone(),
+                    }),
             )
             .collect();
         Err(if why.is_empty() {

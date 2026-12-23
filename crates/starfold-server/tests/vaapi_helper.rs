@@ -145,6 +145,27 @@ mod linux {
             run: another_driver_is_left_alone,
         },
         Case {
+            name: "a_hang_in_the_probe_costs_its_device",
+            fault: "init@0",
+            within: PROBE,
+            devices: TWO,
+            run: || costs_its_device(isolate::LATE),
+        },
+        Case {
+            name: "a_crash_in_the_probe_costs_its_device",
+            fault: "segv@1",
+            within: PROBE,
+            devices: TWO,
+            run: || costs_its_device("signal"),
+        },
+        Case {
+            name: "a_hang_at_exit_costs_nothing",
+            fault: "exit@0",
+            within: isolate::FLAG,
+            devices: ONE,
+            run: a_hang_at_exit_costs_nothing,
+        },
+        Case {
             name: "the_first_good_device_is_used",
             fault: "",
             within: STREAM,
@@ -238,13 +259,18 @@ mod linux {
         cmd
     }
 
-    /// Probes as the server does when it starts; returns the devices that can stream.
-    fn probe() -> Vec<String> {
+    /// Probes as the server does when it starts.
+    fn registry() -> Registry {
         let vaapi = host_providers(true, true, true)
             .into_iter()
             .filter(|p| p.backend() == Backend::Vaapi)
             .collect();
         Registry::probe(vaapi, PROBE_TIMEOUT)
+    }
+
+    /// Probes and returns the devices that can stream.
+    fn probe() -> Vec<String> {
+        registry()
             .eligible(Codec::H264)
             .map(|c| c.device_id.clone())
             .collect()
@@ -437,6 +463,23 @@ mod linux {
 
     fn the_first_good_device_is_used() {
         assert_eq!(probe().len(), 2);
+        streams_from("renderD128");
+    }
+
+    /// The first device fails the probe, which says so for it alone, and the second streams.
+    fn costs_its_device(why: &str) {
+        let found = registry().diagnostics;
+        let [d] = found.as_slice() else {
+            panic!("{found:?}");
+        };
+        assert!(d.device.as_ref().unwrap().ends_with("renderD128"), "{d:?}");
+        assert!(d.reason.contains(why), "{d:?}");
+        streams_from("renderD129");
+    }
+
+    /// Neither the probe nor the check before a stream waits for the driver to be unloaded.
+    fn a_hang_at_exit_costs_nothing() {
+        assert_eq!(probe().len(), 1);
         streams_from("renderD128");
     }
 
