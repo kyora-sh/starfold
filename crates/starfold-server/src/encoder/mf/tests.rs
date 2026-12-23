@@ -1,8 +1,10 @@
 use super::driver::{Api, Driver, Format, Value, LATE, RC_CBR, RC_QUALITY};
 use super::session::Session;
+use crate::encoder::caps::Probe;
 use crate::encoder::hw::sample_config;
 use crate::encoder::remote::helper::{serve, Frames, Served, DONE, STOPPED_EXIT};
 use crate::encoder::remote::proto::{Decoder, Open, Rate, Reply, Request};
+use crate::encoder::remote::{Kind, Policy, TIMING};
 use crate::encoder::{
     AccessUnit, Backend, Codec, EncodeError, EncodeOptions, EncoderConfig, FrameView, RateConfig,
     VideoEncoder,
@@ -553,6 +555,38 @@ fn a_late_trial_leaves_the_encoder_open() {
         let enc = Session::new(Box::new(fake), &cfg(Codec::H264, 160, 160, 2000)).unwrap();
         assert!(super::sample(enc, 160, 160).is_err());
         assert_eq!(take(&log).contains(&Call::Closed), closed, "{says}");
+    }
+}
+
+/// An encoder that hangs while a stream is tried out turns the backend off, so that no other
+/// size waits for it again. One that only fails costs that size.
+#[test]
+fn a_hang_in_the_trial_turns_the_backend_off() {
+    static KIND: Kind = Kind {
+        backend: Backend::MediaFoundation,
+        name: "Media Foundation",
+        codecs: &[Codec::H264],
+        low_power: false,
+    };
+    for (says, off) in [(LATE, true), ("injected", false)] {
+        let policy = Policy::new(&KIND, TIMING);
+        let device = format!("an encoder: {says}");
+        let c = cfg(Codec::H264, 160, 160, 2000);
+        let r = policy.trial(&c, &device, |_| {
+            let (mut fake, _) = Fake::new(Codec::H264);
+            (fake.fail_encode, fake.says) = (Some(1), says);
+            let enc = Session::new(Box::new(fake), &c).unwrap();
+            let e = super::sample(enc, 160, 160).unwrap_err();
+            Some(Probe::failed(Backend::MediaFoundation, String::from(e)))
+        });
+        assert!(r.unwrap_err().0.contains(says));
+        assert_eq!(policy.off().is_some(), off, "{says}: {:?}", policy.off());
+        let mut tried = false;
+        let r = policy.trial(&cfg(Codec::H264, 320, 160, 2000), &device, |_| {
+            tried = true;
+            Some(Probe::default())
+        });
+        assert_eq!((tried, r.is_err()), (!off, off), "{says}");
     }
 }
 

@@ -73,6 +73,10 @@ pub const TIMING: Timing = Timing {
 /// How the refusal of a device starts that isn't the one the probe found under its name.
 pub const MOVED: &str = "it changed since the probe";
 
+/// How the report of a child starts whose driver took too long for a picture, though the child
+/// itself was done in time.
+pub const HUNG: &str = "the driver hung";
+
 /// How often the watchdog looks.
 const WATCH: Duration = Duration::from_millis(20);
 /// How long a closed helper may take to leave on its own before it is killed.
@@ -239,26 +243,38 @@ impl Policy {
     }
 
     /// Opens a session for `cfg` on `device` in a helper, once a child process has opened and
-    /// checked one like it there. A child that hangs gives the backend up, as a helper does,
-    /// before the next one waiting for its turn starts another.
+    /// checked one like it there.
     fn open_on(&'static self, cfg: &EncoderConfig, device: &str) -> Result<Remote, EncodeError> {
         let backend = self.kind.backend;
         #[cfg(unix)]
         let spawn = |s: &Section| proc::spawn_helper(backend, s);
         #[cfg(windows)]
         let spawn = |_: &Section| proc::spawn_helper(backend, &[]);
+        self.trial(cfg, device, |spec| {
+            isolate::session(backend, spec, PROBE_TIMEOUT)
+        })
+        .and_then(|()| Remote::start(self, spawn, cfg, Device::Named(device)))
+    }
+
+    /// Tries `cfg` on `device` in `child`, once per session. A hang there gives the backend up,
+    /// as a helper's does, before the next one waiting for its turn starts another child.
+    pub fn trial(
+        &self,
+        cfg: &EncoderConfig,
+        device: &str,
+        child: impl FnOnce(&str) -> Option<Probe>,
+    ) -> Result<(), EncodeError> {
         hw::preflight(cfg, device, |spec| {
             if let Some(off) = self.off() {
-                return Some(Probe::failed(backend, off));
+                return Some(Probe::failed(self.kind.backend, off));
             }
-            let found = isolate::session(backend, spec, PROBE_TIMEOUT)?;
+            let found = child(spec)?;
             let mut why = found.diagnostics.iter().map(|d| &d.reason);
-            if let Some(why) = why.find(|r| r.contains(isolate::LATE)) {
+            if let Some(why) = why.find(|r| r.contains(isolate::LATE) || r.starts_with(HUNG)) {
                 self.give_up(&format!("{device}: {why}"), None);
             }
             Some(found)
         })
-        .and_then(|()| Remote::start(self, spawn, cfg, Device::Named(device)))
     }
 
     /// Helpers started so far.

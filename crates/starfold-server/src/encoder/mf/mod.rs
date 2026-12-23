@@ -14,7 +14,7 @@ mod session;
 #[cfg(test)]
 mod tests;
 
-use super::remote::helper::Served;
+use super::remote::{helper::Served, HUNG};
 
 /// Tells encoders with the same label apart by the order Windows lists them in: the second one
 /// is `<label> #2`.
@@ -27,13 +27,15 @@ fn numbered(labels: &[String]) -> Vec<String> {
     labels.iter().enumerate().map(name).collect()
 }
 
-/// Codes a sample on `enc`. An encoder that took too long isn't closed: it may still be at work.
+/// Codes a sample on `enc`. An encoder that took too long isn't closed, as it may still be at
+/// work, and the error says that it [`HUNG`].
 fn sample(mut enc: session::Session, width: u32, height: u32) -> Result<(), super::EncodeError> {
     let r = super::hw::sample_with(&mut enc, width, height, true);
-    if enc.stopped() {
-        std::mem::forget(enc);
+    if !enc.stopped() {
+        return r;
     }
-    r
+    std::mem::forget(enc);
+    r.map_err(|e| super::EncodeError(format!("{HUNG}: {e}")))
 }
 
 #[cfg(windows)]
@@ -164,7 +166,7 @@ mod windows_impl {
     /// Opens a Media Foundation encoder for `cfg` in a helper process, on the first MFT that
     /// takes it of those the probe verified its codec on. On each, each new session is first
     /// opened and run in a child process; one that crashes or fails there is never streamed
-    /// from, one that hangs until its child is ended turns Media Foundation off.
+    /// from, one that hangs there turns Media Foundation off.
     pub fn open(cfg: &EncoderConfig) -> Result<Box<dyn VideoEncoder>, EncodeError> {
         Ok(Box::new(POLICY.open(cfg)?))
     }
