@@ -155,6 +155,7 @@ export function setupKeyboard(
 		send(cmd.key(ks, false));
 	}
 	function releaseAll() {
+		if (pendingPaste) pendingPaste.released = true;
 		down.clear();
 		send(cmd.releaseAll);
 	}
@@ -218,7 +219,6 @@ export function setupKeyboard(
 		press(e.code, ks);
 	}
 	function onKeyUp(e: KeyboardEvent) {
-		e.preventDefault();
 		if (pendingPaste?.code === e.code) {
 			if (pendingPaste.converting) pendingPaste.released = true;
 			else flushPaste();
@@ -232,8 +232,13 @@ export function setupKeyboard(
 	}
 	for (const target of [kbd, surface]) {
 		ls.on(target, 'keydown', onKeyDown);
-		ls.on(target, 'keyup', onKeyUp);
+		ls.on<KeyboardEvent>(target, 'keyup', (e) => {
+			e.preventDefault();
+			onKeyUp(e);
+		});
 	}
+	// the toolbar can take the focus while a key is down.
+	ls.on<KeyboardEvent>(window, 'keyup', onKeyUp);
 
 	function onPaste(e: ClipboardEvent) {
 		e.preventDefault();

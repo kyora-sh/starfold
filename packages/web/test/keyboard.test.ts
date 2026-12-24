@@ -148,3 +148,26 @@ test('touch focus follows the toolbar keyboard toggle, mouse and pen always focu
 	focus('pen');
 	expect(kbd.focused).toBe(initial + 3);
 });
+
+test('a key let go while something else on the page has the focus is released', () => {
+	const { key, sent } = keyboard();
+	key('KeyA', 'a');
+	window.dispatchEvent(Object.assign(new Event('keyup'), { code: 'KeyA' }));
+	expect(sent).toEqual(['k,97,1', 'k,97,0']);
+});
+
+test('a paste shortcut still pending when the window loses focus leaves no key down', async () => {
+	const { key, sent } = keyboard();
+	key('ControlLeft', 'Control', { ctrlKey: true });
+	key('KeyV', 'v', { ctrlKey: true });
+	window.dispatchEvent(new Event('blur'));
+	await new Promise((r) => setTimeout(r, 200));
+	expect(sent).toEqual([
+		'k,65507,1',
+		'r',
+		'k,65507,1',
+		'k,118,1',
+		'k,118,0',
+		'k,65507,0',
+	]);
+});
