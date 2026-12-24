@@ -1254,6 +1254,55 @@ fn an_early_viewer_alone_is_sent_no_more_than_it_has_room_for() {
 }
 
 #[test]
+fn a_viewer_whose_quic_went_quiet_costs_the_others_no_pictures_and_no_bitrate() {
+    let hub = Hub::new();
+    let mut eng = engine(&hub, &[H264], Opts::default());
+    let (a, mut ra) = client(&hub);
+    let (b, mut rb) = client(&hub);
+    for (c, rx) in [(&a, &mut ra), (&b, &mut rb)] {
+        join_v2(&hub, c, &[Codec::H264]);
+        push(&mut eng);
+        ready(c, &drain(rx));
+    }
+    let epoch = a.route.lock().epoch;
+    let mut seen = |eng: &mut Engine| {
+        let mut n = 0;
+        for _ in 0..40 {
+            push(eng);
+            for (_, _, id, _) in videos(&drain(&mut ra)) {
+                assert!(a.ack(Some(epoch), id));
+                n += 1;
+            }
+        }
+        n
+    };
+    let held = seen(&mut eng);
+    assert!(
+        held < 40,
+        "B, who acknowledges nothing, holds A back: {held}"
+    );
+    b.quiet.store(true, Ordering::Relaxed);
+    assert_eq!(seen(&mut eng), 40);
+    assert!(flow_ok(&[a.clone(), b.clone()], 16.0));
+    assert!(!flow_ok(std::slice::from_ref(&b), 16.0), "nobody else");
+
+    let second = Duration::from_secs(1);
+    b.inflight.lock()[0].sent -= second;
+    let rc = &mut eng.cohorts[0].rc;
+    let mut after = |clients: &[Arc<Client>]| {
+        rc.last_eval -= second;
+        rc.last_dec -= second;
+        rc.last_inc = Instant::now();
+        let was = rc.target;
+        rc.update(clients);
+        rc.target / was
+    };
+    assert_eq!(after(&[a.clone(), b.clone()]), 1.0);
+    b.quiet.store(false, Ordering::Relaxed);
+    assert!(after(&[a, b]) < 1.0, "a slow link that answers counts");
+}
+
+#[test]
 fn an_early_viewer_beside_another_waits_for_its_codec_ready() {
     let hub = Hub::new();
     let mut eng = engine(&hub, &[H264], Opts::default());

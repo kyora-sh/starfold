@@ -58,6 +58,13 @@
 //! controller: on a lossy link a loss-based window shrinks at every lost packet and holds
 //! the frame rate down, where BBR follows the measured bandwidth and round-trip time.
 //!
+//! A connection can die without a word: a firewall forgets it, a network changes. When what
+//! the server sent on it stays unanswered for 2 s and three round trips while the viewer's
+//! WebSocket does answer, the server ends it and the media goes back to the WebSocket. If
+//! that is silent too the whole network is out, and QUIC may be the first to come back.
+//! After a quarter of a second and three round trips the pace and bitrate of the other viewers
+//! no longer follow this one's acknowledgements.
+//!
 //! The certificate is self-signed, made at startup and again on the first offer after it
 //! is 6 days old, valid for 13 days from the start of the day it was made in (WebTransport
 //! accepts a pinned certificate for at most 14). Open connections keep theirs; a viewer
@@ -72,8 +79,9 @@ use parking_lot::Mutex;
 use quinn::VarInt;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Weak};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{mpsc, oneshot};
 
 pub const ALPN: &[u8] = b"starfold-media";
@@ -90,6 +98,14 @@ const DATAGRAM_ROOM: usize = 1200;
 /// The round trip assumed before the first is measured: what of the handshake got no answer is
 /// sent again after three of these. quinn's 333 ms make that a second for every loss.
 const FIRST_RTT: Duration = Duration::from_millis(100);
+/// How often a connection is asked whether anything came back, and how long nothing may, on
+/// top of three round trips, before the other viewers stop waiting for this one and before
+/// its media leaves the connection.
+const LOOK_EVERY: Duration = Duration::from_millis(100);
+const QUIET: Duration = Duration::from_millis(250);
+const DEAD: Duration = Duration::from_secs(2);
+/// A WebSocket that brought nothing for this long, two of its pings, does not answer.
+const WS_QUIET: Duration = Duration::from_secs(1);
 const AUDIO: u8 = 0x02;
 const DAY: u64 = 86_400;
 const VALID_DAYS: u64 = 13;
@@ -371,8 +387,9 @@ async fn connection(incoming: quinn::Incoming, q: &Quic, hub: &Hub) -> io::Resul
         return Err(io::Error::other("refused: not a token handed out"));
     };
     let closing = conn.clone();
+    let viewer = Arc::downgrade(&c);
     let r = carry(hub, c, offer, Slot::Quic, |rx, stop| {
-        pump(conn, rx, stop, None)
+        pump(conn, viewer, rx, stop, None)
     })
     .await;
     closing.close(VarInt::from_u32(0), b"");
@@ -472,8 +489,9 @@ async fn webtransport(
         return Err(refuse(&conn, "refused: not a token handed out"));
     };
     let closing = conn.clone();
+    let viewer = Arc::downgrade(&c);
     let r = carry(hub, c, offer, Slot::Quic, |rx, stop| {
-        pump(conn, rx, stop, Some(head))
+        pump(conn, viewer, rx, stop, Some(head))
     })
     .await;
     closing.close(VarInt::from_u32(0), b"");
@@ -565,11 +583,35 @@ struct Live {
     reset: oneshot::Sender<()>,
 }
 
-/// Sends what the viewer's link queues until the link is dropped or the peer closes. In a
-/// WebTransport session, `wt` is the start of each stream, and video streams end with
-/// their stripe's count.
+/// How long a viewer's WebSocket has answered while its QUIC connection has not.
+#[derive(Default)]
+struct Silence {
+    heard: u64,
+    asked: u64,
+    since: Option<Instant>,
+}
+
+impl Silence {
+    /// A look at `now`: the datagrams that came on the connection so far, the frames sent on
+    /// it that want an answer, and how long the WebSocket has brought nothing.
+    fn look(&mut self, heard: u64, asked: u64, ws: Duration, now: Instant) -> Duration {
+        if heard != self.heard {
+            (self.heard, self.asked) = (heard, asked);
+        }
+        if asked == self.asked || ws > WS_QUIET {
+            self.since = None;
+            return Duration::ZERO;
+        }
+        now - *self.since.get_or_insert(now)
+    }
+}
+
+/// Sends what the viewer's link queues until the link is dropped, the peer closes or the
+/// connection no longer answers ([`Silence`]). In a WebTransport session, `wt` is the start
+/// of each stream, and video streams end with their stripe's count.
 async fn pump(
     conn: quinn::Connection,
+    viewer: Weak<Client>,
     mut rx: mpsc::UnboundedReceiver<Bytes>,
     mut stop: oneshot::Receiver<()>,
     wt: Option<Bytes>,
@@ -580,11 +622,37 @@ async fn pump(
     let mut live: Vec<Live> = Vec::new();
     let (open, opening) = mpsc::unbounded_channel();
     let opener = tokio::spawn(open_in_order(conn.clone(), opening));
+    let mut silence = Silence::default();
+    let mut look = tokio::time::interval(LOOK_EVERY);
+    look.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         let m = tokio::select! {
             biased;
             _ = &mut stop => break,
             _ = conn.closed() => break,
+            _ = look.tick() => {
+                let Some(c) = viewer.upgrade() else {
+                    break;
+                };
+                let s = conn.stats();
+                let f = &s.frame_tx;
+                let asked = f.stream + f.reset_stream + f.ping + f.immediate_ack;
+                let ws = c.heard_at.lock().elapsed();
+                let quiet = silence.look(s.udp_rx.datagrams, asked, ws, Instant::now());
+                let trips = 3 * s.path.rtt;
+                {
+                    // a link is dropped under this lock: the flag is only ours until then
+                    let _slot = c.media.lock();
+                    if !rx.is_closed() {
+                        c.quiet.store(quiet > QUIET + trips, Ordering::Relaxed);
+                    }
+                }
+                if quiet > DEAD + trips {
+                    log::info!("client {}: quic no longer answers", c.id);
+                    break;
+                }
+                continue;
+            }
             m = rx.recv() => match m {
                 Some(m) => m,
                 None => break,
@@ -1441,6 +1509,23 @@ mod tests {
             .expect("version negotiation");
         assert_eq!(vn[1..5], [0, 0, 0, 0]);
         assert!(vn.len() < 64, "{} bytes", vn.len());
+    }
+
+    #[test]
+    fn a_connection_is_silent_only_with_a_question_open_and_a_websocket_that_answers() {
+        let t = Instant::now();
+        let at = |ms: u64| t + Duration::from_millis(ms);
+        let (lively, dull) = (Duration::from_millis(400), Duration::from_millis(1100));
+        let ms = |d: Duration| d.as_millis();
+        let mut s = Silence::default();
+        assert_eq!(ms(s.look(5, 9, lively, at(0))), 0, "just heard");
+        assert_eq!(ms(s.look(5, 9, lively, at(9000))), 0, "nothing asked");
+        assert_eq!(ms(s.look(5, 10, lively, at(9100))), 0);
+        assert_eq!(ms(s.look(5, 10, lively, at(9900))), 800);
+        assert_eq!(ms(s.look(5, 11, dull, at(10_000))), 0, "all is silent");
+        assert_eq!(ms(s.look(5, 11, lively, at(12_000))), 0);
+        assert_eq!(ms(s.look(5, 11, lively, at(13_000))), 1000, "still open");
+        assert_eq!(ms(s.look(6, 12, lively, at(13_100))), 0, "heard again");
     }
 
     /// How long a handshake takes when all the server sends in the 100 ms after its Retry is lost.

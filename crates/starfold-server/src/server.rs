@@ -1602,6 +1602,7 @@ async fn handle_socket(socket: WebSocket, s: AppState) {
         } else {
             msg
         };
+        *client.heard_at.lock() = Instant::now();
         if s.hub.closing() && !matches!(msg, Message::Close(_)) {
             continue;
         }
@@ -1807,6 +1808,7 @@ fn handle_text(s: &AppState, c: &Arc<Client>, t: &str, rtts: &mut std::collectio
                 }
             }
         }
+        "media" if rest == "ws" => crate::media::back_to_ws(&s.hub, c),
         "media" => {
             if !c.media_asks.allow(Instant::now()) {
                 return;
@@ -2785,6 +2787,7 @@ mod tests {
         use super::*;
         use futures_util::SinkExt;
         use std::future::IntoFuture;
+        use std::sync::atomic::AtomicBool;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpStream;
         use tokio_tungstenite::tungstenite::Message as Ws;
@@ -3242,6 +3245,109 @@ mod tests {
                 assert_eq!(text(&mut ws).await["on"], "ws");
                 starts_over(&c);
             }
+            ws.close(None).await.unwrap();
+            gone(&hub).await;
+            tasks.iter().for_each(|t| t.abort());
+        }
+
+        /// A UDP relay to `port` on loopback, and the switch that makes it pass on nothing.
+        async fn relay(port: u16) -> (u16, Arc<AtomicBool>, tokio::task::JoinHandle<()>) {
+            let front = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let back = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            back.connect(("127.0.0.1", port)).await.unwrap();
+            let at = front.local_addr().unwrap().port();
+            let cut = Arc::new(AtomicBool::new(false));
+            let is_cut = cut.clone();
+            let task = tokio::spawn(async move {
+                let (mut b, mut r) = (vec![0; 2048], vec![0; 2048]);
+                let mut viewer = None;
+                loop {
+                    tokio::select! {
+                        Ok((n, from)) = front.recv_from(&mut b) => {
+                            viewer = Some(from);
+                            if !is_cut.load(Ordering::Relaxed) {
+                                let _ = back.send(&b[..n]).await;
+                            }
+                        }
+                        Ok(n) = back.recv(&mut r) => {
+                            if let (Some(v), false) = (viewer, is_cut.load(Ordering::Relaxed)) {
+                                let _ = front.send_to(&r[..n], v).await;
+                            }
+                        }
+                        else => break,
+                    }
+                }
+            });
+            (at, cut, task)
+        }
+
+        #[tokio::test]
+        async fn media_leaves_a_silent_quic_connection_while_the_websocket_answers() {
+            let (hub, port, mut tasks) = quic_server().await;
+            let mut ws = viewer(port).await;
+            let c = hub.clients.lock()[0].clone();
+            let mut offer = quic_offer(&mut ws).await;
+            let (at, cut, task) = relay(offer["quic"].as_u64().unwrap() as u16).await;
+            tasks.push(task);
+            offer["quic"] = at.into();
+            let mut media = quic_open(&offer, None).await;
+            assert_eq!(text(&mut ws).await["on"], "quic");
+            c.send_media(Bytes::from_static(&[0x05, 4]));
+            assert_eq!(media.next().await.unwrap(), Bytes::from_static(&[0x05, 4]));
+            mid_stream(&c);
+            cut.store(true, Ordering::Relaxed);
+            c.send_media(Bytes::from_static(&[0x05, 5]));
+            // this viewer answers no pings, so its WebSocket is as silent as QUIC
+            let moved = tokio::time::timeout(Duration::from_secs(4), text(&mut ws)).await;
+            assert!(moved.is_err(), "{moved:?}");
+            let t = Instant::now();
+            let moved = loop {
+                assert!(t.elapsed() < Duration::from_secs(20));
+                ws.send(Ws::Text("a,0".into())).await.unwrap();
+                let m = tokio::time::timeout(Duration::from_millis(200), text(&mut ws)).await;
+                if let Ok(m) = m {
+                    break m;
+                }
+            };
+            assert_eq!(moved["on"], "ws");
+            assert!(t.elapsed() > Duration::from_secs(2), "{:?}", t.elapsed());
+            starts_over(&c);
+            assert!(!c.quiet.load(Ordering::Relaxed));
+            c.send_media(Bytes::from_static(&[0x05, 6]));
+            assert_eq!(
+                next(&mut ws).await,
+                Ws::Binary(Bytes::from_static(&[0x05, 6]))
+            );
+            ws.close(None).await.unwrap();
+            gone(&hub).await;
+            tasks.iter().for_each(|t| t.abort());
+        }
+
+        #[tokio::test]
+        async fn a_viewer_that_finds_its_connection_gone_gets_its_media_back_at_once() {
+            let (hub, port, tasks) = quic_server().await;
+            let mut ws = viewer(port).await;
+            let c = hub.clients.lock()[0].clone();
+            let offer = quic_offer(&mut ws).await;
+            let media = quic_open(&offer, None).await;
+            assert_eq!(text(&mut ws).await["on"], "quic");
+            mid_stream(&c);
+            ws.send(Ws::Text("media,ws".into())).await.unwrap();
+            assert_eq!(text(&mut ws).await["on"], "ws");
+            starts_over(&c);
+            c.send_media(Bytes::from_static(&[0x05, 6]));
+            assert_eq!(
+                next(&mut ws).await,
+                Ws::Binary(Bytes::from_static(&[0x05, 6]))
+            );
+            tokio::time::timeout(Duration::from_secs(5), media.conn.closed())
+                .await
+                .expect("the server closes the connection it left");
+            // on the WebSocket already: nothing to do, and no second notice
+            mid_stream(&c);
+            ws.send(Ws::Text("media,ws".into())).await.unwrap();
+            let _offer = quic_offer(&mut ws).await;
+            assert!(c.started.load(Ordering::Relaxed));
             ws.close(None).await.unwrap();
             gone(&hub).await;
             tasks.iter().for_each(|t| t.abort());

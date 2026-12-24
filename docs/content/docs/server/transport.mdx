@@ -70,7 +70,10 @@ is not ready within 8 s, or fails before that (UDP not routed, a certificate tha
 match; Chrome gives up after 4 s without an answer, the server when it has no token 5 s after
 the connection's first packet), is closed, and the page tries again on the same WebSocket: after 1 s, then after pauses that double up to 5 minutes. It does the same
 when a session that carried media ends, and starts again at 1 s if that session lasted a
-minute. Where UDP never gets through that makes about 20 tries in the first hour and 12 in
+minute. When UDP stops getting through in mid session, a firewall that forgot the connection
+for one, the media goes back to the WebSocket within seconds: the server sends it there once
+QUIC has left it without an answer for 2 s and three round trips while the WebSocket does
+answer, and the page asks for it as soon as the browser reports the session gone. Where UDP never gets through that makes about 20 tries in the first hour and 12 in
 each one after. The page's stats (`media`) say where its media comes from now.
 
 Before a viewer's token the UDP port sends only what QUIC requires, and to an address that
@@ -167,7 +170,9 @@ notice can be late where the WebSocket is slow, so a viewer may instead take the
 of its current epoch on the connection as the switch, and drop the media the WebSocket still
 brings until it says the media is back. When
 the connection closes, the WebSocket says `{"t":"media","on":"ws"}` and media resumes on it
-after that, video again from a keyframe; nothing more from the old connection counts. `/stats` names each
+after that, video again from a keyframe; nothing more from the old connection counts. A
+viewer that finds its connection gone before the server does sends `media,ws` and gets the
+same at once. `/stats` names each
 viewer's media connection (`"media": "tcp"`, `"quic"` or `"ws"`).
 
 ## Binary messages only

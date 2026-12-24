@@ -51,13 +51,15 @@ export function fakeServer() {
 }
 
 /** What worker-quic.ts makes of a session to each port; `brings` sends a keyframe of epoch 1,
- * frame 30, once it has the token, and `half` one of the two stripes of such a frame. */
+ * frame 30, once it has the token, `half` one of the two stripes of such a frame, and `dies`
+ * ends 100 ms after bringing it. */
 export const QUIC_PORT = {
 	neverReady: 1,
 	ready: 2,
 	refused: 3,
 	brings: 4,
 	half: 5,
+	dies: 6,
 };
 
 /** A protocol 2 keyframe's first stripe of `parts`, without a picture in it. */

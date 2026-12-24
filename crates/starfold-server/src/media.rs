@@ -21,7 +21,9 @@
 //! after it. It may instead take the first keyframe of its current epoch on the connection as
 //! the switch, and then drops the media the WebSocket still brings. When the connection ends
 //! the server says `{"t":"media","on":"ws"}` and media resumes on the WebSocket after it,
-//! video again from a keyframe; nothing more from the old connection counts.
+//! video again from a keyframe; nothing more from the old connection counts. A viewer that
+//! finds its connection gone before the server does sends `media,ws`, and the server does
+//! the same at once.
 //!
 //! The connection is not encrypted and does not pass through a TLS proxy in front of the
 //! WebSocket: it is for loopback, a LAN or a tunnel.
@@ -213,6 +215,16 @@ fn attach(hub: &Hub, c: &Client, offer: u64, slot: Slot) -> std::io::Result<()> 
     Ok(())
 }
 
+/// Sends `c`'s media back to its WebSocket: it says its media connection is gone.
+pub fn back_to_ws(hub: &Hub, c: &Client) {
+    let _route = c.route.lock();
+    let mut m = c.media.lock();
+    if m.link().is_some() {
+        *m = Slot::Ws;
+        switched(hub, c, "ws");
+    }
+}
+
 /// Carries `c`'s media on a connection that redeemed `offer`: attaches it as `wrap` of a
 /// new link, runs `pump` on what the link queues and, when that returns, sends media back
 /// to the WebSocket unless another connection has taken over meanwhile.
@@ -327,6 +339,7 @@ fn switched(hub: &Hub, c: &Client, on: &str) {
     c.inflight.lock().clear();
     c.started.store(false, Ordering::Relaxed);
     c.needs_keyframe.store(true, Ordering::Relaxed);
+    c.quiet.store(false, Ordering::Relaxed);
     c.send(Out::Text(format!(r#"{{"t":"media","on":"{on}"}}"#)));
     hub.wake();
 }

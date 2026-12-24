@@ -390,7 +390,9 @@ function quicAgain(carriedMs = 0) {
 
 function onQuicOffer(o: QuicOffer) {
 	const q = new QuicMedia(WebTransport, () => {
-		if (quic === q && mediaOn === 'ws') quicAgain();
+		if (quic !== q) return;
+		if (mediaOn === 'ws') quicAgain();
+		else send(cmd.media('ws'));
 	});
 	quic = q;
 	const c = conn;

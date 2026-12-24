@@ -44,8 +44,9 @@ class FakeTransport {
 		return new WritableStream({
 			close: () => {
 				if (this.port === QUIC_PORT.refused) this.end();
-				if (this.port === QUIC_PORT.brings)
+				if ([QUIC_PORT.brings, QUIC_PORT.dies].includes(this.port))
 					this.streams.enqueue(oneKeyframe(1));
+				if (this.port === QUIC_PORT.dies) setTimeout(() => this.end(), 100);
 				if (this.port === QUIC_PORT.half) this.streams.enqueue(oneKeyframe(2));
 			},
 		});

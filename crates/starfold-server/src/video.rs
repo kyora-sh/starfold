@@ -1915,8 +1915,16 @@ const STALL_MS: u128 = 4000;
 /// packages/web/src/pace.ts); this leaves room for the ones being encoded meanwhile.
 const MAX_EARLY: usize = 12;
 
+/// The viewers of an encoder that its pace and bitrate follow: not one whose QUIC went
+/// quiet, as long as another answers.
+fn followed(clients: &[Arc<Client>]) -> impl Iterator<Item = &Arc<Client>> {
+    let quiet = |c: &Arc<Client>| c.quiet.load(Ordering::Relaxed);
+    let nobody = clients.iter().all(quiet);
+    clients.iter().filter(move |c| nobody || !quiet(c))
+}
+
 fn flow_ok(clients: &[Arc<Client>], interval_ms: f64) -> bool {
-    for c in clients {
+    for c in followed(clients) {
         let (n, age) = c.backlog();
         if n == 0 {
             crate::trace::gate(c, false, "", n, age);
@@ -2003,7 +2011,7 @@ impl RateCtl {
         let mut clear = true;
         let mut rate = f64::MAX;
         let mut delivered = 0f64;
-        for c in clients {
+        for c in followed(clients) {
             if !c.started.load(Ordering::Relaxed) || c.sets_up() {
                 continue;
             }
