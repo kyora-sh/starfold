@@ -10,10 +10,11 @@
 // Decoders are WebCodecs, or dav1d-wasm for AV1 when WebCodecs decodes no offer (Safari
 // and iOS without AV1 hardware, for one); dav1d.js and dav1d.wasm are fetched only then.
 //
-// On a protocol 2 server, a browser whose WebTransport can pin a certificate hash asks once
-// per socket for its video and audio on QUIC (quic.ts). Until the server's notice of the
-// switch the media stays on the socket and what QUIC brings is held; after a failed try, or
-// the notice that media is back on the socket, it stays there until the next socket.
+// On a protocol 2 server, a browser whose WebTransport can pin a certificate hash asks for
+// its video and audio on QUIC (quic.ts). Until the server's notice of the switch, or a
+// keyframe on QUIC that overtakes it, the media stays on the socket and what QUIC brings is
+// held; after a failed try, or the notice that media is back on the socket, it asks again on
+// the same socket after a pause.
 import { FrameQueue, KeyRequests, Percentiles } from './assembly';
 import type { Part } from './assembly';
 import { avcCodec, familyOf, keyframeCodec } from './codecs';
@@ -28,7 +29,7 @@ import type { LinkMode } from './link';
 import { FellBehind, StreamRate } from './pace';
 import { configKey, dav1dDecodes, decoderConfig, probe } from './probe';
 import type { Accepted } from './probe';
-import { canPin, QuicMedia } from './quic';
+import { canPin, QuicMedia, QuicPauses } from './quic';
 import type { QuicOffer } from './quic';
 import {
 	Bin,
@@ -88,10 +89,16 @@ let helloSeq = 0;
 /** Whether this socket asked for media on QUIC. */
 let quicAsked = false;
 let quic: QuicMedia | null = null;
-/** Where the server sends this socket's video and audio. */
+/** Where this socket's video and audio are taken from. */
 let mediaOn: 'ws' | 'quic' = 'ws';
-/** What QUIC brought before the server's notice of the switch. */
+/** Whether the server's notice of the switch to this QUIC session has come. */
+let quicNoticed = false;
+/** What QUIC brought before the switch. */
 let quicHeld: ArrayBuffer[] = [];
+/** When the media last moved to QUIC. */
+let quicSince = 0;
+let quicPauses = new QuicPauses();
+let quicTimer: ReturnType<typeof setTimeout> | undefined;
 
 // Firefox throws if getContext('2d') is called twice on one canvas; reuse it.
 // Fall back to default attrs if the ones below are rejected.
@@ -217,6 +224,7 @@ function makeLink(mode: LinkMode) {
 			conn++;
 			mediaOnWs();
 			quicAsked = false;
+			quicPauses = new QuicPauses();
 			rate = new StreamRate();
 			behind = new FellBehind();
 			hzOwed = false;
@@ -262,6 +270,7 @@ function makeLink(mode: LinkMode) {
 					return;
 				}
 			}
+			if (mediaOn === 'quic' && typeof m !== 'string' && isMedia(m)) return;
 			try {
 				onMessage(m);
 			} catch (e) {
@@ -269,6 +278,11 @@ function makeLink(mode: LinkMode) {
 			}
 		},
 	});
+}
+
+function isMedia(m: ArrayBuffer) {
+	const kind = new Uint8Array(m)[0];
+	return kind === Bin.Video || kind === Bin.VideoV2 || kind === Bin.Audio;
 }
 
 function onMessage(data: string | ArrayBuffer) {
@@ -319,11 +333,13 @@ function onText(s: string) {
 	}
 	if (m.t === 'media') {
 		if (m.on === 'quic' && quic) {
-			mediaOn = 'quic';
-			const held = quicHeld;
-			quicHeld = [];
-			for (const b of held) onMessage(b);
-		} else mediaOnWs();
+			quicNoticed = true;
+			if (mediaOn !== 'quic') mediaOnQuic();
+		} else if (quicNoticed) {
+			early = [];
+			frames.cut();
+			quicAgain(performance.now() - quicSince);
+		}
 		return;
 	}
 	if (m.t === 'hello') {
@@ -333,37 +349,72 @@ function onText(s: string) {
 	post(m);
 }
 
+/** Media on QUIC from here on: what it brought so far counts, what the socket brings is older. */
+function mediaOnQuic() {
+	mediaOn = 'quic';
+	quicSince = performance.now();
+	const held = quicHeld;
+	quicHeld = [];
+	for (const b of held) onMessage(b);
+}
+
+/**
+ * Whether `m` from QUIC is a keyframe the decoders are set up for. The server sends one first
+ * and its notice at the same moment, but the notice comes behind all the pictures the socket
+ * still has to deliver, on a link that loses packets seconds later.
+ */
+function startsOver(m: Uint8Array) {
+	if (m[0] !== Bin.VideoV2) return false;
+	const h = parseVideoHeader(m);
+	return h.key && isCurrent(h, proto, epoch, ready);
+}
+
 /** Media back on the socket: a QUIC session is closed and nothing more from it counts. */
 function mediaOnWs() {
+	clearTimeout(quicTimer);
 	quic?.close();
 	quic = null;
+	quicNoticed = false;
 	mediaOn = 'ws';
 	quicHeld = [];
 }
 
+/** A try for QUIC failed, or a session that carried media ended: the next try after a pause. */
+function quicAgain(carriedMs = 0) {
+	mediaOnWs();
+	quicTimer = setTimeout(
+		() => send(cmd.media('quic')),
+		quicPauses.next(carriedMs)
+	);
+}
+
 function onQuicOffer(o: QuicOffer) {
-	const q = new QuicMedia(WebTransport);
+	const q = new QuicMedia(WebTransport, () => {
+		if (quic === q && mediaOn === 'ws') quicAgain();
+	});
 	quic = q;
 	const c = conn;
 	const take = (m: Uint8Array) => {
 		if (quic !== q || c !== conn) return;
 		const b = m.slice().buffer;
-		if (mediaOn !== 'quic') {
-			quicHeld.push(b);
-			return;
-		}
 		try {
-			onMessage(b);
+			if (mediaOn === 'quic') onMessage(b);
+			else {
+				quicHeld.push(b);
+				if (!startsOver(m)) return;
+				frames.cut();
+				mediaOnQuic();
+			}
 		} catch (e) {
 			protocolFailure(e);
 		}
 	};
 	void q.open(new URL(url).hostname, o, take).then((ok) => {
 		if (ok || quic !== q) return ok;
-		mediaOnWs();
+		quicAgain();
 		post({
 			t: 'log',
-			s: 'media on quic: no session; it stays on the WebSocket',
+			s: 'media on quic: no session; it stays on the WebSocket for now',
 		});
 		return ok;
 	});

@@ -129,6 +129,7 @@ pub struct Client {
     pub media: Mutex<crate::media::Slot>,
     /// Counts its media offers, so only a connection with the latest one attaches.
     pub media_offer: AtomicU64,
+    pub media_asks: crate::media::Asks,
 }
 
 /// Send->ack delay tracking: `base` is the (slowly expiring) minimum, the excess over
@@ -651,6 +652,7 @@ impl Hub {
             slow: AtomicBool::new(false),
             media: Mutex::new(Default::default()),
             media_offer: AtomicU64::new(0),
+            media_asks: Default::default(),
         });
         let mut clients = self.clients.lock();
         if self.closing.load(Ordering::Relaxed) {

@@ -9,16 +9,19 @@
 //! connects to that port and sends the token, 64 bytes, within 5 s. A token is good once,
 //! for 10 s, for that viewer only, and the connection lasts no longer than the viewer's
 //! WebSocket; a connection with a newer offer's token replaces the one before it, which
-//! the server closes, and one with an older offer's token is refused.
+//! the server closes, and one with an older offer's token is refused. A viewer may ask
+//! again on the same WebSocket, 8 times at once and then once a second; a request beyond
+//! that gets no answer.
 //!
 //! On the switch the WebSocket says `{"t":"media","on":"tcp"}`, after whatever media it
 //! had queued, and audio at once and video from a keyframe come on the connection, each
 //! message as a 4-byte big-endian length and the message (without --framed's kind byte).
 //! The two connections race, so a viewer takes media from the WebSocket until it reads
 //! that notice, holding what the connection brings meanwhile, and from the connection only
-//! after it. When the connection ends the server says `{"t":"media","on":"ws"}` and media
-//! resumes on the WebSocket after it, video again from a keyframe; nothing more from the
-//! old connection counts.
+//! after it. It may instead take the first keyframe of its current epoch on the connection as
+//! the switch, and then drops the media the WebSocket still brings. When the connection ends
+//! the server says `{"t":"media","on":"ws"}` and media resumes on the WebSocket after it,
+//! video again from a keyframe; nothing more from the old connection counts.
 //!
 //! The connection is not encrypted and does not pass through a TLS proxy in front of the
 //! WebSocket: it is for loopback, a LAN or a tunnel.
@@ -72,6 +75,29 @@ pub struct Link {
 impl Link {
     pub fn send(&self, b: Bytes) {
         let _ = self.tx.send(b);
+    }
+}
+
+/// How often a viewer may ask for a media connection: `ASKS` times at once, then once per
+/// `ASK_EVERY`.
+const ASKS: u32 = 8;
+const ASK_EVERY: Duration = Duration::from_secs(1);
+
+/// A viewer's requests for a media connection, as the time by which one per `ASK_EVERY` would
+/// have covered them all.
+#[derive(Default)]
+pub struct Asks(Mutex<Option<Instant>>);
+
+impl Asks {
+    /// Whether a request at `now` gets an answer.
+    pub fn allow(&self, now: Instant) -> bool {
+        let mut covered = self.0.lock();
+        let next = covered.map_or(now, |t| t.max(now)) + ASK_EVERY;
+        let ok = next <= now + ASK_EVERY * ASKS;
+        if ok {
+            *covered = Some(next);
+        }
+        ok
     }
 }
 
@@ -333,6 +359,18 @@ mod tests {
         assert!(tcp.tokens.redeem(&t[..TOKEN_LEN - 1]).is_none());
         assert!(Arc::ptr_eq(&tcp.tokens.redeem(&t).unwrap().0, &c));
         assert!(tcp.tokens.redeem(&t).is_none());
+    }
+
+    #[test]
+    fn a_viewer_may_ask_a_few_times_at_once_and_then_once_a_second() {
+        let asks = Asks::default();
+        let t = Instant::now();
+        let at = |ms: u64| asks.allow(t + Duration::from_millis(ms));
+        assert_eq!((0..100).filter(|_| at(0)).count(), 8);
+        assert!(!at(999));
+        assert!(at(1000));
+        assert!(!at(1001));
+        assert_eq!((0..100).filter(|_| at(60_000)).count(), 8);
     }
 
     #[test]

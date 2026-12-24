@@ -6,7 +6,7 @@ import { PageLife } from '../src/embed/attempts';
 import type { LifeOptions } from '../src/embed/attempts';
 import { NO_COMMON_CODEC, PROTOCOL_ERROR } from '../src/embed/types';
 import type { Status } from '../src/embed/types';
-import { fakeServer, sleep, until } from './server';
+import { fakeServer, keyframe, QUIC_PORT, sleep, until } from './server';
 
 const WORKER = new URL('../src/worker.ts', import.meta.url).href;
 const PRELOAD = new URL('./worker-preload.ts', import.meta.url).href;
@@ -14,6 +14,7 @@ const FLAGGED = new URL('./worker-flagged.ts', import.meta.url).href;
 const NO_TIMERS = new URL('./worker-no-timers.ts', import.meta.url).href;
 const SLOW_DECODER = new URL('./worker-slow-decoder.ts', import.meta.url).href;
 const LATE_DECODER = new URL('./worker-late-decoder.ts', import.meta.url).href;
+const QUIC = new URL('./worker-quic.ts', import.meta.url).href;
 
 let cleanup: (() => void)[] = [];
 afterEach(() => {
@@ -68,10 +69,12 @@ function video(codec: string) {
 }
 
 /** A worker that has answered an H.264 offer: what it sent, and an epoch's `codec` and keyframe. */
-async function agreed(decoder: string) {
-	const { s, page, seen } = start({ preamble: () => 'ticket' }, undefined, [
-		decoder,
-	]);
+async function agreed(...preload: string[]) {
+	const { s, page, seen, worker } = start(
+		{ preamble: () => 'ticket' },
+		undefined,
+		preload
+	);
 	page.connect();
 	await until(() => !!s.conns[0]?.ws && seen.status.includes('open'), 5000);
 	const { ws, got } = s.conns[0] as Required<(typeof s.conns)[0]>;
@@ -79,18 +82,178 @@ async function agreed(decoder: string) {
 	const size = { w: 640, h: 360 };
 	const codec = (epoch: number, name = 'avc1.640028') =>
 		ws.send(JSON.stringify({ t: 'codec', epoch, ...size, ...video(name) }));
-	const key = (epoch: number) => {
-		const b = new Uint8Array(24);
-		b.set([5, 1, 0, 0, 0, 9]);
-		b[12] = 1;
-		b[19] = epoch;
-		ws.send(b);
-	};
+	const key = (epoch: number, frame = 9) => ws.send(keyframe(epoch, frame));
 	const videoOffers = [video('avc1.640028')];
 	ws.send(JSON.stringify({ t: 'hello', protocol: 2, ...size, videoOffers }));
 	await until(() => json().some((m) => m.t === 'hello'), 5000);
-	return { json, codec, key };
+	return { json, codec, key, ws, got, worker };
 }
+
+/** A worker that asks for its media on QUIC: its requests, and where it says its media is. */
+async function asking() {
+	const { s, page, seen, worker } = start(
+		{ preamble: () => 'ticket' },
+		undefined,
+		[QUIC]
+	);
+	let media = '';
+	worker.addEventListener('message', (e: MessageEvent) => {
+		if (e.data.t === 'stats') media = e.data.media;
+	});
+	page.connect();
+	await until(() => !!s.conns[0]?.ws && seen.status.includes('open'), 5000);
+	const { ws, got } = s.conns[0] as Required<(typeof s.conns)[0]>;
+	const say = (m: object) => ws.send(JSON.stringify(m));
+	say({ t: 'hello', protocol: 2, w: 640, h: 360, videoOffers: [] });
+	const cert = '0f'.repeat(32);
+	return {
+		s,
+		/** Waits for the `n`th request and offers a session that does what `port` says. */
+		async offer(n: number, port: number) {
+			await until(
+				() => got.filter((m) => m === 'media,quic').length >= n,
+				5000
+			);
+			say({ t: 'media-offer', quic: port, token: 'ab'.repeat(32), cert });
+		},
+		moved: (on: 'quic' | 'ws') => say({ t: 'media', on }),
+		on: (where: string) => until(() => media === where, 5000),
+		asks: () => got.filter((m) => m === 'media,quic').length,
+	};
+}
+
+/** A worker that takes pictures and has asked for its media on QUIC once. */
+async function viewing() {
+	const { json, codec, key, ws, got, worker } = await agreed(
+		LATE_DECODER,
+		QUIC
+	);
+	let media = '';
+	worker.addEventListener('message', (e: MessageEvent) => {
+		if (e.data.t === 'stats') media = e.data.media;
+	});
+	const secrets = { token: 'ab'.repeat(32), cert: '0f'.repeat(32) };
+	const asks = () => got.filter((m) => m === 'media,quic').length;
+	await until(() => asks() === 1, 5000);
+	return {
+		acks: () => json().flatMap((m) => (m.t === 'ack' ? m.frame : [])),
+		asks,
+		codec,
+		key: (frame: number) => key(1, frame),
+		offer: (quic: number) =>
+			ws.send(JSON.stringify({ t: 'media-offer', quic, ...secrets })),
+		moved: (on: string) => ws.send(JSON.stringify({ t: 'media', on })),
+		on: (where: string) => until(() => media === where, 5000),
+	};
+}
+
+/** One that shows frame 9 of epoch 1. */
+async function showing() {
+	const v = await viewing();
+	v.codec(1);
+	v.key(9);
+	await until(() => v.acks().includes(9), 5000);
+	return v;
+}
+
+describe('media on QUIC', () => {
+	test('after a session that never got ready it asks again on the same socket, and moves', async () => {
+		const w = await asking();
+		await w.offer(1, QUIC_PORT.neverReady);
+		await w.offer(2, QUIC_PORT.ready);
+		w.moved('quic');
+		await w.on('quic');
+		expect(w.asks()).toBe(2);
+		expect(w.s.conns.length).toBe(1);
+	});
+
+	test('after a session the server ended before any media it asks again', async () => {
+		const w = await asking();
+		await w.offer(1, QUIC_PORT.refused);
+		await w.offer(2, QUIC_PORT.ready);
+		w.moved('quic');
+		await w.on('quic');
+	});
+
+	test('when a session that carried media ends it asks again and moves back', async () => {
+		const w = await asking();
+		for (const n of [1, 2]) {
+			// oxlint-disable-next-line no-await-in-loop
+			await w.offer(n, QUIC_PORT.ready);
+			w.moved('quic');
+			// oxlint-disable-next-line no-await-in-loop
+			await w.on('quic');
+			w.moved('ws');
+			// oxlint-disable-next-line no-await-in-loop
+			await w.on('ws');
+		}
+		await until(() => w.asks() === 3, 5000);
+	});
+
+	test('the late end of an earlier session leaves the try in progress alone', async () => {
+		const w = await asking();
+		await w.offer(1, QUIC_PORT.neverReady);
+		await w.offer(2, QUIC_PORT.ready);
+		w.moved('ws');
+		w.moved('quic');
+		await w.on('quic');
+		await sleep(200);
+		await w.on('quic');
+		expect(w.asks()).toBe(2);
+	});
+
+	test("a keyframe on QUIC shows before the server's notice, and the socket's older pictures no more", async () => {
+		const { acks, asks, key, offer, moved } = await showing();
+		offer(QUIC_PORT.neverReady);
+		await until(() => asks() === 2, 5000);
+		offer(QUIC_PORT.brings);
+		await until(() => acks().includes(30), 5000);
+		// the end of the first session, and pictures sent before the second took over
+		moved('ws');
+		key(31);
+		moved('quic');
+		await sleep(200);
+		expect(acks()).toEqual([9, 30]);
+		expect(asks()).toBe(2);
+		moved('ws');
+		key(32);
+		await until(() => acks().includes(32), 5000);
+		await until(() => asks() === 3, 5000);
+	});
+
+	test('a picture QUIC left unfinished does not hold up those on the socket after it', async () => {
+		const { acks, key, offer, moved, on } = await showing();
+		offer(QUIC_PORT.half);
+		// it is a keyframe, so it is the switch
+		await on('quic');
+		moved('quic');
+		moved('ws');
+		key(31);
+		await until(() => acks().includes(31), 5000);
+		expect(acks()).toEqual([9, 31]);
+	});
+
+	test('nor does one that came before its decoders were set up', async () => {
+		const { acks, codec, key, offer, moved, on } = await viewing();
+		offer(QUIC_PORT.half);
+		moved('quic');
+		await on('quic');
+		await sleep(200);
+		moved('ws');
+		codec(1);
+		key(31);
+		await until(() => acks().includes(31), 5000);
+		expect(acks()).toEqual([31]);
+	});
+
+	test('a server without QUIC is asked once', async () => {
+		const w = await asking();
+		await until(() => w.asks() === 1, 5000);
+		w.s.conns[0].ws!.send(JSON.stringify({ t: 'media-offer' }));
+		await sleep(300);
+		expect(w.asks()).toBe(1);
+	});
+});
 
 describe('the production worker', () => {
 	test("sends the preamble first, posts open, and posts the server's close with its code and reason", async () => {

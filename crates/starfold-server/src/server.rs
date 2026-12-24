@@ -1808,6 +1808,9 @@ fn handle_text(s: &AppState, c: &Arc<Client>, t: &str, rtts: &mut std::collectio
             }
         }
         "media" => {
+            if !c.media_asks.allow(Instant::now()) {
+                return;
+            }
             c.speaks_v2();
             let v2 = c.route.lock().proto == Proto::V2;
             let offer = match (&s.media_tcp, &s.media_quic, rest) {
@@ -3216,6 +3219,55 @@ mod tests {
                 Ws::Binary(Bytes::from_static(&[0x05, 7]))
             );
             assert_eq!(route_stats(&hub.clients.lock()[0])["media"], "ws");
+            ws.close(None).await.unwrap();
+            gone(&hub).await;
+            tasks.iter().for_each(|t| t.abort());
+        }
+
+        #[tokio::test]
+        async fn a_viewer_back_on_the_websocket_gets_quic_again_on_the_same_socket() {
+            let (hub, port, tasks) = quic_server().await;
+            let mut ws = viewer(port).await;
+            let c = hub.clients.lock()[0].clone();
+            for _ in 0..2 {
+                let _unused = quic_offer(&mut ws).await;
+                let offer = quic_offer(&mut ws).await;
+                let mut media = quic_open(&offer, None).await;
+                assert_eq!(text(&mut ws).await["on"], "quic");
+                starts_over(&c);
+                c.send_media(Bytes::from_static(&[0x05, 4]));
+                assert_eq!(media.next().await.unwrap(), Bytes::from_static(&[0x05, 4]));
+                mid_stream(&c);
+                media.conn.close(quinn::VarInt::from_u32(0), b"");
+                assert_eq!(text(&mut ws).await["on"], "ws");
+                starts_over(&c);
+            }
+            ws.close(None).await.unwrap();
+            gone(&hub).await;
+            tasks.iter().for_each(|t| t.abort());
+        }
+
+        #[tokio::test]
+        async fn a_viewer_asking_in_a_loop_gets_a_few_offers_and_no_more_answers() {
+            let (hub, port, tasks) = quic_server().await;
+            let mut ws = viewer(port).await;
+            let c = hub.clients.lock()[0].clone();
+            let t = Instant::now();
+            for _ in 0..1000 {
+                ws.send(Ws::Text("media,quic".into())).await.unwrap();
+            }
+            // read after all the requests
+            ws.send(Ws::Text(r#"{"t":"hello","v":2,"early":true}"#.into()))
+                .await
+                .unwrap();
+            while !c.route.lock().early {
+                assert!(t.elapsed() < Duration::from_secs(30));
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let offers = c.media_offer.load(Ordering::Relaxed);
+            let most = 8 + t.elapsed().as_secs() + 1;
+            assert!((8..=most).contains(&offers), "{offers} of at most {most}");
+            drop(c);
             ws.close(None).await.unwrap();
             gone(&hub).await;
             tasks.iter().for_each(|t| t.abort());

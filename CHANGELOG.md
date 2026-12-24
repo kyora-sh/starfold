@@ -27,6 +27,7 @@
 - In Chrome, a new viewer sees the desktop as soon as its first picture arrives. The page used to hand that picture to its `<video>` too early and the browser dropped it: a screen on which nothing changed stayed black until the first sharpening pass, and for good with `--paintover-burst=0`. The same happened after a reconnect and after a codec switch. The embeddable client (`mount()`) shares the fix
 - The page sets up audio after its first picture is drawn (after 2 s without one, or at the first click or key press) instead of before it. Opening the audio output could hold up the start of the video worker and the drawing of that picture
 - On X11, the server no longer exits when the screen changes size and returns to the old one within a few milliseconds while it is being captured. It starts the capture again, as after any other size change
+- On a link that loses many packets, a page whose QUIC connection did not come up within 1.5 s kept its video and audio on the WebSocket until it was reloaded, where lost packets hurt most. The page now gives QUIC up to 8 s, with the media on the WebSocket meanwhile, and tries again after a pause that grows from 1 s to 5 minutes, also when a QUIC connection ends. It moves to QUIC with the first picture that arrives there. The server sends a lost part of the handshake again after about 0.3 s, not 1 s, and limits how often a viewer may ask for a media connection
 
 ### Features
 
