@@ -196,6 +196,33 @@ describe('QuicMedia', () => {
 		await until(() => ended === 1);
 	});
 
+	test('datagrams go out in whichever way the browser has, and it says when it has none', async () => {
+		const Fake = fakeTransport(() => Promise.resolve());
+		const q = new QuicMedia(Fake as unknown as typeof WebTransport);
+		expect(q.datagrams()).toBeNull();
+		const got: string[] = [];
+		const sink = () =>
+			new WritableStream<Uint8Array>({
+				write: (b) => void got.push(new TextDecoder().decode(b)),
+			});
+		for (const [way, sends] of [
+			[{ writable: sink() }, true],
+			[{ createWritable: sink }, true],
+			[{}, false],
+			[undefined, false],
+		] as const) {
+			// oxlint-disable-next-line no-await-in-loop
+			await q.open('127.0.0.1', offer(CERT_A), () => {});
+			Object.assign(Fake.made.at(-1)!, { datagrams: way });
+			const send = q.datagrams();
+			expect(send !== null).toBe(sends);
+			send?.('n,2,k,97,1');
+		}
+		await until(() => got.length === 2);
+		expect(got).toEqual(['n,2,k,97,1', 'n,2,k,97,1']);
+		q.close();
+	});
+
 	test('a session is ready before the server has acknowledged the token', async () => {
 		const Fake = fakeTransport(() => Promise.resolve());
 		Fake.prototype.createUnidirectionalStream = async () =>

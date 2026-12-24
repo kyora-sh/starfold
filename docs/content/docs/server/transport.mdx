@@ -13,7 +13,8 @@ Every viewer opens one WebSocket. Its video and audio move to QUIC where that ge
 ## Which transport carries what
 
 - Input, acks, keyframe requests, the clipboard, files and codec negotiation: always the
-  WebSocket.
+  WebSocket. While the media is on QUIC, a copy of keys, pointer input and acks also goes
+  there, and the server takes [whichever comes first](#input-in-datagrams).
 - Video and audio: QUIC when the viewer asks for it and its handshake gets through; a TCP
   connection of their own when the server has `--listen-media-tcp` and the viewer asks for
   that; the WebSocket otherwise, and until the switch.
@@ -31,8 +32,8 @@ has the difference.
 ## Media on QUIC
 
 A viewer can take its video and audio onto QUIC, over UDP, where a lost packet delays only
-the frame it belongs to and not the frames behind it; everything else stays on the WebSocket
-as with TCP. The connection is encrypted with a self-signed certificate that the viewer pins
+the frame it belongs to and not the frames behind it. Everything else stays on the WebSocket
+as with TCP; input and acks go both ways. The connection is encrypted with a self-signed certificate that the viewer pins
 by its SHA-256.
 
 The server listens for QUIC by default, on the UDP port with the TCP listener's address and
@@ -104,15 +105,14 @@ frame arrival latency and frame rate were:
 ## The QUIC protocol
 
 A protocol 2 viewer sends `media,quic` and gets
-`{"t":"media-offer","quic":PORT,"token":"…","cert":"…"}`, with the certificate's SHA-256 as
-64 hex digits. It connects to UDP `PORT` on the same host with ALPN `starfold-media`,
-accepts the server's certificate only if its SHA-256 matches, opens a unidirectional stream,
-sends the token on it and ends the stream, within 5 s. The server reads nothing else from
-the viewer. A browser needs room for three streams and for datagrams from the handshake
-on, so a viewer may open two more streams, which are never read and share the 1 KiB the
-viewer may send in all, and up to 1200 bytes of datagrams are held, never read, then
-dropped. Tokens,
-replacement and the `{"t":"media","on":…}` notices work as on TCP, with `"on":"quic"`.
+`{"t":"media-offer","quic":PORT,"token":"…","cert":"…","input":1}`, with the certificate's
+SHA-256 as 64 hex digits. It connects to UDP `PORT` on the same host with ALPN
+`starfold-media`, accepts the server's certificate only if its SHA-256 matches, opens a
+unidirectional stream, sends the token on it and ends the stream, within 5 s. Besides that
+stream the server reads only datagrams, described below. A browser needs room for three
+streams from the handshake on, so a viewer may open two more, which are never read and share
+the 1 KiB the viewer may send in all. Tokens, replacement and the `{"t":"media","on":…}`
+notices work as on TCP, with `"on":"quic"`.
 
 A browser connects to the same port with ALPN `h3` and opens one WebTransport session with
 an extended CONNECT to `/media`. Before the token the server sends only its HTTP/3 settings
@@ -135,6 +135,29 @@ streams that the viewer has not yet acknowledged, and those of an older epoch: t
 replaces them. The server paces these connections with BBR, which on a lossy link keeps the
 frame rate and lowers frame latency compared with a loss-based controller, and makes no
 difference on a link without loss (`bench/netem.sh`).
+
+### Input in datagrams
+
+`"input":1` in the offer says that the server reads datagrams while the media is on this
+connection. They carry copies of input and acknowledgements that the viewer also sends on its
+WebSocket, one message to a line, in WebTransport after the session's quarter stream id. When
+a packet is lost, the WebSocket holds back every key behind it; a copy doesn't wait. The
+server applies whichever comes first, each message once and in order:
+
+- `n,NUMBER,MESSAGE` is a message with its place in the order, on both paths. Numbers count
+  from 1 on each WebSocket. An empty message only keeps its place: the browser client sends
+  one, on the WebSocket alone, before its first copy and after a clipboard image, so that no
+  copy overtakes what went before without a number. A number that the WebSocket leaves out is
+  not waited for.
+- `mv,NUMBER,COUNT,X,Y` moves the pointer, once everything up to `NUMBER` is applied, unless
+  a position with that `COUNT` or a later one already was. As `n,NUMBER,mv,…` before other
+  input it makes sure that a click or a scroll step lands there.
+- The acknowledgements of protocol 2 have no number. Anything else without one is ignored.
+
+The browser client sends a copy up to four times within 70 ms, and never the clipboard's text.
+Positions and acknowledgements, of which only the newest counts, go on the WebSocket at most
+ten times a second while they also go in datagrams. Under `--read-only`, input in datagrams
+is refused as it is on the WebSocket.
 
 The certificate is made at startup and again on the first offer after it is 6 days old,
 valid for 13 days from the start of the day it was made (WebTransport accepts a pinned

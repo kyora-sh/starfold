@@ -3,6 +3,7 @@
 use crate::frame::{self, FrameError};
 use crate::hub::{Client, Hub, Out, Phase, Proto};
 use crate::input::InputEvent;
+use crate::input_order::Inbox;
 use crate::negotiate::ClientMsg;
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{RawQuery, State};
@@ -1476,6 +1477,9 @@ async fn handle_socket(socket: WebSocket, s: AppState) {
     let (closed_tx, mut closed_rx) = oneshot::channel::<()>();
     let framed = s.framed;
     let client = s.hub.add_client(tx);
+    let (datagram, mut datagrams) = mpsc::channel(64);
+    *client.datagrams.lock() = Some(datagram);
+    let mut inbox = Inbox::default();
     log::info!("client {} connected", client.id);
     #[cfg(target_os = "macos")]
     crate::mac::wake_display();
@@ -1581,6 +1585,12 @@ async fn handle_socket(socket: WebSocket, s: AppState) {
                 Some(m) => m,
                 None => break,
             },
+            Some(d) = datagrams.recv() => {
+                if !s.hub.closing() {
+                    handle_datagram(&s, &client, &d, &mut rtts, &mut inbox);
+                }
+                continue;
+            }
         };
         let msg = match msg {
             Ok(m) => m,
@@ -1606,7 +1616,7 @@ async fn handle_socket(socket: WebSocket, s: AppState) {
         if s.hub.closing() && !matches!(msg, Message::Close(_)) {
             continue;
         }
-        if !handle_message(&s, &client, msg, &mut rtts) {
+        if !handle_message(&s, &client, msg, &mut rtts, &mut inbox) {
             break;
         }
     }
@@ -1651,15 +1661,37 @@ fn unframe(m: Message) -> Result<Message, FrameError> {
     }
 }
 
+/// What a viewer sent in a QUIC datagram: copies of messages it also sends on /ws, one to a
+/// line. Besides input, which has its order, only acknowledgements may come twice or late.
+fn handle_datagram(
+    s: &AppState,
+    client: &Arc<Client>,
+    d: &[u8],
+    rtts: &mut std::collections::VecDeque<u32>,
+    inbox: &mut Inbox,
+) {
+    for line in std::str::from_utf8(d).unwrap_or_default().split('\n') {
+        if let Some(now) = inbox.take(line, false) {
+            now.iter().for_each(|m| handle_text(s, client, m, rtts));
+        } else if let Some(m @ ClientMsg::Ack { .. }) = ClientMsg::parse(line) {
+            handle_json(s, client, m);
+        }
+    }
+}
+
 /// One message a viewer sent on /ws; false when it closes the socket.
 fn handle_message(
     s: &AppState,
     client: &Arc<Client>,
     msg: Message,
     rtts: &mut std::collections::VecDeque<u32>,
+    inbox: &mut Inbox,
 ) -> bool {
     match msg {
-        Message::Text(t) => handle_text(s, client, t.as_str(), rtts),
+        Message::Text(t) => match inbox.take(t.as_str(), true) {
+            Some(now) => now.iter().for_each(|m| handle_text(s, client, m, rtts)),
+            None => handle_text(s, client, t.as_str(), rtts),
+        },
         // --read-only decides binary messages in readonly.rs (all of them act).
         Message::Binary(b)
             if s.read_only
@@ -2061,9 +2093,18 @@ mod tests {
         }
     }
 
-    /// Sends every command, a clipboard image and two microphone packets, as /ws messages,
-    /// to a server that has input, a microphone and resizing wired up, and returns (input events, microphone messages, a resize was asked for).
-    fn drive(read_only: bool) -> (usize, usize, bool) {
+    /// How [`drive`]'s messages come: on /ws, plain or numbered, or numbered in datagrams.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Way {
+        Plain,
+        Numbered,
+        Datagram,
+    }
+
+    /// Sends every command and, on /ws, a clipboard image and two microphone packets, to a
+    /// server that has input, a microphone and resizing wired up, and returns (input events,
+    /// microphone messages, a resize was asked for).
+    fn drive(read_only: bool, way: Way) -> (usize, usize, bool) {
         let hub = Hub::new();
         hub.width.store(1280, Ordering::Relaxed);
         hub.height.store(800, Ordering::Relaxed);
@@ -2076,13 +2117,24 @@ mod tests {
         let client = hub.add_client(tx);
         let mut rtts = Default::default();
         let binary = [&[0x11u8, 0x89, b'P'][..], &[0x12, 1, 2], &[0x13, 1, 2]];
-        let messages = ALL.iter().map(|c| Message::Text((*c).into())).chain(
-            binary
-                .iter()
-                .map(|b| Message::Binary(Bytes::copy_from_slice(b))),
-        );
-        for m in messages {
-            assert!(handle_message(&s, &client, m, &mut rtts));
+        let mut inbox = Inbox::default();
+        let mut texts: Vec<String> = ALL.iter().map(|c| c.to_string()).collect();
+        if way != Way::Plain {
+            for (i, t) in texts.iter_mut().enumerate() {
+                *t = format!("n,{},{t}", i + 1);
+            }
+            texts.push("mv,1,1,10,20".into());
+        }
+        if way == Way::Datagram {
+            for t in &texts {
+                handle_datagram(&s, &client, t.as_bytes(), &mut rtts, &mut inbox);
+            }
+        } else {
+            let texts = texts.into_iter().map(|t| Message::Text(t.into()));
+            let binary = binary.map(|b| Message::Binary(Bytes::copy_from_slice(b)));
+            for m in texts.chain(binary) {
+                assert!(handle_message(&s, &client, m, &mut rtts, &mut inbox));
+            }
         }
         let resized = hub.resize_req.lock().is_some();
         (
@@ -2180,20 +2232,54 @@ mod tests {
 
     #[test]
     fn read_only_viewers_cannot_act_on_the_desktop() {
-        let (input, mic, resized) = drive(true);
-        assert_eq!(input, 0, "input events from a read-only viewer");
-        assert_eq!(mic, 0, "microphone messages from a read-only viewer");
-        assert!(!resized, "a read-only viewer resized the desktop");
+        for way in [Way::Plain, Way::Numbered, Way::Datagram] {
+            let (input, mic, resized) = drive(true, way);
+            assert_eq!(input, 0, "{way:?}: input events from a read-only viewer");
+            assert_eq!(mic, 0, "{way:?}: microphone messages from one");
+            assert!(!resized, "{way:?}: a read-only viewer resized the desktop");
+        }
     }
 
     #[test]
     fn other_viewers_still_can() {
         // The same commands do reach the desktop without --read-only, so the test above
         // checks the guard rather than an unwired server.
-        let (input, mic, resized) = drive(false);
+        let (input, mic, resized) = drive(false, Way::Plain);
         assert!(input >= 10, "{input} input events");
         assert_eq!(mic, 3, "the mi command and two binary packets");
         assert!(resized);
+        assert_eq!(drive(false, Way::Numbered), (input + 1, 3, true));
+        assert_eq!(drive(false, Way::Datagram), (input, 1, true), "no binary");
+    }
+
+    #[test]
+    fn a_datagram_brings_acknowledgements_and_nothing_else_without_a_number() {
+        let hub = Hub::new();
+        let (input_tx, input_rx) = std::sync::mpsc::channel();
+        *hub.input.lock() = Some(input_tx);
+        let s = app(&hub, false, None);
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let c = hub.add_client(tx);
+        {
+            let mut r = c.route.lock();
+            (r.proto, r.cohort, r.epoch, r.phase) = (Proto::V2, Some(1), 3, Phase::Ready);
+        }
+        for id in [1, 2] {
+            c.inflight.lock().push_back(crate::hub::Inflight {
+                id,
+                sent: Instant::now(),
+                bytes: 1,
+                held: false,
+            });
+        }
+        let ack = r#"{"t":"ack","epoch":3,"frame":1}"#;
+        let d = format!("k,97,1\n{ack}\nv,1\n{{\"t\":\"slow\"}}");
+        for d in [d.as_bytes(), b"\xff"] {
+            handle_datagram(&s, &c, d, &mut Default::default(), &mut Inbox::default());
+        }
+        assert_eq!(c.inflight.lock().len(), 1);
+        assert_eq!(input_rx.try_iter().count(), 0);
+        assert!(!c.video.load(Ordering::Relaxed) && !c.slow.load(Ordering::Relaxed));
     }
 
     #[test]
@@ -3094,6 +3180,50 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn keys_in_datagrams_overtake_the_websocket_and_count_once_and_in_order() {
+            let (hub, port, tasks) = quic_server().await;
+            let (tx, input) = std::sync::mpsc::channel();
+            *hub.input.lock() = Some(tx);
+            let mut ws = viewer(port).await;
+            let offer = quic_offer(&mut ws).await;
+            assert_eq!(offer["input"], 1);
+            let media = quic_open(&offer, None).await;
+            assert_eq!(text(&mut ws).await["on"], "quic");
+            // the next `n` keys, and what else comes within 100 ms
+            let keys = async |n: usize| {
+                let (mut got, t) = (Vec::new(), Instant::now());
+                while got.len() < n && t.elapsed() < Duration::from_secs(5) {
+                    got.extend(input.try_iter());
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                got.extend(input.try_iter());
+                let key = |e| match e {
+                    InputEvent::Key { keysym, down } => (keysym, down),
+                    _ => panic!("not a key"),
+                };
+                got.into_iter().map(key).collect::<Vec<_>>()
+            };
+            let copy = |s: &'static str| {
+                let d = Bytes::from_static(s.as_bytes());
+                media.conn.send_datagram(d).unwrap();
+            };
+            copy("n,3,k,97,0\nn,2,k,97,1\nk,98,1");
+            assert!(keys(0).await.is_empty(), "number 1 comes first");
+            ws.send(Ws::Text("n,1,".into())).await.unwrap();
+            assert_eq!(keys(2).await, [(97, true), (97, false)]);
+            copy("n,4,k,99,1");
+            assert_eq!(keys(1).await, [(99, true)]);
+            for m in ["n,2,k,97,1", "n,3,k,97,0", "n,4,k,99,1", "n,5,k,99,0"] {
+                ws.send(Ws::Text(m.into())).await.unwrap();
+            }
+            assert_eq!(keys(1).await, [(99, false)]);
+            ws.close(None).await.unwrap();
+            gone(&hub).await;
+            tasks.iter().for_each(|t| t.abort());
+        }
+
+        #[tokio::test]
         async fn a_wrong_or_spent_quic_token_gets_nothing() {
             let (hub, port, tasks) = quic_server().await;
             let mut ws = viewer(port).await;
@@ -3250,8 +3380,19 @@ mod tests {
             tasks.iter().for_each(|t| t.abort());
         }
 
-        /// A UDP relay to `port` on loopback, and the switch that makes it pass on nothing.
-        async fn relay(port: u16) -> (u16, Arc<AtomicBool>, tokio::task::JoinHandle<()>) {
+        /// What a [`relay`] stops passing on.
+        #[derive(Clone, Copy, PartialEq)]
+        enum Cut {
+            ToViewer,
+            FromViewer,
+            Both,
+        }
+
+        /// A UDP relay to `port` on loopback, and the switch that makes it stop.
+        async fn relay(
+            port: u16,
+            what: Cut,
+        ) -> (u16, Arc<AtomicBool>, tokio::task::JoinHandle<()>) {
             let front = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
             let back = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
             back.connect(("127.0.0.1", port)).await.unwrap();
@@ -3265,12 +3406,13 @@ mod tests {
                     tokio::select! {
                         Ok((n, from)) = front.recv_from(&mut b) => {
                             viewer = Some(from);
-                            if !is_cut.load(Ordering::Relaxed) {
+                            if what == Cut::ToViewer || !is_cut.load(Ordering::Relaxed) {
                                 let _ = back.send(&b[..n]).await;
                             }
                         }
                         Ok(n) = back.recv(&mut r) => {
-                            if let (Some(v), false) = (viewer, is_cut.load(Ordering::Relaxed)) {
+                            let goes = what == Cut::FromViewer || !is_cut.load(Ordering::Relaxed);
+                            if let (Some(v), true) = (viewer, goes) {
                                 let _ = front.send_to(&r[..n], v).await;
                             }
                         }
@@ -3282,12 +3424,82 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn typing_does_not_hide_that_nothing_gets_through_to_the_viewer() {
+            let (hub, port, mut tasks) = quic_server().await;
+            let mut ws = viewer(port).await;
+            let c = hub.clients.lock()[0].clone();
+            let mut offer = quic_offer(&mut ws).await;
+            let (at, cut, task) =
+                relay(offer["quic"].as_u64().unwrap() as u16, Cut::ToViewer).await;
+            tasks.push(task);
+            offer["quic"] = at.into();
+            let mut media = quic_open(&offer, None).await;
+            assert_eq!(text(&mut ws).await["on"], "quic");
+            c.send_media(Bytes::from_static(&[0x05, 4]));
+            assert_eq!(media.next().await.unwrap(), Bytes::from_static(&[0x05, 4]));
+            cut.store(true, Ordering::Relaxed);
+            c.send_media(Bytes::from_static(&[0x05, 5]));
+            let t = Instant::now();
+            let moved = loop {
+                assert!(t.elapsed() < Duration::from_secs(8));
+                ws.send(Ws::Text("a,0".into())).await.unwrap();
+                let key = Bytes::from_static(b"n,1,k,97,1");
+                media.conn.send_datagram(key).unwrap();
+                let m = tokio::time::timeout(Duration::from_millis(100), text(&mut ws)).await;
+                if let Ok(m) = m {
+                    break m;
+                }
+            };
+            assert_eq!(moved["on"], "ws");
+            ws.close(None).await.unwrap();
+            gone(&hub).await;
+            tasks.iter().for_each(|t| t.abort());
+        }
+
+        #[tokio::test]
+        async fn a_silent_viewer_is_asked_again_before_its_media_moves() {
+            let (hub, port, mut tasks) = quic_server().await;
+            let mut ws = viewer(port).await;
+            let c = hub.clients.lock()[0].clone();
+            let mut offer = quic_offer(&mut ws).await;
+            let port = offer["quic"].as_u64().unwrap() as u16;
+            let (at, cut, task) = relay(port, Cut::FromViewer).await;
+            tasks.push(task);
+            offer["quic"] = at.into();
+            let mut media = quic_open(&offer, None).await;
+            assert_eq!(text(&mut ws).await["on"], "quic");
+            c.send_media(Bytes::from_static(&[0x05, 4]));
+            assert_eq!(media.next().await.unwrap(), Bytes::from_static(&[0x05, 4]));
+            cut.store(true, Ordering::Relaxed);
+            c.send_media(Bytes::from_static(&[0x05, 5]));
+            let mut asked = 0;
+            let t = Instant::now();
+            let moved = loop {
+                assert!(t.elapsed() < Duration::from_secs(8));
+                ws.send(Ws::Text("a,0".into())).await.unwrap();
+                tokio::select! {
+                    Ok(d) = media.conn.read_datagram() => {
+                        assert!(d.is_empty());
+                        asked += 1;
+                    }
+                    m = text(&mut ws) => break m,
+                    _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+                }
+            };
+            assert_eq!(moved["on"], "ws");
+            assert!(asked > 1, "asked {asked} times");
+            ws.close(None).await.unwrap();
+            gone(&hub).await;
+            tasks.iter().for_each(|t| t.abort());
+        }
+
+        #[tokio::test]
         async fn media_leaves_a_silent_quic_connection_while_the_websocket_answers() {
             let (hub, port, mut tasks) = quic_server().await;
             let mut ws = viewer(port).await;
             let c = hub.clients.lock()[0].clone();
             let mut offer = quic_offer(&mut ws).await;
-            let (at, cut, task) = relay(offer["quic"].as_u64().unwrap() as u16).await;
+            let (at, cut, task) = relay(offer["quic"].as_u64().unwrap() as u16, Cut::Both).await;
             tasks.push(task);
             offer["quic"] = at.into();
             let mut media = quic_open(&offer, None).await;

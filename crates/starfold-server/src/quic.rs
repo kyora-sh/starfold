@@ -23,15 +23,19 @@
 //! gives up on it.
 //!
 //! A protocol 2 viewer sends `media,quic` on its WebSocket and gets
-//! `{"t":"media-offer","quic":<port>,"token":"<64 hex digits>","cert":"<64 hex digits>"}`,
-//! or `{"t":"media-offer"}` from a server without the listener. It connects to that UDP
-//! port with ALPN `starfold-media`, accepts the server's certificate only if its SHA-256
-//! is `cert`, opens one unidirectional stream, sends the token on it and ends the stream,
-//! within 5 s. That stream is all the server reads from the viewer. A browser needs room
-//! for three streams and for datagrams from the handshake on, so a viewer may open two
-//! more streams, never read, within the 1 KiB it may send in all, and up to 1200 bytes of
-//! datagrams are held, never read, and dropped. The token follows the same rules as on TCP
-//! (media.rs), and so do the switch notices on the WebSocket, with `"on":"quic"`.
+//! `{"t":"media-offer","quic":<port>,"token":"<64 hex digits>","cert":"<64 hex digits>",
+//! "input":1}`, or `{"t":"media-offer"}` from a server without the listener. It connects to
+//! that UDP port with ALPN `starfold-media`, accepts the server's certificate only if its
+//! SHA-256 is `cert`, opens one unidirectional stream, sends the token on it and ends the
+//! stream, within 5 s. That stream is all the server reads from the viewer besides datagrams.
+//! A browser needs room for three streams from the handshake on, so a viewer may open two
+//! more, never read, within the 1 KiB it may send in all. The token follows the same rules as
+//! on TCP (media.rs), and so do the switch notices on the WebSocket, with `"on":"quic"`.
+//!
+//! `"input":1` says that the server reads datagrams once the media is on the connection: each
+//! holds copies of input and acknowledgements that the viewer also sends on its WebSocket, one
+//! to a line. A copy overtakes a WebSocket that waits for a lost packet, and input_order.rs
+//! applies each message once and in order. Before that, up to 4 KiB of datagrams are held.
 //!
 //! A browser reaches the same port through WebTransport: ALPN `h3`, its HTTP/3 settings,
 //! then one extended CONNECT with `:protocol` `webtransport` and `:path` `/media`; the
@@ -94,7 +98,8 @@ const PATH: &str = "/media";
 const FIRST_UNI: u32 = 3;
 /// A browser's control stream, its two QPACK streams, and the token's stream.
 const H3_UNI: u32 = 4;
-const DATAGRAM_ROOM: usize = 1200;
+/// The datagrams that wait to be read; past it the oldest are dropped.
+const DATAGRAM_ROOM: usize = 4096;
 /// The round trip assumed before the first is measured: what of the handshake got no answer is
 /// sent again after three of these. quinn's 333 ms make that a second for every loss.
 const FIRST_RTT: Duration = Duration::from_millis(100);
@@ -250,7 +255,7 @@ impl Quic {
             cert.sha256.clone()
         };
         format!(
-            r#"{{"t":"media-offer","quic":{},"token":"{}","cert":"{}"}}"#,
+            r#"{{"t":"media-offer","quic":{},"token":"{}","cert":"{}","input":1}}"#,
             self.port,
             self.tokens.issue(c),
             sha256
@@ -463,7 +468,7 @@ async fn webtransport(
     {
         return Err(refuse(&conn, "not the media session"));
     }
-    let head = wt_head(stream.id().into_inner());
+    let id = stream.id().into_inner();
     let session = by_or_refuse(
         &conn,
         by,
@@ -491,7 +496,7 @@ async fn webtransport(
     let closing = conn.clone();
     let viewer = Arc::downgrade(&c);
     let r = carry(hub, c, offer, Slot::Quic, |rx, stop| {
-        pump(conn, viewer, rx, stop, Some(head))
+        pump(conn, viewer, rx, stop, Some(id))
     })
     .await;
     closing.close(VarInt::from_u32(0), b"");
@@ -564,16 +569,38 @@ impl<B: bytes::Buf, C: h3_datagram::quic_traits::DatagramConnectionExt<B>>
     }
 }
 
+/// QUIC's variable-length integer.
+fn varint(n: u64) -> Vec<u8> {
+    match n {
+        0..=63 => vec![n as u8],
+        64..=16_383 => (n as u16 | 0x4000).to_be_bytes().to_vec(),
+        16_384..=1_073_741_823 => (n as u32 | 0x8000_0000).to_be_bytes().to_vec(),
+        _ => (n | 0xc000_0000_0000_0000).to_be_bytes().to_vec(),
+    }
+}
+
 /// The start of each stream the server opens in WebTransport session `id`.
 fn wt_head(id: u64) -> Bytes {
-    let mut b = vec![0x40, 0x54];
-    match id {
-        0..=63 => b.push(id as u8),
-        64..=16_383 => b.extend_from_slice(&(id as u16 | 0x4000).to_be_bytes()),
-        16_384..=1_073_741_823 => b.extend_from_slice(&(id as u32 | 0x8000_0000).to_be_bytes()),
-        _ => b.extend_from_slice(&(id | 0xc000_0000_0000_0000).to_be_bytes()),
+    Bytes::from([vec![0x40, 0x54], varint(id)].concat())
+}
+
+/// The start of each datagram in WebTransport session `id`.
+fn datagram_head(id: u64) -> Bytes {
+    varint(id / 4).into()
+}
+
+/// Hands what the viewer sends in datagrams, each behind `head`, to the loop that reads its
+/// WebSocket; what finds no room there is dropped.
+async fn listen(conn: quinn::Connection, viewer: Weak<Client>, head: Bytes) {
+    while let Ok(d) = conn.read_datagram().await {
+        let Some(c) = viewer.upgrade() else {
+            return;
+        };
+        let to = c.datagrams.lock().clone();
+        if let Some(to) = to.filter(|_| d.starts_with(&head)) {
+            let _ = to.try_send(d.slice(head.len()..));
+        }
     }
-    Bytes::from(b)
 }
 
 /// A video stream still being sent or retransmitted.
@@ -586,15 +613,18 @@ struct Live {
 /// How long a viewer's WebSocket has answered while its QUIC connection has not.
 #[derive(Default)]
 struct Silence {
-    heard: u64,
+    heard: Duration,
     asked: u64,
     since: Option<Instant>,
 }
 
 impl Silence {
-    /// A look at `now`: the datagrams that came on the connection so far, the frames sent on
-    /// it that want an answer, and how long the WebSocket has brought nothing.
-    fn look(&mut self, heard: u64, asked: u64, ws: Duration, now: Instant) -> Duration {
+    /// A look at `now`: the connection's smoothed round trip, the frames sent on it that want an
+    /// answer, and how long the WebSocket has brought nothing. The round trip changes, but for a
+    /// rare coincidence, when a packet is acknowledged for the first time. That something comes
+    /// is no answer: a viewer's input does even if nothing gets through to it, and repeats its
+    /// last acknowledgement.
+    fn look(&mut self, heard: Duration, asked: u64, ws: Duration, now: Instant) -> Duration {
         if heard != self.heard {
             (self.heard, self.asked) = (heard, asked);
         }
@@ -607,17 +637,19 @@ impl Silence {
 }
 
 /// Sends what the viewer's link queues until the link is dropped, the peer closes or the
-/// connection no longer answers ([`Silence`]). In a WebTransport session, `wt` is the start
-/// of each stream, and video streams end with their stripe's count.
+/// connection no longer answers ([`Silence`]). In WebTransport session `wt`, video streams end
+/// with their stripe's count.
 async fn pump(
     conn: quinn::Connection,
     viewer: Weak<Client>,
     mut rx: mpsc::UnboundedReceiver<Bytes>,
     mut stop: oneshot::Receiver<()>,
-    wt: Option<Bytes>,
+    wt: Option<u64>,
 ) -> io::Result<()> {
-    let head = wt.clone().unwrap_or_default();
+    let head = wt.map(wt_head).unwrap_or_default();
     let mut counts = wt.map(|_| [0u32; 256]);
+    let ask = wt.map(datagram_head).unwrap_or_default();
+    let listener = tokio::spawn(listen(conn.clone(), viewer.clone(), ask.clone()));
     let mut audio: Option<mpsc::UnboundedSender<Bytes>> = None;
     let mut live: Vec<Live> = Vec::new();
     let (open, opening) = mpsc::unbounded_channel();
@@ -638,7 +670,7 @@ async fn pump(
                 let f = &s.frame_tx;
                 let asked = f.stream + f.reset_stream + f.ping + f.immediate_ack;
                 let ws = c.heard_at.lock().elapsed();
-                let quiet = silence.look(s.udp_rx.datagrams, asked, ws, Instant::now());
+                let quiet = silence.look(s.path.rtt, asked, ws, Instant::now());
                 let trips = 3 * s.path.rtt;
                 {
                     // a link is dropped under this lock: the flag is only ours until then
@@ -646,6 +678,10 @@ async fn pump(
                     if !rx.is_closed() {
                         c.quiet.store(quiet > QUIET + trips, Ordering::Relaxed);
                     }
+                }
+                if quiet > QUIET + trips {
+                    // an answer may leave the round trip as it was, so more than one has to be missing
+                    let _ = conn.send_datagram(ask.clone());
                 }
                 if quiet > DEAD + trips {
                     log::info!("client {}: quic no longer answers", c.id);
@@ -693,6 +729,7 @@ async fn pump(
         let _ = open.send(([head.clone(), m, tail], gone));
     }
     opener.abort();
+    listener.abort();
     Ok(())
 }
 
@@ -1512,20 +1549,29 @@ mod tests {
     }
 
     #[test]
+    fn a_session_s_datagrams_start_with_a_quarter_of_its_id() {
+        assert_eq!(datagram_head(0), [0][..]);
+        assert_eq!(datagram_head(4 * 63), [63][..]);
+        assert_eq!(datagram_head(4 * 64), [0x40, 64][..]);
+        assert_eq!(datagram_head(4 * 16_384), [0x80, 0, 0x40, 0][..]);
+    }
+
+    #[test]
     fn a_connection_is_silent_only_with_a_question_open_and_a_websocket_that_answers() {
         let t = Instant::now();
         let at = |ms: u64| t + Duration::from_millis(ms);
         let (lively, dull) = (Duration::from_millis(400), Duration::from_millis(1100));
         let ms = |d: Duration| d.as_millis();
+        let (trip, other) = (Duration::from_nanos(5), Duration::from_nanos(6));
         let mut s = Silence::default();
-        assert_eq!(ms(s.look(5, 9, lively, at(0))), 0, "just heard");
-        assert_eq!(ms(s.look(5, 9, lively, at(9000))), 0, "nothing asked");
-        assert_eq!(ms(s.look(5, 10, lively, at(9100))), 0);
-        assert_eq!(ms(s.look(5, 10, lively, at(9900))), 800);
-        assert_eq!(ms(s.look(5, 11, dull, at(10_000))), 0, "all is silent");
-        assert_eq!(ms(s.look(5, 11, lively, at(12_000))), 0);
-        assert_eq!(ms(s.look(5, 11, lively, at(13_000))), 1000, "still open");
-        assert_eq!(ms(s.look(6, 12, lively, at(13_100))), 0, "heard again");
+        assert_eq!(ms(s.look(trip, 9, lively, at(0))), 0, "just heard");
+        assert_eq!(ms(s.look(trip, 9, lively, at(9000))), 0, "nothing asked");
+        assert_eq!(ms(s.look(trip, 10, lively, at(9100))), 0);
+        assert_eq!(ms(s.look(trip, 10, lively, at(9900))), 800);
+        assert_eq!(ms(s.look(trip, 11, dull, at(10_000))), 0, "all is silent");
+        assert_eq!(ms(s.look(trip, 11, lively, at(12_000))), 0);
+        assert_eq!(ms(s.look(trip, 11, lively, at(13_000))), 1000, "still open");
+        assert_eq!(ms(s.look(other, 12, lively, at(13_100))), 0, "heard again");
     }
 
     /// How long a handshake takes when all the server sends in the 100 ms after its Retry is lost.
