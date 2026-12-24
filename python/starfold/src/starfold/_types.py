@@ -71,7 +71,7 @@ class Screenshot:
             from PIL import Image as PILImage
         except ImportError as e:
             raise ImportError("Screenshot.image() needs Pillow: pip install pillow") from e
-        return PILImage.open(io.BytesIO(self.png))
+        return PILImage.open(io.BytesIO(self.png), formats=["PNG"])
 
 
 @dataclass(frozen=True)

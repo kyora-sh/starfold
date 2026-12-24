@@ -79,13 +79,13 @@ jobs:
       - uses: astral-sh/setup-uv@v7
         with:
           version: ${{ env.UV_VERSION }}
-      - run: uv sync --locked
+      - run: uv sync --locked --extra pillow
       - name: Format
         run: uv run --locked ruff format --check
       - name: Lint
         run: uv run --locked ruff check
       - name: Test
-        run: uv run --locked pytest
+        run: uv run --locked --extra pillow pytest
       - name: starfold-server
         working-directory: python/starfold-server
         run: uv sync --locked
