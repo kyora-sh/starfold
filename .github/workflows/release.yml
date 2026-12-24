@@ -38,6 +38,7 @@ on:
       - .github/workflows/release.yml
       - .github/pins.env
       - .github/release/**
+      - .github/actions/**
       - third_party/x264/**
       - packages/web/embed/pack.sh
       - packages/starfold/**
@@ -145,7 +146,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           ref: ${{ needs.version.outputs.commit }}
-          submodules: true
+      - uses: ./.github/actions/libaom
       - run: cat .github/pins.env >> "$GITHUB_ENV"
       - name: Archive name
         run: |
@@ -255,7 +256,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           ref: ${{ needs.version.outputs.commit }}
-          submodules: true
+      - uses: ./.github/actions/libaom
       - run: cat .github/pins.env >> "$GITHUB_ENV"
       - name: Archive name
         run: |
@@ -365,7 +366,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           ref: ${{ needs.version.outputs.commit }}
-          submodules: true
+      - uses: ./.github/actions/libaom
       - run: cat .github/pins.env >> "$GITHUB_ENV"
       - name: Archive name
         run: |
@@ -493,7 +494,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           ref: ${{ needs.version.outputs.commit }}
-          submodules: true
+      - uses: ./.github/actions/libaom
       - run: cat .github/pins.env >> "$GITHUB_ENV"
       - name: Archive name
         run: |
@@ -859,16 +860,13 @@ jobs:
           name: starfold-python-${{ env.VERSION }}
           path: python
       # The guard both SDKs run the server under, on this system's /bin/sh (dash on Linux, bash
-      # 3.2 in sh mode on macOS) with stand-in servers; Windows runs the server without one.
+      # 3.2 in sh mode on macOS) with stand-in servers; Windows runs the server without one. The
+      # whole tree: a sparse checkout would get the files in a second fetch, which the action
+      # doesn't retry.
       - uses: actions/checkout@v7
         with:
           ref: ${{ needs.version.outputs.commit }}
           path: src
-          sparse-checkout: |
-            .github/pins.env
-            .github/release/guard-test.sh
-            python/starfold-server/src/starfold_server/_native.py
-          sparse-checkout-cone-mode: false
       - run: cat src/.github/pins.env >> "$GITHUB_ENV"
       - uses: actions/setup-node@v7
         with:
@@ -1033,7 +1031,9 @@ jobs:
       - uses: actions/checkout@v7
         with:
           ref: ${{ needs.version.outputs.commit }}
-          submodules: true
+      - uses: ./.github/actions/libaom
+        with:
+          cache: 'false'
       - run: cat .github/pins.env >> "$GITHUB_ENV"
       - uses: dtolnay/rust-toolchain@master
         with:
@@ -1092,7 +1092,9 @@ jobs:
           ref: ${{ needs.version.outputs.commit }}
           # History and tags, to find the previous release's tag.
           fetch-depth: 0
-          submodules: true
+      - uses: ./.github/actions/libaom
+        with:
+          cache: 'false'
       - run: cat .github/pins.env >> "$GITHUB_ENV"
       - uses: dtolnay/rust-toolchain@master
         with:
@@ -1181,13 +1183,15 @@ jobs:
       - uses: actions/checkout@v7
         with:
           ref: ${{ needs.version.outputs.commit }}
-          submodules: true
+      - uses: ./.github/actions/libaom
+        with:
+          cache: 'false'
       - run: cat .github/pins.env >> "$GITHUB_ENV"
       - name: Native libraries
         run: |
           aptq() { local limit=$1; shift; sudo timeout -k 10 "$limit" env DEBIAN_FRONTEND=noninteractive apt-get -q -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 "$@"; }
-          aptq 180 update
-          aptq 720 install -y libclang-dev libyuv-dev libopus-dev libpulse-dev libxcb1-dev cmake nasm perl esbuild
+          deps() { aptq 180 update && aptq 720 install -y libclang-dev libyuv-dev libopus-dev libpulse-dev libxcb1-dev cmake nasm perl esbuild; }
+          deps || { echo "::warning::package install failed or stalled; repairing and retrying once"; sudo timeout -k 10 180 env DEBIAN_FRONTEND=noninteractive dpkg --configure -a || true; deps; }
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
@@ -1220,7 +1224,9 @@ jobs:
       - uses: actions/checkout@v7
         with:
           ref: ${{ needs.version.outputs.commit }}
-          submodules: true
+      - uses: ./.github/actions/libaom
+        with:
+          cache: 'false'
       - run: cat .github/pins.env >> "$GITHUB_ENV"
       - uses: actions/download-artifact@v8
         with:

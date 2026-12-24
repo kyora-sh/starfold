@@ -1,0 +1,19 @@
+name: libaom source
+description: Checks out the libaom submodule at the commit the repository pins
+inputs:
+  cache:
+    description: Keep the source in the workflow cache; 'false' in the jobs that release or publish, which restore no cache
+    default: 'true'
+runs:
+  using: composite
+  steps:
+    - id: pin
+      shell: bash
+      run: echo "commit=$(git rev-parse HEAD:crates/starfold-aom-sys/aom)" >> "$GITHUB_OUTPUT"
+    - uses: actions/cache@v6
+      if: inputs.cache == 'true'
+      with:
+        path: ~/libaom-cache
+        key: libaom-${{ steps.pin.outputs.commit }}
+    - shell: bash
+      run: .github/release/libaom-source.sh ${{ inputs.cache == 'true' && '~/libaom-cache/libaom.pack' || '' }}

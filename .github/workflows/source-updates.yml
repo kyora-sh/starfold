@@ -54,6 +54,14 @@ jobs:
           bun audit --audit-level=high || status=1
           (cd docs && bun audit --audit-level=high) || status=1
           exit "$status"
+      # .github/release/libaom-source.sh with upstream out of reach.
+      - name: libaom's mirror has the pinned commit
+        if: ${{ !cancelled() && matrix.source == 'audit' }}
+        env:
+          GIT_CONFIG_COUNT: 1
+          GIT_CONFIG_KEY_0: url.https://upstream.invalid/.insteadOf
+          GIT_CONFIG_VALUE_0: https://aomedia.googlesource.com/
+        run: .github/release/libaom-source.sh
       - name: Prepare update
         if: matrix.source != 'audit'
         env:
