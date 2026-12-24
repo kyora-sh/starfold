@@ -159,6 +159,25 @@ Positions and acknowledgements, of which only the newest counts, go on the WebSo
 ten times a second while they also go in datagrams. Under `--read-only`, input in datagrams
 is refused as it is on the WebSocket.
 
+### Small pictures in datagrams
+
+A picture on a stream that gets lost comes late by the time the server takes to notice and send
+it again, about 0.1 s on a link with a 40 ms round trip. The pictures of typing or scrolling
+text are small enough to send twice. So while a browser's connection keeps losing packets, a
+video message that fits in one datagram and has no acknowledgement after 10 ms goes in a
+datagram too: the session's quarter stream id, then what its stream carries after the stream
+header, with the count at the end. The browser client takes whichever comes first and knows the
+other by its count. On a round trip of more than 10 ms that means every such message goes
+twice, not only the lost ones.
+
+The server looks at the connection's count of lost packets every 100 ms. It starts with the
+second look within 30 s that finds new losses, however many, and stops 30 s after the last such
+look. Losses of the copies count too. A native viewer, which has no count at the end of its
+streams, gets no copies.
+
+An empty datagram, to any viewer, only asks for an acknowledgement: the server sends some before
+it gives up on a connection that seems silent.
+
 The certificate is made at startup and again on the first offer after it is 6 days old,
 valid for 13 days from the start of the day it was made (WebTransport accepts a pinned
 certificate for at most 14). Open connections keep theirs; a viewer offered the old

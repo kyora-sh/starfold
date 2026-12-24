@@ -37,6 +37,10 @@
 //! to a line. A copy overtakes a WebSocket that waits for a lost packet, and input_order.rs
 //! applies each message once and in order. Before that, up to 4 KiB of datagrams are held.
 //!
+//! A browser also gets datagrams: on a connection that keeps losing packets, a copy of each
+//! video message that fits in one, with its stripe's count, so that a lost picture is not late
+//! by the time it takes to notice and send it again. An empty one asks for a sign of life.
+//!
 //! A browser reaches the same port through WebTransport: ALPN `h3`, its HTTP/3 settings,
 //! then one extended CONNECT with `:protocol` `webtransport` and `:path` `/media`; the
 //! server answers 200, and the browser's first unidirectional stream of that session
@@ -109,6 +113,11 @@ const FIRST_RTT: Duration = Duration::from_millis(100);
 const LOOK_EVERY: Duration = Duration::from_millis(100);
 const QUIET: Duration = Duration::from_millis(250);
 const DEAD: Duration = Duration::from_secs(2);
+/// A picture that fits in a datagram goes in one too if it has no answer after `COPY_AFTER`, so
+/// on a longer round trip always, while the connection keeps losing packets: each time within
+/// `LOSSY` of the last ([`Losses`]).
+const COPY_AFTER: Duration = Duration::from_millis(10);
+const LOSSY: Duration = Duration::from_secs(30);
 /// A WebSocket that brought nothing for this long, two of its pings, does not answer.
 const WS_QUIET: Duration = Duration::from_secs(1);
 const AUDIO: u8 = 0x02;
@@ -636,6 +645,34 @@ impl Silence {
     }
 }
 
+/// Whether a connection keeps losing packets: whether looks found new losses twice within
+/// [`LOSSY`], however many each time. One such look alone says little about the link: where the
+/// network device can't split a batch of packets, the first batch a server sends is lost.
+#[derive(Default)]
+struct Losses {
+    lost: u64,
+    last: Option<Instant>,
+    again: bool,
+}
+
+impl Losses {
+    /// A look at `now`: the packets the connection lost so far.
+    fn look(&mut self, lost: u64, now: Instant) {
+        if lost > self.lost {
+            self.again = self.recent(now);
+            (self.lost, self.last) = (lost, Some(now));
+        }
+    }
+
+    fn recent(&self, now: Instant) -> bool {
+        self.last.is_some_and(|t| now - t < LOSSY)
+    }
+
+    fn go_on(&self, now: Instant) -> bool {
+        self.again && self.recent(now)
+    }
+}
+
 /// Sends what the viewer's link queues until the link is dropped, the peer closes or the
 /// connection no longer answers ([`Silence`]). In WebTransport session `wt`, video streams end
 /// with their stripe's count.
@@ -655,6 +692,7 @@ async fn pump(
     let (open, opening) = mpsc::unbounded_channel();
     let opener = tokio::spawn(open_in_order(conn.clone(), opening));
     let mut silence = Silence::default();
+    let mut losses = Losses::default();
     let mut look = tokio::time::interval(LOOK_EVERY);
     look.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
@@ -672,6 +710,7 @@ async fn pump(
                 let ws = c.heard_at.lock().elapsed();
                 let quiet = silence.look(s.path.rtt, asked, ws, Instant::now());
                 let trips = 3 * s.path.rtt;
+                losses.look(s.path.lost_packets, Instant::now());
                 {
                     // a link is dropped under this lock: the flag is only ours until then
                     let _slot = c.media.lock();
@@ -726,7 +765,12 @@ async fn pump(
                 reset,
             });
         }
-        let _ = open.send(([head.clone(), m, tail], gone));
+        let size = ask.len() + m.len() + tail.len();
+        let copy = (!tail.is_empty()
+            && losses.go_on(Instant::now())
+            && conn.max_datagram_size().is_some_and(|max| size <= max))
+        .then(|| Bytes::from([&ask[..], &m, &tail].concat()));
+        let _ = open.send(([head.clone(), m, tail], copy, gone));
     }
     opener.abort();
     listener.abort();
@@ -738,9 +782,9 @@ async fn pump(
 /// stream credit.
 async fn open_in_order(
     conn: quinn::Connection,
-    mut opening: mpsc::UnboundedReceiver<([Bytes; 3], oneshot::Receiver<()>)>,
+    mut opening: mpsc::UnboundedReceiver<([Bytes; 3], Option<Bytes>, oneshot::Receiver<()>)>,
 ) {
-    while let Some((m, gone)) = opening.recv().await {
+    while let Some((m, copy, gone)) = opening.recv().await {
         let mut gone = Some(gone);
         let s = tokio::select! {
             biased;
@@ -750,7 +794,7 @@ async fn open_in_order(
         let Ok(s) = s else {
             return;
         };
-        tokio::spawn(send(s, m, gone));
+        tokio::spawn(send(conn.clone(), s, m, copy, gone));
     }
 }
 
@@ -765,10 +809,13 @@ async fn fired(gone: &mut Option<oneshot::Receiver<()>>) {
     std::future::pending::<()>().await
 }
 
-/// One message on its own stream, reset if `gone` fires before the viewer has it all.
+/// One message on its own stream, reset if `gone` fires before the viewer has it all, and
+/// `copy` in a datagram if that takes longer than [`COPY_AFTER`].
 async fn send(
+    conn: quinn::Connection,
     mut s: quinn::SendStream,
     mut m: [Bytes; 3],
+    mut copy: Option<Bytes>,
     mut gone: Option<oneshot::Receiver<()>>,
 ) {
     let reset = fired(&mut gone);
@@ -782,12 +829,20 @@ async fn send(
         let _ = s.reset(VarInt::from_u32(0));
         return;
     }
-    tokio::select! {
-        biased;
-        _ = &mut reset => {
-            let _ = s.reset(VarInt::from_u32(0));
+    let late = tokio::time::sleep(COPY_AFTER);
+    tokio::pin!(late);
+    loop {
+        tokio::select! {
+            biased;
+            _ = &mut reset => {
+                let _ = s.reset(VarInt::from_u32(0));
+                return;
+            }
+            _ = s.stopped() => return,
+            _ = &mut late, if copy.is_some() => {
+                let _ = copy.take().map(|c| conn.send_datagram(c));
+            }
         }
-        _ = s.stopped() => {}
     }
 }
 
@@ -821,6 +876,7 @@ pub mod receiver {
     use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
     use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
     use rustls::{DigitallySignedStruct, SignatureScheme};
+    use std::sync::atomic::AtomicBool;
 
     #[derive(Debug)]
     struct Pinned(String, Arc<rustls::crypto::CryptoProvider>);
@@ -1050,6 +1106,49 @@ pub mod receiver {
         pub async fn more_within(&mut self, d: Duration) -> bool {
             tokio::time::timeout(d, self.rx.recv()).await.is_ok()
         }
+    }
+
+    /// What a [`relay`] stops passing on.
+    #[derive(Clone, Copy, PartialEq)]
+    pub enum Cut {
+        ToViewer,
+        FromViewer,
+        Both,
+    }
+
+    /// A UDP relay to `port` on loopback, and the switch that makes it stop.
+    pub async fn relay(
+        port: u16,
+        what: Cut,
+    ) -> (u16, Arc<AtomicBool>, tokio::task::JoinHandle<()>) {
+        let front = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let back = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        back.connect(("127.0.0.1", port)).await.unwrap();
+        let at = front.local_addr().unwrap().port();
+        let cut = Arc::new(AtomicBool::new(false));
+        let is_cut = cut.clone();
+        let task = tokio::spawn(async move {
+            let (mut b, mut r) = (vec![0; 2048], vec![0; 2048]);
+            let mut viewer = None;
+            loop {
+                tokio::select! {
+                    Ok((n, from)) = front.recv_from(&mut b) => {
+                        viewer = Some(from);
+                        if what == Cut::ToViewer || !is_cut.load(Ordering::Relaxed) {
+                            let _ = back.send(&b[..n]).await;
+                        }
+                    }
+                    Ok(n) = back.recv(&mut r) => {
+                        let goes = what == Cut::FromViewer || !is_cut.load(Ordering::Relaxed);
+                        if let (Some(v), true) = (viewer, goes) {
+                            let _ = front.send_to(&r[..n], v).await;
+                        }
+                    }
+                    else => break,
+                }
+            }
+        });
+        (at, cut, task)
     }
 }
 
@@ -1549,6 +1648,26 @@ mod tests {
     }
 
     #[test]
+    fn a_connection_keeps_losing_packets_from_the_second_loss_until_30_s_after_the_last() {
+        let t = Instant::now();
+        let at = |s: u64| t + Duration::from_secs(s);
+        let mut l = Losses::default();
+        let mut look = |lost, s| {
+            l.look(lost, at(s));
+            l.go_on(at(s))
+        };
+        assert!(!look(0, 0));
+        assert!(!look(6, 1), "the start");
+        assert!(!look(7, 31), "the second 30 s after the first");
+        assert!(!look(7, 32));
+        assert!(look(8, 60), "29 s after it");
+        assert!(look(8, 89), "29 s after the last");
+        assert!(!look(8, 90), "30 s after the last");
+        assert!(!look(9, 91), "one alone");
+        assert!(look(10, 92));
+    }
+
+    #[test]
     fn a_session_s_datagrams_start_with_a_quarter_of_its_id() {
         assert_eq!(datagram_head(0), [0][..]);
         assert_eq!(datagram_head(4 * 63), [63][..]);
@@ -1941,6 +2060,58 @@ mod tests {
         want.sort();
         assert_eq!(got, want);
         serving.abort();
+    }
+
+    #[tokio::test]
+    async fn on_a_link_that_keeps_losing_packets_the_copy_of_a_lost_picture_comes_first() {
+        let hub = Hub::new();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let c = hub.add_client(tx);
+        let q = Quic::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let serving = tokio::spawn(serve(q.clone(), hub.clone()));
+        let offer: serde_json::Value = serde_json::from_str(&q.offer(&c)).unwrap();
+        let (at, cut, relaying) = receiver::relay(q.port, receiver::Cut::ToViewer).await;
+        let mut b = browser::connect(
+            at,
+            offer["cert"].as_str().unwrap(),
+            browser::MEDIA,
+            offer["token"].as_str().unwrap().as_bytes(),
+        )
+        .await
+        .unwrap();
+        on_quic(&c).await;
+        let conn = b.conn.clone();
+        for n in 0..5 {
+            c.send_media(video(0, n, (n == 0) as u8, 10));
+            assert_eq!(b.next().await.len(), HDR_V2 + 14);
+            let copy = tokio::time::timeout(Duration::from_millis(60), conn.read_datagram());
+            assert!(copy.await.is_err(), "a copy before anything was lost");
+        }
+        let mut copied = false;
+        for n in 5..100 {
+            cut.store(true, Ordering::Relaxed);
+            c.send_media(video(0, n, 0, 10));
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            cut.store(false, Ordering::Relaxed);
+            let m = counted(video(0, n, 0, 10), n);
+            let copy = [&[0], &m[..]].concat();
+            while !copied {
+                tokio::select! {
+                    d = conn.read_datagram() => copied = d.unwrap() == copy,
+                    s = b.next() => {
+                        assert_eq!(s, m);
+                        break;
+                    }
+                }
+            }
+            if copied {
+                assert_eq!(b.next().await, m, "its stream still ends");
+                break;
+            }
+        }
+        assert!(copied, "no copy came before the lost picture did");
+        serving.abort();
+        relaying.abort();
     }
 
     #[tokio::test]

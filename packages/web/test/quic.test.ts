@@ -268,6 +268,35 @@ describe('QuicMedia', () => {
 		expect(got.length).toBe(4);
 	});
 
+	test('a picture that also comes in a datagram counts once, whichever comes first', async () => {
+		const Fake = fakeTransport(() => Promise.resolve());
+		let copy!: (b: Uint8Array) => void;
+		const readable = new ReadableStream<Uint8Array>({
+			start: (c) => {
+				copy = (b) => c.enqueue(b);
+			},
+		});
+		Object.assign(Fake.prototype, { datagrams: { readable } });
+		const got: number[] = [];
+		const q = new QuicMedia(Fake as unknown as typeof WebTransport);
+		await q.open('127.0.0.1', offer(CERT_A), (m) => got.push(frameOf(m)));
+		const wt = Fake.made[0];
+		copy(stream(0, 1, true, 0));
+		await until(() => got.length === 1);
+		copy(new Uint8Array(0));
+		copy(stream(0, 3, false, 2));
+		wt.push(chunks([...stream(0, 1, true, 0)]));
+		wt.push(chunks([...stream(0, 2, false, 1)]));
+		await until(() => got.length === 3);
+		copy(stream(0, 2, false, 1));
+		wt.push(chunks([...stream(0, 3, false, 2)]));
+		wt.push(chunks([...stream(0, 4, false, 3)]));
+		await until(() => got.length === 4);
+		await settle();
+		expect(got).toEqual([1, 2, 3, 4]);
+		q.close();
+	});
+
 	test('with UDP blocked it gives up after the wait and closes the session', async () => {
 		const Fake = fakeTransport(() => new Promise<void>(() => {}));
 		const t0 = performance.now();

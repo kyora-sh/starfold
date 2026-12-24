@@ -2873,7 +2873,6 @@ mod tests {
         use super::*;
         use futures_util::SinkExt;
         use std::future::IntoFuture;
-        use std::sync::atomic::AtomicBool;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpStream;
         use tokio_tungstenite::tungstenite::Message as Ws;
@@ -3095,6 +3094,8 @@ mod tests {
             gone(&hub).await;
             server.abort();
         }
+
+        use crate::quic::receiver::{relay, Cut};
 
         /// A server with --listen-quic on loopback: its hub and its port.
         async fn quic_server() -> (Arc<Hub>, u16, Vec<tokio::task::JoinHandle<()>>) {
@@ -3378,49 +3379,6 @@ mod tests {
             ws.close(None).await.unwrap();
             gone(&hub).await;
             tasks.iter().for_each(|t| t.abort());
-        }
-
-        /// What a [`relay`] stops passing on.
-        #[derive(Clone, Copy, PartialEq)]
-        enum Cut {
-            ToViewer,
-            FromViewer,
-            Both,
-        }
-
-        /// A UDP relay to `port` on loopback, and the switch that makes it stop.
-        async fn relay(
-            port: u16,
-            what: Cut,
-        ) -> (u16, Arc<AtomicBool>, tokio::task::JoinHandle<()>) {
-            let front = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-            let back = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-            back.connect(("127.0.0.1", port)).await.unwrap();
-            let at = front.local_addr().unwrap().port();
-            let cut = Arc::new(AtomicBool::new(false));
-            let is_cut = cut.clone();
-            let task = tokio::spawn(async move {
-                let (mut b, mut r) = (vec![0; 2048], vec![0; 2048]);
-                let mut viewer = None;
-                loop {
-                    tokio::select! {
-                        Ok((n, from)) = front.recv_from(&mut b) => {
-                            viewer = Some(from);
-                            if what == Cut::ToViewer || !is_cut.load(Ordering::Relaxed) {
-                                let _ = back.send(&b[..n]).await;
-                            }
-                        }
-                        Ok(n) = back.recv(&mut r) => {
-                            let goes = what == Cut::FromViewer || !is_cut.load(Ordering::Relaxed);
-                            if let (Some(v), true) = (viewer, goes) {
-                                let _ = front.send_to(&r[..n], v).await;
-                            }
-                        }
-                        else => break,
-                    }
-                }
-            });
-            (at, cut, task)
         }
 
         #[tokio::test]
