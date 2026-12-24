@@ -26,6 +26,7 @@
 - A viewer that acknowledged nothing for 4 s could stay without pictures until somebody else needed a keyframe, if a keyframe was sent to it at the very moment the server gave up waiting
 - In Chrome, a new viewer sees the desktop as soon as its first picture arrives. The page used to hand that picture to its `<video>` too early and the browser dropped it: a screen on which nothing changed stayed black until the first sharpening pass, and for good with `--paintover-burst=0`. The same happened after a reconnect and after a codec switch. The embeddable client (`mount()`) shares the fix
 - The page sets up audio after its first picture is drawn (after 2 s without one, or at the first click or key press) instead of before it. Opening the audio output could hold up the start of the video worker and the drawing of that picture
+- On X11, the server no longer exits when the screen changes size and returns to the old one within a few milliseconds while it is being captured. It starts the capture again, as after any other size change
 
 ### Features
 
@@ -53,6 +54,7 @@
 - With libaom AV1, what you type, click or scroll shows on a slow link with less delay, and a page you turn is sharp sooner. While input goes on, and for 2 s after, starfold sharpens the picture only part of the way, and the picture that answers carries only what changed. In live sessions on a 1080p page of text, nine of ten answers arrived within 68 instead of 111 ms at 1 Mbit/s and within 67 instead of 79 ms at 2 Mbit/s, and a turned page reached 50 dB after 1.0 instead of 3.3 s and after 0.7 instead of 3.6 s, with fewer bytes
 - Sharpening passes wait 0.1 s after a key press, a click or a turn of the wheel, so that the program's answer has the link to itself. Input that goes on without a break holds them back for a second at most
 - With starfold's patched x264 at the default preset and with a bitrate cap (the default), text stays sharp while you type without a pause on a slow link. Answers to what you type leave the sharpening of the rest of the screen to small passes between the keys. In live sessions, a minute of typing on a 1080p page of text, the page reached 50 dB after 17 instead of 64 s at 1 Mbit/s and after 16 instead of 63 s at 2 Mbit/s, while 99 of 100 keys showed within 212 ms as before, and within 136 instead of 138 ms
+- On X11, a change that a program draws in pieces, such as a title bar and then the page below it, now reaches the viewer in one picture. Before, the capture often began after the first piece, and the rest followed in a second picture about 15 ms later. In our 1080p recordings on a LAN with two server CPUs (median, until the whole change shows), text takes 11 instead of 23 ms, a window switch 18 instead of 33 ms and dragging a window 9 instead of 24 ms with x264, and 9 instead of 24, 13 instead of 28 and 11 instead of 26 ms with AV1. A window switch in x264 takes 38 % fewer bytes. Its first sign comes 2 to 5 ms later, and with x264 it is coarser until it is sharpened. On a 2 Mbit/s link half of the x264 window switches show within 94 instead of 150 ms, but the slowest take longer than before
 
 ### Changes
 

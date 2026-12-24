@@ -5512,3 +5512,58 @@ fn an_unchanged_display_clears_the_request_for_its_size_without_a_restart() {
     assert_eq!(cap.pumps, 1);
     assert_eq!(hub.resize_req.lock().take(), None);
 }
+
+const fn rows(y0: u32, y1: u32) -> Band {
+    Band { y0, y1 }
+}
+
+/// Runs `take_late` on pieces that arrive one per grab, the last again and again if `endless`;
+/// returns the rows, the map and how often it grabbed.
+fn late(
+    band: Option<Band>,
+    map: Option<Vec<u8>>,
+    until: Instant,
+    pieces: &[(Band, Vec<u8>)],
+    endless: bool,
+) -> (Option<(u32, u32)>, Option<Vec<u8>>, usize) {
+    let (mut band, mut map, mut grabs) = (band, map, 0);
+    let grab = || {
+        let i = if endless { 0 } else { grabs };
+        grabs += 1;
+        Ok(pieces.get(i).map(|(b, m)| (rows(b.y0, b.y1), m.clone())))
+    };
+    take_late(&mut band, &mut map, until, grab).unwrap();
+    (band.map(|b| (b.y0, b.y1)), map, grabs)
+}
+
+fn a_minute() -> Instant {
+    Instant::now() + Duration::from_secs(60)
+}
+
+#[test]
+fn what_is_drawn_during_a_grab_joins_its_picture() {
+    let pieces = [
+        (rows(700, 720), vec![0, 0, 0, 1]),
+        (rows(300, 400), vec![0, 1, 0, 0]),
+    ];
+    let map = Some(vec![1, 0, 0, 0]);
+    let (band, map, grabs) = late(Some(rows(0, 20)), map, a_minute(), &pieces, false);
+    assert_eq!(band, Some((0, 720)));
+    assert_eq!(map, Some(vec![1, 1, 0, 1]));
+    assert_eq!(grabs, 3);
+}
+
+#[test]
+fn a_program_that_never_stops_drawing_cannot_hold_a_capture_back() {
+    let piece = [(rows(0, 16), vec![1])];
+    let grabs = |until| late(Some(rows(0, 16)), Some(vec![1]), until, &piece, true).2;
+    assert_eq!(grabs(a_minute()), LATE_GRABS as usize);
+    assert_eq!(grabs(Instant::now()), 0);
+}
+
+#[test]
+fn a_whole_picture_stays_whole_with_late_damage() {
+    let pieces = [(rows(16, 32), vec![0, 1])];
+    let (band, map, grabs) = late(None, None, a_minute(), &pieces, false);
+    assert_eq!((band, map, grabs), (Some((16, 32)), None, 2));
+}
