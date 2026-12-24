@@ -136,6 +136,11 @@ impl Activity {
         self.map.lock().last.0
     }
 
+    /// When the latest change happened.
+    pub fn changed_at(&self) -> Instant {
+        self.map.lock().last.1
+    }
+
     /// The latest change in `region` (or anywhere) and the latest sequence number,
     /// read together: a `seq` handed out never covers a change the answer didn't see.
     fn latest(&self, region: Option<Rect>) -> (Mark, u64) {
