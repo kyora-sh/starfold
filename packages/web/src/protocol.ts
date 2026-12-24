@@ -105,7 +105,14 @@ export type ServerMessage =
 	| { t: 'clip'; d: string }
 	| { t: 'mic'; on: boolean }
 	/** The answer to `media,quic`; without `quic`, the server has no QUIC listener. */
-	| { t: 'media-offer'; quic?: number; token?: string; cert?: string }
+	| {
+			t: 'media-offer';
+			quic?: number;
+			token?: string;
+			cert?: string;
+			/** The server reads copies of the input in this session's datagrams. */
+			input?: number;
+	  }
 	/** Video and audio come on `on` from here. */
 	| { t: 'media'; on: string }
 	| { t: 'close' };

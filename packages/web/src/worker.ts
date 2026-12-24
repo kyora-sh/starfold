@@ -22,6 +22,7 @@ import type { Dav1d, Dav1dBundle, Picture, StripeDecoder } from './decoders';
 import { WebCodecsDecoder } from './decoders';
 import { FRAMED_SEND_LIMIT, frameBinary, frameText, unframe } from './frame';
 import { NO_COMMON_CODEC, PROTOCOL_ERROR } from './embed/types';
+import { InputPath } from './input';
 import { serveLife } from './life';
 import type { LifeUp } from './life';
 import { Link } from './link';
@@ -166,6 +167,7 @@ const frames = new FrameQueue<Picture>(MAX_PENDING);
 const keyframes = new KeyRequests(() =>
 	send(proto === 2 ? msg.keyframe(epoch) : cmd.keyframe)
 );
+const input = new InputPath(send);
 const times = new Percentiles();
 const st = {
 	frames: 0,
@@ -223,6 +225,7 @@ function makeLink(mode: LinkMode) {
 			ws = sock;
 			conn++;
 			mediaOnWs();
+			input.reset();
 			quicAsked = false;
 			quicPauses = new QuicPauses();
 			rate = new StreamRate();
@@ -372,6 +375,7 @@ function startsOver(m: Uint8Array) {
 /** Media back on the socket: a QUIC session is closed and nothing more from it counts. */
 function mediaOnWs() {
 	clearTimeout(quicTimer);
+	input.close();
 	quic?.close();
 	quic = null;
 	quicNoticed = false;
@@ -416,6 +420,8 @@ function onQuicOffer(o: QuicOffer) {
 		}
 	};
 	void q.open(new URL(url).hostname, o, take).then((ok) => {
+		const copies = ok && quic === q && o.input ? q.datagrams() : null;
+		if (copies) input.open(copies);
 		if (ok || quic !== q) return ok;
 		quicAgain();
 		post({
@@ -595,7 +601,7 @@ function resetDecoder() {
 function restart() {
 	const id = frames.cut();
 	closeDecoders();
-	if (id !== null) send(proto === 2 ? msg.ack(epoch, id) : cmd.ack(id));
+	if (id !== null) input.ack(proto === 2 ? msg.ack(epoch, id) : cmd.ack(id));
 	keyframes.ask();
 }
 
@@ -697,7 +703,7 @@ function present(id: number, parts: Part<Picture>[], t0: number) {
 			post({ t: 'painted' });
 		}
 	}
-	send(proto === 2 ? msg.ack(epoch, id) : cmd.ack(id));
+	input.ack(proto === 2 ? msg.ack(epoch, id) : cmd.ack(id));
 	const ms = performance.now() - t0;
 	st.frames++;
 	st.decodeMs += ms;
@@ -894,14 +900,16 @@ self.addEventListener('message', (e: MessageEvent<ToWorker>) => {
 			link.start();
 			break;
 		case 'send':
-			send(m.d);
+			input.send(m.d);
 			break;
 		case 'resize':
 			if (m.conn === conn && proto !== 0) send(cmd.resize(m.w, m.h));
 			break;
 		case 'sendBin':
-			if (ws && ws.readyState === WebSocket.OPEN && sendable(m.d.byteLength))
+			if (ws && ws.readyState === WebSocket.OPEN && sendable(m.d.byteLength)) {
 				ws.send(framed ? frameBinary(m.d) : m.d);
+				if (new Uint8Array(m.d)[0] === Bin.ClipImageUp) input.mark();
+			}
 			break;
 		case 'video':
 			if (wantVideo !== m.on) {

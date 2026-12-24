@@ -16,6 +16,7 @@ export interface QuicOffer {
 	quic: number;
 	token: string;
 	cert: string;
+	input?: number;
 }
 
 /**
@@ -177,6 +178,26 @@ export class QuicMedia {
 		const ended = () => this.wt === wt && this.ended();
 		wt.closed.then(ended, ended);
 		return true;
+	}
+
+	/**
+	 * What sends a string in a datagram, which may be lost, or null without a way to. Safari
+	 * has only `createWritable`, Chrome before 159 and Firefox before 155 only `writable`.
+	 */
+	datagrams(): ((s: string) => void) | null {
+		const d = this.wt?.datagrams as
+			| {
+					createWritable?: () => WritableStream<Uint8Array>;
+					writable?: WritableStream<Uint8Array>;
+			  }
+			| undefined;
+		try {
+			const w = (d?.createWritable?.() ?? d?.writable)?.getWriter();
+			if (!w) return null;
+			return (s) => void w.write(new TextEncoder().encode(s)).catch(() => {});
+		} catch {
+			return null;
+		}
 	}
 
 	close() {

@@ -135,6 +135,8 @@ pub struct Client {
     /// Its WebSocket answers but its QUIC connection does not (quic.rs): the pace and bitrate
     /// of the others don't follow its acknowledgements.
     pub quiet: AtomicBool,
+    /// Where its QUIC datagrams go: to the loop that reads its WebSocket.
+    pub datagrams: Mutex<Option<mpsc::Sender<Bytes>>>,
 }
 
 /// Send->ack delay tracking: `base` is the (slowly expiring) minimum, the excess over
@@ -660,6 +662,7 @@ impl Hub {
             media_asks: Default::default(),
             heard_at: Mutex::new(Instant::now()),
             quiet: AtomicBool::new(false),
+            datagrams: Mutex::new(None),
         });
         let mut clients = self.clients.lock();
         if self.closing.load(Ordering::Relaxed) {

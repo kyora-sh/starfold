@@ -28,6 +28,7 @@ mod help;
 mod hub;
 #[cfg(target_os = "linux")]
 mod input;
+mod input_order;
 mod login;
 #[cfg(target_os = "macos")]
 mod mac;
