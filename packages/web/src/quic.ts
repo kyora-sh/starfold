@@ -174,7 +174,9 @@ export class QuicMedia {
 			this.close();
 			return false;
 		}
-		void this.streams(wt, message);
+		const order = new StripeOrder((m) => this.wt === wt && message(m));
+		void this.streams(wt, order, message);
+		void this.copies(wt, order);
 		const ended = () => this.wt === wt && this.ended();
 		wt.closed.then(ended, ended);
 		return true;
@@ -208,8 +210,24 @@ export class QuicMedia {
 		} catch {}
 	}
 
-	private async streams(wt: WebTransport, message: (m: Uint8Array) => void) {
-		const order = new StripeOrder((m) => this.wt === wt && message(m));
+	/** Pictures that come in a datagram too: whichever comes first counts. */
+	private async copies(wt: WebTransport, order: StripeOrder) {
+		try {
+			const r = wt.datagrams.readable.getReader();
+			for (;;) {
+				// oxlint-disable-next-line no-await-in-loop
+				const { value, done } = await r.read();
+				if (done || this.wt !== wt) return;
+				order.take(value);
+			}
+		} catch {}
+	}
+
+	private async streams(
+		wt: WebTransport,
+		order: StripeOrder,
+		message: (m: Uint8Array) => void
+	) {
 		const r = wt.incomingUnidirectionalStreams.getReader();
 		try {
 			for (;;) {
