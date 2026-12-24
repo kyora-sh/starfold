@@ -1,6 +1,15 @@
 import { describe, expect, test } from 'bun:test';
 import { Bin, VIDEO_V2_HEADER_BYTES } from '../src/protocol';
-import { canPin, QUIC_WAIT_MS, QuicMedia, StripeOrder } from '../src/quic';
+import {
+	canPin,
+	QUIC_MAX_PAUSE_MS,
+	QUIC_PAUSE_MS,
+	QUIC_STEADY_MS,
+	QUIC_WAIT_MS,
+	QuicMedia,
+	QuicPauses,
+	StripeOrder,
+} from '../src/quic';
 import { until } from './server';
 
 /** A video stream's bytes: a protocol 2 message of `stripe`, then its stripe's count `n`. */
@@ -101,7 +110,8 @@ function fakeTransport(ready: () => Promise<void>) {
 	class Fake {
 		static made: Fake[] = [];
 		ready = ready();
-		closed = new Promise<void>(() => {});
+		end!: () => void;
+		closed = new Promise<void>((r) => (this.end = r));
 		closes = 0;
 		token = '';
 		push!: (s: ReadableStream<Uint8Array>) => void;
@@ -145,7 +155,56 @@ const CERT_A = '0f'.repeat(32);
 const CERT_B = 'e1'.repeat(32);
 const settle = () => new Promise((r) => setTimeout(r, 50));
 
+describe('QuicPauses', () => {
+	test('each pause is twice the one before, up to the longest', () => {
+		const p = new QuicPauses();
+		const got = Array.from({ length: 11 }, () => p.next());
+		expect(got[0]).toBe(QUIC_PAUSE_MS);
+		expect(got[1]).toBe(2 * QUIC_PAUSE_MS);
+		expect(got.slice(-2)).toEqual([QUIC_MAX_PAUSE_MS, QUIC_MAX_PAUSE_MS]);
+	});
+
+	test('a try costs next to nothing where UDP never gets through', () => {
+		const p = new QuicPauses();
+		let tries = 0;
+		for (let t = 0; t < 3_600_000; t += QUIC_WAIT_MS + p.next()) tries++;
+		expect(tries).toBe(19);
+	});
+
+	test('a session that carried media for a while starts them over, a short one does not', () => {
+		const p = new QuicPauses();
+		p.next();
+		expect(p.next(QUIC_STEADY_MS - 1)).toBe(2 * QUIC_PAUSE_MS);
+		expect(p.next(QUIC_STEADY_MS)).toBe(QUIC_PAUSE_MS);
+	});
+});
+
 describe('QuicMedia', () => {
+	test('it says when a session ends, unless it closed it itself', async () => {
+		const Fake = fakeTransport(() => Promise.resolve());
+		let ended = 0;
+		const q = new QuicMedia(Fake as unknown as typeof WebTransport, () => {
+			ended++;
+		});
+		expect(await q.open('127.0.0.1', offer(CERT_A), () => {})).toBe(true);
+		q.close();
+		Fake.made[0].end();
+		await settle();
+		expect(ended).toBe(0);
+		expect(await q.open('127.0.0.1', offer(CERT_A), () => {})).toBe(true);
+		Fake.made[1].end();
+		await until(() => ended === 1);
+	});
+
+	test('a session is ready before the server has acknowledged the token', async () => {
+		const Fake = fakeTransport(() => Promise.resolve());
+		Fake.prototype.createUnidirectionalStream = async () =>
+			new WritableStream({ close: () => new Promise<void>(() => {}) });
+		const q = new QuicMedia(Fake as unknown as typeof WebTransport);
+		expect(await q.open('127.0.0.1', offer(CERT_A), () => {}, 300)).toBe(true);
+		q.close();
+	});
+
 	test('a ready session pins the offered hash, sends the token, and takes video and audio', async () => {
 		const Fake = fakeTransport(() => Promise.resolve());
 		const got: number[][] = [];
@@ -182,18 +241,19 @@ describe('QuicMedia', () => {
 		expect(got.length).toBe(4);
 	});
 
-	test('with UDP blocked it gives up after QUIC_WAIT_MS and closes the session', async () => {
+	test('with UDP blocked it gives up after the wait and closes the session', async () => {
 		const Fake = fakeTransport(() => new Promise<void>(() => {}));
 		const t0 = performance.now();
 		const ok = await new QuicMedia(Fake as unknown as typeof WebTransport).open(
 			'127.0.0.1',
 			offer(CERT_A),
-			() => {}
+			() => {},
+			300
 		);
 		const took = performance.now() - t0;
 		expect(ok).toBe(false);
-		expect(took).toBeGreaterThanOrEqual(QUIC_WAIT_MS - 5);
-		expect(took).toBeLessThan(QUIC_WAIT_MS + 1000);
+		expect(took).toBeGreaterThanOrEqual(295);
+		expect(took).toBeLessThan(1300);
 		expect(Fake.made[0].closes).toBe(1);
 	});
 

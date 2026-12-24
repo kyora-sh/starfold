@@ -63,11 +63,15 @@ protocol 2 and the browser's WebTransport can pin a certificate hash
 26.4 and later ([MDN browser compatibility data](https://github.com/mdn/browser-compat-data/blob/main/api/WebTransport.json)).
 WebTransport exists only in a secure context, so a page on `https://`, `localhost` or
 `127.0.0.1`; a page on plain `http://` from another address, an older browser, or one whose
-WebTransport ignores the hash never tries and stays on the WebSocket. A session that is not
-ready and holding the token within 1.5 s, or any error before that (UDP not routed, a
-certificate that does not match), is closed and the media stays on the WebSocket until the
-page opens a new socket; it never left it meanwhile. The page's stats (`media`) say which
-one it ended on.
+WebTransport ignores the hash never tries and stays on the WebSocket.
+
+While a session connects, the media stays on the WebSocket, so nothing waits for it. One that
+is not ready within 8 s, or fails before that (UDP not routed, a certificate that does not
+match; Chrome gives up after 4 s without an answer, the server when it has no token 5 s after
+the connection's first packet), is closed, and the page tries again on the same WebSocket: after 1 s, then after pauses that double up to 5 minutes. It does the same
+when a session that carried media ends, and starts again at 1 s if that session lasted a
+minute. Where UDP never gets through that makes about 20 tries in the first hour and 12 in
+each one after. The page's stats (`media`) say where its media comes from now.
 
 Before a viewer's token the UDP port sends only what QUIC requires, and to an address that
 has not answered it, never more than it was sent: a Retry to a first Initial, so a forged
@@ -133,8 +137,8 @@ The certificate is made at startup and again on the first offer after it is 6 da
 valid for 13 days from the start of the day it was made (WebTransport accepts a pinned
 certificate for at most 14). Open connections keep theirs; a viewer offered the old
 certificate that connects after the change fails the handshake and stays on the WebSocket
-until it asks again; the browser asks once per socket, so its next socket pins the new
-certificate. `bench/nclient.py --media quic` is a native viewer that uses it.
+until it asks again and gets the new one, which the browser does by itself.
+`bench/nclient.py --media quic` is a native viewer that uses it.
 
 ## Media on its own TCP connection
 
@@ -150,13 +154,18 @@ digits, or `{"t":"media-offer"}` from a server without the listener and on proto
 connects to `PORT` on the same host and sends the 64 bytes of the token within 5 s. A token
 works once, within 10 s, for that viewer, and the connection ends with the viewer's
 WebSocket. A connection with the token of a newer offer replaces the one before it, which
-the server closes; one with the token of an older offer is refused.
+the server closes; one with the token of an older offer is refused. A viewer may ask again on
+the same WebSocket: the server answers 8 requests at once and then one a second, and ignores
+the rest.
 
 On the switch the WebSocket says `{"t":"media","on":"tcp"}`, after whatever media it had
 queued, and audio at once and video from a keyframe arrive on the connection, each message
 as a 4-byte big-endian length followed by the message (without `--framed`'s kind byte). The
 two connections race, so a viewer takes media from the WebSocket until it reads that notice,
-holding what the connection brings meanwhile, and from the connection only after it. When
+holding what the connection brings meanwhile, and from the connection only after it. The
+notice can be late where the WebSocket is slow, so a viewer may instead take the first keyframe
+of its current epoch on the connection as the switch, and drop the media the WebSocket still
+brings until it says the media is back. When
 the connection closes, the WebSocket says `{"t":"media","on":"ws"}` and media resumes on it
 after that, video again from a keyframe; nothing more from the old connection counts. `/stats` names each
 viewer's media connection (`"media": "tcp"`, `"quic"` or `"ws"`).

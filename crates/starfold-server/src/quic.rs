@@ -87,6 +87,9 @@ const FIRST_UNI: u32 = 3;
 /// A browser's control stream, its two QPACK streams, and the token's stream.
 const H3_UNI: u32 = 4;
 const DATAGRAM_ROOM: usize = 1200;
+/// The round trip assumed before the first is measured: what of the handshake got no answer is
+/// sent again after three of these. quinn's 333 ms make that a second for every loss.
+const FIRST_RTT: Duration = Duration::from_millis(100);
 const AUDIO: u8 = 0x02;
 const DAY: u64 = 86_400;
 const VALID_DAYS: u64 = 13;
@@ -165,6 +168,7 @@ fn make(now: SystemTime) -> io::Result<(quinn::ServerConfig, Cert)> {
         .receive_window(VarInt::from_u32(TOKEN_WINDOW))
         .datagram_receive_buffer_size(Some(DATAGRAM_ROOM))
         .keep_alive_interval(Some(Duration::from_secs(5)))
+        .initial_rtt(FIRST_RTT)
         .congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
     config.transport_config(Arc::new(transport));
     Ok((config, Cert { sha256, made: now }))
@@ -1437,6 +1441,68 @@ mod tests {
             .expect("version negotiation");
         assert_eq!(vn[1..5], [0, 0, 0, 0]);
         assert!(vn.len() < 64, "{} bytes", vn.len());
+    }
+
+    /// How long a handshake takes when all the server sends in the 100 ms after its Retry is lost.
+    async fn handshake_with_a_loss() -> Duration {
+        let hub = Hub::new();
+        let q = start(Place::At("127.0.0.1:0".into()), None, &hub)
+            .await
+            .unwrap();
+        let front = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let back = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        back.connect(q.endpoint.local_addr().unwrap())
+            .await
+            .unwrap();
+        let at = front.local_addr().unwrap();
+        let cert = q.cert.lock().sha256.clone();
+        let relay = async {
+            let (mut b, mut r) = (vec![0; 2048], vec![0; 2048]);
+            let (mut viewer, mut lossy) = (at, None);
+            loop {
+                tokio::select! {
+                    n = front.recv_from(&mut b) => {
+                        let (n, from) = n.unwrap();
+                        viewer = from;
+                        back.send(&b[..n]).await.unwrap();
+                    }
+                    n = back.recv(&mut r) => {
+                        let n = n.unwrap();
+                        let retry = r[0] & 0xf0 == 0xf0;
+                        let until = Duration::from_millis(100);
+                        let lost = !retry
+                            && lossy.get_or_insert_with(std::time::Instant::now).elapsed() < until;
+                        if !lost {
+                            front.send_to(&r[..n], viewer).await.unwrap();
+                        }
+                    }
+                }
+            }
+        };
+        let t = std::time::Instant::now();
+        tokio::select! {
+            () = relay => {}
+            c = receiver::dial(at, &cert, ALPN, 1) => drop(c.unwrap()),
+        }
+        let took = t.elapsed();
+        assert!(
+            took > Duration::from_millis(100),
+            "nothing was lost: {took:?}"
+        );
+        took
+    }
+
+    /// A busy machine can only make one slower, so the fastest of a few counts.
+    #[tokio::test]
+    async fn a_lost_handshake_is_sent_again_well_within_a_second() {
+        let mut took = vec![];
+        for _ in 0..5 {
+            took.push(handshake_with_a_loss().await);
+            if took.last() < Some(&Duration::from_millis(900)) {
+                return;
+            }
+        }
+        panic!("{took:?}");
     }
 
     #[tokio::test]

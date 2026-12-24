@@ -3,7 +3,8 @@
 // its self-signed certificate; the session pins that hash, sends the token on its first
 // stream, and from then on takes the streams the server opens. Anything that goes wrong
 // before the token is sent, or a session not ready within QUIC_WAIT_MS, and it is closed:
-// the media never left the WebSocket, so nothing stalls.
+// the media never left the WebSocket, so nothing stalls. The worker asks again after a pause
+// (QuicPauses), also when a session that carried media ends.
 //
 // Each video message comes on a stream of its own that ends with a 4-byte count of the
 // messages of its stripe sent before it; audio comes on one stream that starts with
@@ -17,8 +18,34 @@ export interface QuicOffer {
 	cert: string;
 }
 
-/** How long a session may take to be ready and take the token. */
-export const QUIC_WAIT_MS = 1500;
+/**
+ * How long a session may take to be ready. The media is on the WebSocket meanwhile, and on a
+ * link that loses packets a handshake can take seconds. Chrome gives up by itself after 4 s
+ * without an answer, and the server 5 s after the first packet it took if it has no token yet.
+ */
+export const QUIC_WAIT_MS = 8000;
+
+/** The pause after the first try that failed, and the longest one. */
+export const QUIC_PAUSE_MS = 1000;
+export const QUIC_MAX_PAUSE_MS = 300_000;
+/** A session that carried media this long makes the next pause the first one again. */
+export const QUIC_STEADY_MS = 60_000;
+
+/**
+ * The pauses between tries. Each is twice the one before, so where UDP never gets through a
+ * session tries about 20 times in its first hour and 12 times in each one after.
+ */
+export class QuicPauses {
+	private pause = QUIC_PAUSE_MS;
+
+	/** The pause after a try that failed, or a session that carried media for `carriedMs`. */
+	next(carriedMs = 0): number {
+		if (carriedMs >= QUIC_STEADY_MS) this.pause = QUIC_PAUSE_MS;
+		const p = this.pause;
+		this.pause = Math.min(2 * p, QUIC_MAX_PAUSE_MS);
+		return p;
+	}
+}
 
 type WebTransportClass = typeof WebTransport;
 
@@ -93,7 +120,11 @@ export class StripeOrder {
 export class QuicMedia {
 	private wt: WebTransport | null = null;
 
-	constructor(private readonly WT: WebTransportClass) {}
+	/** `ended` is called when a session that `open` said true to ends, unless `close` ended it. */
+	constructor(
+		private readonly WT: WebTransportClass,
+		private readonly ended: () => void = () => {}
+	) {}
 
 	/**
 	 * Opens the session to `host` and sends the token. False, with the session closed, on any
@@ -126,7 +157,8 @@ export class QuicMedia {
 			await wt.ready;
 			const w = (await wt.createUnidirectionalStream()).getWriter();
 			await w.write(new TextEncoder().encode(o.token));
-			await w.close();
+			// resolves only once the server has acknowledged it, which may be after its first media
+			w.close().catch(() => {});
 			return true;
 		})().catch(() => false);
 		const ok = await Promise.race([sent, late]);
@@ -142,6 +174,8 @@ export class QuicMedia {
 			return false;
 		}
 		void this.streams(wt, message);
+		const ended = () => this.wt === wt && this.ended();
+		wt.closed.then(ended, ended);
 		return true;
 	}
 
