@@ -136,6 +136,7 @@ async function viewing() {
 	const asks = () => got.filter((m) => m === 'media,quic').length;
 	await until(() => asks() === 1, 5000);
 	return {
+		got,
 		acks: () => json().flatMap((m) => (m.t === 'ack' ? m.frame : [])),
 		asks,
 		codec,
@@ -244,6 +245,31 @@ describe('media on QUIC', () => {
 		key(31);
 		await until(() => acks().includes(31), 5000);
 		expect(acks()).toEqual([31]);
+	});
+
+	test('when the browser finds the session gone it asks for the socket, and later for QUIC', async () => {
+		const { acks, asks, got, key, offer, moved } = await showing();
+		offer(QUIC_PORT.dies);
+		await until(() => acks().includes(30), 5000);
+		moved('quic');
+		await until(() => got.includes('media,ws'), 5000);
+		expect(asks()).toBe(1);
+		moved('ws');
+		key(31);
+		await until(() => acks().includes(31), 5000);
+		await until(() => asks() === 2, 5000);
+	});
+
+	test("it asks for the socket too when the session is gone before the server's notice of it", async () => {
+		const { acks, asks, got, key, offer, moved } = await showing();
+		offer(QUIC_PORT.refused);
+		await until(() => got.includes('media,ws'), 5000);
+		moved('quic');
+		moved('ws');
+		key(31);
+		await until(() => acks().includes(31), 5000);
+		await until(() => asks() === 2, 5000);
+		expect(got.filter((m) => m === 'media,ws').length).toBe(1);
 	});
 
 	test('a server without QUIC is asked once', async () => {

@@ -1915,8 +1915,16 @@ const STALL_MS: u128 = 4000;
 /// packages/web/src/pace.ts); this leaves room for the ones being encoded meanwhile.
 const MAX_EARLY: usize = 12;
 
+/// The viewers of an encoder that its pace and bitrate follow: not one whose QUIC went
+/// quiet, as long as another answers.
+fn followed(clients: &[Arc<Client>]) -> impl Iterator<Item = &Arc<Client>> {
+    let quiet = |c: &Arc<Client>| c.quiet.load(Ordering::Relaxed);
+    let nobody = clients.iter().all(quiet);
+    clients.iter().filter(move |c| nobody || !quiet(c))
+}
+
 fn flow_ok(clients: &[Arc<Client>], interval_ms: f64) -> bool {
-    for c in clients {
+    for c in followed(clients) {
         let (n, age) = c.backlog();
         if n == 0 {
             crate::trace::gate(c, false, "", n, age);
@@ -2003,7 +2011,7 @@ impl RateCtl {
         let mut clear = true;
         let mut rate = f64::MAX;
         let mut delivered = 0f64;
-        for c in clients {
+        for c in followed(clients) {
             if !c.started.load(Ordering::Relaxed) || c.sets_up() {
                 continue;
             }
@@ -3502,6 +3510,11 @@ fn encode_loop(
     }
 }
 
+/// A viewer with more frames than this unacknowledged is dropped. One whose QUIC went quiet
+/// does not hold the pace back ([`followed`]), so its oldest frames make room at half of it,
+/// until it answers again or its media moves.
+const HOPELESS: usize = 600;
+
 /// Sends one encoded frame to cohort `cohort`'s viewers that get frames: protocol 1
 /// clients as is, protocol 2 clients in the epoch they confirmed, or were told of when they
 /// get early pictures. A viewer that has started over sees nothing until a frame that is a
@@ -3534,7 +3547,10 @@ fn deliver(hub: &Hub, cohort: u64, frame_id: u32, all_key: bool, bytes: usize, m
         }
         {
             let mut q = c.inflight.lock();
-            if q.len() > 600 {
+            if c.quiet.load(Ordering::Relaxed) && q.len() >= HOPELESS / 2 {
+                q.pop_front();
+            }
+            if q.len() > HOPELESS {
                 log::warn!("client {} hopelessly behind; dropping", c.id);
                 drop(q);
                 c.send(Out::Text("{\"t\":\"close\"}".into()));

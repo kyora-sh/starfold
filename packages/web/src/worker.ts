@@ -388,9 +388,15 @@ function quicAgain(carriedMs = 0) {
 	);
 }
 
+/**
+ * Tries the session `o` offers. The server is told when it ends, also before it brought
+ * anything: the server may have moved the media already, with its notice still on the way.
+ */
 function onQuicOffer(o: QuicOffer) {
 	const q = new QuicMedia(WebTransport, () => {
-		if (quic === q && mediaOn === 'ws') quicAgain();
+		if (quic !== q) return;
+		send(cmd.media('ws'));
+		if (mediaOn === 'ws') quicAgain();
 	});
 	quic = q;
 	const c = conn;

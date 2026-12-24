@@ -128,7 +128,7 @@ export const cmd = {
 	keyframe: 'kf',
 	pong: (sent: number) => `po,${sent}`,
 	/** Ask for video and audio on a connection of their own. */
-	media: (on: 'quic') => `media,${on}`,
+	media: (on: 'quic' | 'ws') => `media,${on}`,
 } as const;
 
 /** Protocol 2 messages to the server (JSON; acks and keyframe requests carry the epoch). */

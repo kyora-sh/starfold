@@ -130,6 +130,11 @@ pub struct Client {
     /// Counts its media offers, so only a connection with the latest one attaches.
     pub media_offer: AtomicU64,
     pub media_asks: crate::media::Asks,
+    /// When its WebSocket last brought anything. The page answers a ping twice a second.
+    pub heard_at: Mutex<Instant>,
+    /// Its WebSocket answers but its QUIC connection does not (quic.rs): the pace and bitrate
+    /// of the others don't follow its acknowledgements.
+    pub quiet: AtomicBool,
 }
 
 /// Send->ack delay tracking: `base` is the (slowly expiring) minimum, the excess over
@@ -653,6 +658,8 @@ impl Hub {
             media: Mutex::new(Default::default()),
             media_offer: AtomicU64::new(0),
             media_asks: Default::default(),
+            heard_at: Mutex::new(Instant::now()),
+            quiet: AtomicBool::new(false),
         });
         let mut clients = self.clients.lock();
         if self.closing.load(Ordering::Relaxed) {
