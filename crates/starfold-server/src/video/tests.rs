@@ -2761,7 +2761,10 @@ fn a_viewer_joining_an_empty_cohort_gets_a_burst() {
     let views = p.eng.views();
     p.eng.update_rates(&views);
     assert_eq!(p.left(Codec::H264), 3);
-    assert!(p.cohort(Codec::H264).refine.refiner.any_pending());
+    let r = &p.cohort(Codec::H264).refine;
+    assert!(r.refiner.any_pending());
+    // It counts from the last change on screen, not from when the viewer came.
+    assert_eq!(r.burst.last_motion, p.hub.activity.changed_at());
 }
 
 #[test]
