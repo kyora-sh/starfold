@@ -223,7 +223,15 @@ impl Capturer {
 
     /// Drain queued X events; returns true if damage was reported.
     pub fn pump(&mut self) -> Result<(), String> {
-        while let Some(ev) = self.conn.poll_for_event().map_err(|e| e.to_string())? {
+        self.pump_until(None)
+    }
+
+    /// Like `pump`, but what is still queued at `until` waits for the next one.
+    fn pump_until(&mut self, until: Option<std::time::Instant>) -> Result<(), String> {
+        while until.is_none_or(|t| std::time::Instant::now() < t) {
+            let Some(ev) = self.conn.poll_for_event().map_err(|e| e.to_string())? else {
+                break;
+            };
             if let Event::ConfigureNotify(e) = &ev {
                 if e.window == self.root
                     && (u32::from(e.width), u32::from(e.height)) != (self.width, self.height)
@@ -295,6 +303,24 @@ impl Capturer {
         std::mem::replace(&mut self.mb_dirty, vec![0; n])
     }
 
+    /// Grabs what was reported since the damage was last taken, as far as it is read by `until`:
+    /// its rows and macroblocks. None if that is nothing, or if the screen has another size now.
+    pub fn grab_late(
+        &mut self,
+        until: std::time::Instant,
+    ) -> Result<Option<(Band, Vec<u8>)>, String> {
+        self.pump_until(Some(until))?;
+        if self.resize_pending || !self.damaged {
+            return Ok(None);
+        }
+        let map = self.take_mb_map();
+        let Some(band) = self.take_damage()? else {
+            return Ok(None);
+        };
+        self.grab(band)?;
+        Ok(Some((band, map)))
+    }
+
     pub fn full(&self) -> Band {
         Band {
             y0: 0,
@@ -351,13 +377,18 @@ impl Capturer {
         self.resize_pending
     }
 
-    /// A resize can race a GetImage request before its configure event is processed.
-    pub fn geometry_changed(&self) -> bool {
-        self.conn
+    /// A resize can race a GetImage request before its configure event is processed, and the
+    /// screen may have its old size back by now: then only the events tell.
+    pub fn geometry_changed(&mut self) -> bool {
+        let differs = self
+            .conn
             .get_geometry(self.root)
             .ok()
             .and_then(|cookie| cookie.reply().ok())
-            .is_some_and(|g| (u32::from(g.width), u32::from(g.height)) != (self.width, self.height))
+            .is_some_and(|g| {
+                (u32::from(g.width), u32::from(g.height)) != (self.width, self.height)
+            });
+        differs || (self.pump().is_ok() && self.resize_pending)
     }
 
     /// Current frame pixels (BGRX, `stride` bytes per row).

@@ -2646,6 +2646,38 @@ fn pump_and_check_restart(cap: &mut impl CaptureEvents, hub: &Hub) -> Result<boo
     Ok(cap.needs_rebuild() || resize_due(hub))
 }
 
+/// The most often one capture grabs again, and how long after its start it still reads damage.
+#[cfg(any(target_os = "linux", test))]
+const LATE_GRABS: u32 = 4;
+#[cfg(target_os = "linux")]
+const LATE_FOR: Duration = Duration::from_millis(3);
+
+/// X11 programs draw one change in pieces, and a capture often starts after the first: alone in a
+/// picture, it would keep the rest waiting for the next frame. By the time a grab is answered the
+/// damage of what was drawn meanwhile is here too, so that joins the same picture. A program that
+/// never stops drawing holds the capture back until `until` and one more grab at most.
+#[cfg(any(target_os = "linux", test))]
+fn take_late(
+    band: &mut Option<Band>,
+    mb_dirty: &mut Option<Vec<u8>>,
+    until: Instant,
+    mut grab_late: impl FnMut() -> Result<Option<(Band, Vec<u8>)>, String>,
+) -> Result<(), String> {
+    for _ in 0..LATE_GRABS {
+        if Instant::now() >= until {
+            break;
+        }
+        let Some((b, late)) = grab_late()? else {
+            break;
+        };
+        *band = Some(union(*band, b));
+        if let Some(m) = mb_dirty {
+            m.iter_mut().zip(late).for_each(|(d, l)| *d |= l);
+        }
+    }
+    Ok(())
+}
+
 fn capture_loop(
     cap: &mut Capturer,
     cfg: VideoConfig,
@@ -2765,14 +2797,21 @@ fn capture_loop(
         let mut band = None;
         let whole = std::mem::take(&mut full_next);
         let map = cap.take_mb_map();
-        let mb_dirty = (!whole).then_some(map);
-        eng.mark(&views, mb_dirty.as_deref());
+        #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+        let mut mb_dirty = (!whole).then_some(map);
         if cap.damaged {
             band = cap.take_damage()?;
             if let Some(b) = band {
                 cap.grab(b)?;
             }
+            #[cfg(target_os = "linux")]
+            {
+                let until = t0 + LATE_FOR;
+                take_late(&mut band, &mut mb_dirty, until, || cap.grab_late(until))?;
+                note_changes(cap, &hub);
+            }
         }
+        eng.mark(&views, mb_dirty.as_deref());
         let t1 = Instant::now();
         if debug_marker {
             log::info!(
