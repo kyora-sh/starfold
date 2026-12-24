@@ -9,10 +9,10 @@ For agents and scripts that drive a starfold desktop: screenshots, waiting for t
 
 <Install which="client" />
 
-- **TypeScript** (<Pkg path="client.npm" /> on npm): Node 20+, Bun and Deno; no dependencies. See [TypeScript](/sdk/typescript).
-- **Python** (<Pkg path="client.pypi" /> on PyPI): a blocking client and an asyncio one. See [Python](/sdk/python).
+- **TypeScript** (<Pkg path="client.npm" /> on npm): Node 20+, Bun and Deno; no dependencies. See [TypeScript](../sdk/typescript.mdx).
+- **Python** (<Pkg path="client.pypi" /> on PyPI): a blocking client and an asyncio one. See [Python](../sdk/python.mdx).
 
-The clients alone install no server binary and no `starfold` command. To run a server on the same machine, install <Pkg path="server.npm" /> or <Pkg path="server.pypi" /> instead. To start one from code: <Pkg path="server.npm" /> brings the client with it, at the same version; <Pkg path="server.pypi" /> brings it with its `client` extra, `pip install "starfold-server[client]"` (from 0.4.1; up to 0.4.0 the plain install brought it too). See [Install the server](/install/server).
+The clients alone install no server binary and no `starfold` command. To run a server on the same machine, install <Pkg path="server.npm" /> or <Pkg path="server.pypi" /> instead. To start one from code: <Pkg path="server.npm" /> brings the client with it, at the same version; <Pkg path="server.pypi" /> brings it with its `client` extra, `pip install "starfold-server[client]"` (from 0.4.1; up to 0.4.0 the plain install brought it too). See [Install the server](./server.mdx).
 
 <Callout>
 	Up to <Release previous />, <Pkg path="client.npm" /> and{' '}
@@ -27,4 +27,4 @@ Every server serves its own page at `/`, so a viewer needs nothing but a browser
 
 <Install which="web" />
 
-See [Browser client](/browser-client).
+See [Browser client](../browser-client.mdx).

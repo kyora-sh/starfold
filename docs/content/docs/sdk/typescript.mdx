@@ -41,7 +41,7 @@ console.log((await sf.filesList()).entries.map((e) => e.name));
 
 The methods are the Python client's in camelCase, each returning a Promise. `wait()` takes its options as an object (`idleMs`, `timeoutMs`, `change`, `region`, `since`). `timeoutMs` in the constructor (default 30000) applies per request; waits and recordings get their own length on top. `filesUpload()` takes bytes, a Blob or a local file's path.
 
-Keys for `key()` follow the [input actions](/server/http-api#input).
+Keys for `key()` follow the [input actions](../server/http-api.mdx#input).
 
 ## Errors
 
@@ -63,9 +63,9 @@ const sf = server.client(); // a Starfold, signed in already
 await (await sf.screenshot()).save('desktop.png');
 ```
 
-`startServer()` listens on 127.0.0.1 unless you pass `addr`. `port` (default: a free one), `password` (default: a generated one), `args` (more [server flags](/server/flags)), `env`, `binary` and `timeoutMs` (until it answers, default 30000) are optional. It resolves to a `LocalServer` with `url`, `password`, `process`, `client()`, `output()` and `close()`. The server stops on `close()`, at the end of an `await using` block, and when your process exits.
+`startServer()` listens on 127.0.0.1 unless you pass `addr`. `port` (default: a free one), `password` (default: a generated one), `args` (more [server flags](../server/flags.mdx)), `env`, `binary` and `timeoutMs` (until it answers, default 30000) are optional. It resolves to a `LocalServer` with `url`, `password`, `process`, `client()`, `output()` and `close()`. The server stops on `close()`, at the end of an `await using` block, and when your process exits.
 
-If the server exits, doesn't answer in time or finds its port taken, `startServer()` throws a `ServerStartError` whose `output` is what the server printed. On Linux it needs a display (`DISPLAY`, for example from Xvfb); it doesn't start one, and it needs the libraries under [Install the server](/install/server#what-each-platform-needs): without them it throws a `MissingLibrariesError` that names what is missing.
+If the server exits, doesn't answer in time or finds its port taken, `startServer()` throws a `ServerStartError` whose `output` is what the server printed. On Linux it needs a display (`DISPLAY`, for example from Xvfb); it doesn't start one, and it needs the libraries under [Install the server](../install/server.mdx#what-each-platform-needs): without them it throws a `MissingLibrariesError` that names what is missing.
 
 `binaryPath()` is the binary: `$STARFOLD_BIN` if set, else the platform package's; without one it throws a `BinaryNotFoundError`.
 

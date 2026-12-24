@@ -1,7 +1,14 @@
 ---
-title: Encoders
-description: Which encoder starfold picks, the two builds, hardware encoders and threads.
+title: Encoders and codecs
+description: Which encoder starfold picks, how a viewer gets its codec, the two builds, hardware encoders and threads.
 ---
+
+```sh
+starfold --version   # the software encoders in this binary, and its licence
+# the streams being encoded right now
+curl -s -u ":$STARFOLD_PASSWORD" localhost:6901/stats |
+  jq '.cohorts[] | {codec, backend, hardware}'
+```
 
 ## What `auto` picks
 
@@ -21,6 +28,7 @@ The server tells each viewer the exact streams its encoders can make at this scr
 - AV1 that WebCodecs can't decode is decoded with dav1d, compiled to WebAssembly, on the viewer's CPU. That is the last resort, after every codec WebCodecs takes.
 - At most two encodes run at once: the base stream and one better one. A viewer whose first choice would need a third gets the best of the two it can decode.
 - A stream that fails in a viewer's decoder isn't offered to that viewer again; it gets its next choice.
+- When nobody else is getting pictures from that stream and it isn't being recorded, its first picture leaves together with the choice, and the page keeps it until its decoder is ready. Otherwise the pictures start once the decoder is ready.
 - The choice is made again when the server's offers change, such as after a resize or when a hardware encoder fails over to software.
 
 ## Protocol 1 viewers
@@ -31,11 +39,15 @@ A protocol 1 viewer decodes only H.264. A build without an H.264 encoder (the de
 
 `--encoder` also takes `libaom`, `x264` (in the x264 build) or `videotoolbox` (macOS hardware). With `--encoder x264`, every viewer gets x264.
 
-The VA-API (Linux), NVENC (Linux, Windows), Media Foundation (Windows) and Intel Quick Sync (`qsv`, 64-bit Windows) encoders are experimental: start with `--experimental-hw-probes` and name one with `--encoder vaapi`, `nvenc`, `mediafoundation` or `qsv`. `auto` never picks them. `/stats` shows what the probe found. They run in helper processes: when the driver hangs or crashes, starfold ends the helper and the stream goes on in software. A hang while a stream starts or runs, or a second crash, turns that encoder off until starfold restarts. Before VA-API streams H.264 or HEVC, the driver codes a short test page and decodes it again; if the pictures don't match, starfold doesn't use it. A stream opens only on a device the startup probe verified for its codec. After a driver update, restart starfold: until then new streams on that device may fall back to software.
+The VA-API (Linux), NVENC (Linux, Windows), Media Foundation (Windows) and Intel Quick Sync (`qsv`, 64-bit Windows) encoders are experimental: start with `--experimental-hw-probes` and name one with `--encoder vaapi`, `nvenc`, `mediafoundation` or `qsv`. `auto` never picks them. `/stats` shows what the probe found.
 
 ```sh
 starfold --experimental-hw-probes --encoder vaapi
 ```
+
+- **They run in helper processes.** When the driver crashes or hangs, starfold ends the helper and the stream goes on in software. A hang is 10 s without an answer at the start of a stream, or 2 s for a picture or a new bitrate. A hang, or a second crash, turns that encoder off until starfold restarts. A program that embeds `starfold::run` without `starfold::main` has no helpers, so these encoders are unavailable there.
+- **A stream opens only on a device the startup probe verified for its codec.** After a driver update, restart starfold: until then new streams on that device may fall back to software.
+- **VA-API's pictures are checked.** Before it streams H.264 or HEVC, the driver codes a short test page and decodes it again; if the pictures don't match, starfold doesn't use it. For AV1 only the shape of the stream is checked.
 
 On Linux and Windows the stream is encoded on the CPU by default: AV1 with libaom, and in a build with x264 the base stream is H.264 with x264 while browsers that decode AV1 get AV1 with libaom.
 

@@ -3,6 +3,11 @@ title: Auth and network
 description: The password, TLS, host and origin checks, reverse proxies and which ports to open.
 ---
 
+```sh
+STARFOLD_PASSWORD=change-me starfold
+curl -u :change-me localhost:6901/stats
+```
+
 ## The password
 
 starfold asks for a password before it shows the desktop or takes input, files or API calls. Give it one with `--basic-auth-password`, `STARFOLD_PASSWORD` or `SELKIES_BASIC_AUTH_PASSWORD`; otherwise it makes one up when it starts and prints a link that signs you in. There are three ways in:
@@ -24,7 +29,7 @@ starfold serves plain HTTP. Browsers decode video only on HTTPS pages and on `lo
 starfold answers only requests for an IP address or `localhost`, and only from its own page. That keeps out other web pages, including pages whose domain is pointed at starfold's address (DNS rebinding).
 
 - To reach starfold under a host name, such as through a proxy or as `my-pc.local`, name it with `--allowed-hosts`.
-- To let a page on another site connect, such as a page that embeds the [browser client](/browser-client), name that site with `--allowed-origins`.
+- To let a page on another site connect, such as a page that embeds the [browser client](../browser-client.mdx), name that site with `--allowed-origins`.
 
 Programs that aren't browsers (curl, scripts, agents) send no `Origin` and connect as usual. A refused request gets a 403 that names the flag to add.
 
@@ -53,13 +58,23 @@ request line may have (64 KiB in starfold, often less in a proxy).
 
 For hops that carry binary WebSocket messages only, `--framed` sends every message as binary with a kind byte; the page then needs `?framed=1`.
 
+## Compression and caching
+
+The page, its scripts and `dav1d.wasm` are sent gzipped to browsers that accept it. A proxy that edits the page has to ask for it uncompressed, in nginx:
+
+```nginx
+proxy_set_header Accept-Encoding "";
+```
+
+The browser keeps the page's files and asks on every load whether they changed, so the first load after an upgrade gets the new ones. The page names its two main scripts by their content (`client.js?v=…`, `worker.js?v=…`), and the browser keeps those without asking. Behind a proxy that drops query strings it asks for them on every load, too.
+
 ## Read-only viewers
 
 With `--read-only`, a viewer cannot change the desktop, file contents or recordings: `POST /input` and the `/record` routes are refused with 403, and uploads are off. Every route and message is decided in one table, and anything not in it is refused. Watching still influences delivery as any viewer does (keyframe requests, its refresh rate, its acknowledgements).
 
 ## On a unix socket (Linux)
 
-`--listen-unix DIR` serves the same routes, with the same login and host checks, on a unix socket that only a peer with starfold's own uid may use, and `--listen-tcp=false` turns TCP off. `starfold attach DIR` relays one connection between that socket and its stdin and stdout. [Unix socket](/server/unix-socket) has the checks, the client's side and what is not claimed.
+`--listen-unix DIR` serves the same routes, with the same login and host checks, on a unix socket that only a peer with starfold's own uid may use, and `--listen-tcp=false` turns TCP off. `starfold attach DIR` relays one connection between that socket and its stdin and stdout. [Unix socket](./unix-socket.mdx) has the checks, the client's side and what is not claimed.
 
 ## Ports to open
 
@@ -69,4 +84,4 @@ With `--read-only`, a viewer cannot change the desktop, file contents or recordi
 | UDP 6901 (`--listen-quic`)                       | video and audio on QUIC, encrypted; without it they stay on the WebSocket             |
 | none by default (`--listen-media-tcp HOST:PORT`) | video and audio on a plain TCP connection, not encrypted: loopback, a LAN or a tunnel |
 
-Behind a reverse proxy, an HTTP tunnel or a preview URL only the WebSocket reaches the server, and everything travels on it. [Transport](/server/transport) has how a viewer gets each one and what the UDP port answers before a login.
+Behind a reverse proxy, an HTTP tunnel or a preview URL only the WebSocket reaches the server, and everything travels on it. [Transport](./transport.mdx) has how a viewer gets each one and what the UDP port answers before a login.

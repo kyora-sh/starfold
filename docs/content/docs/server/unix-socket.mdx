@@ -3,6 +3,12 @@ title: Unix socket
 description: Serving on a unix socket instead of a TCP port, who can connect, and starfold attach. Linux only.
 ---
 
+```sh
+sudo install -d -o "$USER" /run/sf                       # starfold makes view itself, not the folder it is in
+starfold --listen-unix /run/sf/view --listen-tcp=false   # the server, once
+starfold attach /run/sf/view                             # per connection, same uid
+```
+
 `--listen-unix DIR` serves the same routes, with the same login and host checks, on a
 unix socket: starfold makes `DIR` for its user alone (mode 0700), or takes one it left
 behind, and listens on `DIR/s`; `--listen-tcp=false` turns TCP off. On other platforms the flag is
@@ -94,18 +100,13 @@ the socket's write side down and relays the server's reply until the server clos
 the end of the socket it exits 0. It has no idle timeout of its own; a viewer's
 WebSocket carries the server's pings.
 
-```sh
-starfold --listen-unix /run/sf/view --listen-tcp=false   # the server, once
-starfold attach /run/sf/view                             # per connection, same uid
-```
-
 With the default `--listen-unix-mode=0600` only the server's uid can connect, so run
 `attach` as that uid (an exec into the same container usually is). Each connection is
 one run: a viewer's `/ws` holds its own for the viewer's life, and the page's other
 requests need one more (keep-alive) or one each. On other platforms `attach` is refused,
 as `--listen-unix` is.
 
-To send one request yourself, use curl on the socket, or keep `attach`'s stdin open until the reply is in: on 0.3.2, `attach` prints nothing when its stdin ends before the server has answered.
+To send one request yourself, use curl on the socket, or keep `attach`'s stdin open until the reply is in: when its stdin ends before the server has answered, the server may close the connection without a reply, and `attach` then prints nothing.
 
 ```sh
 curl -u ":$STARFOLD_PASSWORD" --unix-socket /run/sf/view/s http://localhost/stats

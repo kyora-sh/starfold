@@ -75,7 +75,7 @@ the other platforms.
 
 - **Plays in the browser.** Chrome and Edge 94+, Firefox 130+ on the desktop, Safari 16.4+, iPhone
   and iPad, with WebCodecs. Where a browser can't decode AV1, the page brings dav1d compiled to
-  WebAssembly. [Which browsers work](docs/content/docs/index.mdx#which-browsers-work)
+  WebAssembly. [Which browsers work](docs/content/docs/browser-client.mdx#which-browsers-work)
 
 - **The whole desktop, not only its picture.** Mouse, keyboard and touch, the clipboard, desktop
   audio and the microphone, file transfer, and a resolution that can follow the viewer's window.
@@ -115,7 +115,7 @@ method, its caveats and the raw cells. The harness is in [`bench/vs/`](bench/vs)
 
 ## Documentation
 
-- [What starfold is](docs/content/docs/index.mdx) and the
+- [Getting started](docs/content/docs/index.mdx) and the
   [quick start](docs/content/docs/quickstart.mdx)
 - Install: [server](docs/content/docs/install/server.mdx),
   [clients](docs/content/docs/install/clients.mdx)

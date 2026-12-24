@@ -7,12 +7,12 @@
 		"install/server",
 		"install/clients",
 		"---Server---",
-		"server/flags",
 		"server/encoders",
 		"server/transport",
 		"server/auth-and-network",
 		"server/unix-socket",
 		"server/platforms",
+		"server/flags",
 		"server/http-api",
 		"server/recordings",
 		"server/files",
@@ -20,8 +20,9 @@
 		"browser-client",
 		"sdk/typescript",
 		"sdk/python",
-		"---Guides---",
+		"---More---",
 		"recipes",
+		"benchmarks",
 		"releases"
 	]
 }

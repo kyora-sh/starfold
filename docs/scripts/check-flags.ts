@@ -4,10 +4,11 @@
  * Checks the pages against the server: every flag a Linux binary's `--help` (help.txt) or the
  * source of `--help` on any platform (crates/starfold-server/src/help.rs) prints is on the flags
  * page, and every flag any page names is one of those. Also checks that every package a page
- * imports or installs is named in lib/packages.ts and that every internal link names a page.
+ * imports or installs is named in lib/packages.ts and that every internal link is a relative path
+ * to a page's file, which works on the site and on GitHub.
  */
 import { readFileSync, readdirSync } from 'node:fs';
-import { join, relative } from 'node:path';
+import { dirname, join, relative } from 'node:path';
 import { packages } from '../lib/packages';
 
 const root = join(import.meta.dir, '..');
@@ -102,15 +103,13 @@ for (const page of pages) {
 		check(m[1], pyImports, 'imports');
 }
 
-const routes = new Set(
-	pages.map(
-		(p) => '/' + p.path.replace(/\.mdx$/, '').replace(/(^|\/)index$/, '')
-	)
-);
+const files = new Set(pages.map((p) => p.path));
 for (const page of pages)
-	for (const m of page.text.matchAll(/\]\((\/[^)#\s]*)(#[^)\s]*)?\)/g))
-		if (!routes.has(m[1].replace(/\/$/, '') || '/'))
-			errors.push(`${page.path}: link to ${m[1]}, which is no page`);
+	for (const m of page.text.matchAll(/\]\((?!https?:|#)([^)#\s]+)/g))
+		if (!/^\.\.?\//.test(m[1]) || !files.has(join(dirname(page.path), m[1])))
+			errors.push(
+				`${page.path}: link to ${m[1]}, not a page's file as ./name.mdx or ../name.mdx`
+			);
 
 if (errors.length) {
 	console.error(errors.join('\n'));

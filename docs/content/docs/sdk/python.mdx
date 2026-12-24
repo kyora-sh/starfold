@@ -36,7 +36,7 @@ with Starfold("http://localhost:6901", password="...") as sf:
 
 `AsyncStarfold` has the same methods for asyncio. `Screenshot.image()` returns a Pillow image if Pillow is installed (`pip install "starfold[pillow]"`).
 
-Keys for `key()` follow the [input actions](/server/http-api#input).
+Keys for `key()` follow the [input actions](../server/http-api.mdx#input).
 
 ## Errors
 
@@ -63,9 +63,9 @@ with start_server() as server:  # loopback, a free port, a generated password
     sf.screenshot().save("desktop.png")
 ```
 
-`start_server()` listens on 127.0.0.1 unless you pass `addr=`. `port=`, `password=`, `args=` (more [server flags](/server/flags)), `env=`, `cwd=`, `binary=` and `timeout=` (seconds until it answers, default 30) are optional. It returns a `LocalServer` with `url`, `password`, `process`, `stderr_tail`, `client()`, `async_client()` and `close()`; the server stops on `close()`, at the end of the `with` block, at exit, and when your process ends.
+`start_server()` listens on 127.0.0.1 unless you pass `addr=`. `port=`, `password=`, `args=` (more [server flags](../server/flags.mdx)), `env=`, `cwd=`, `binary=` and `timeout=` (seconds until it answers, default 30) are optional. It returns a `LocalServer` with `url`, `password`, `process`, `stderr_tail`, `client()`, `async_client()` and `close()`; the server stops on `close()`, at the end of the `with` block, at exit, and when your process ends.
 
-If the server exits, doesn't answer in time or can't have its port, it raises `ServerStartError` with the server's last output in `output`. On Linux it needs a display (`DISPLAY`, for example from Xvfb); it doesn't start one, and it needs the libraries under [Install the server](/install/server#what-each-platform-needs). `binary_path()` is the binary: `$STARFOLD_BIN` if set, else the wheel's.
+If the server exits, doesn't answer in time or can't have its port, it raises `ServerStartError` with the server's last output in `output`. On Linux it needs a display (`DISPLAY`, for example from Xvfb); it doesn't start one, and it needs the libraries under [Install the server](../install/server.mdx#what-each-platform-needs). `binary_path()` is the binary: `$STARFOLD_BIN` if set, else the wheel's.
 
 ## From 0.4.1
 

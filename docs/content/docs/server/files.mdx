@@ -3,6 +3,10 @@ title: File transfer
 description: The Files panel, what it can see, and how uploads are written.
 ---
 
+```sh
+starfold --files-root ~/shared   # the panel opens in ~/shared/Downloads
+```
+
 File transfer is off unless `--files-root` names a folder. The Files panel then resolves
 every path it is given beneath that folder and refuses a path through a symlink, subject to
 the limits below.
@@ -29,6 +33,3 @@ the limits below.
   or `--file-transfers=upload,download`, where uploads stay off). Viewers then cannot change a
   file's contents, but reading one may update its access time, as any read does on a filesystem
   mounted with `strictatime`.
-  **Behaviour change:** a server started with `--read-only` and `--files-root` but no
-  `--file-transfers` used to hand out files; it no longer does until `--file-transfers=download`
-  is added.
