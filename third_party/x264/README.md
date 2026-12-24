@@ -30,6 +30,7 @@ Its SHA-512 matches the pin in `vcpkg-port/portfile.cmake`. Patch headers give a
 | 0013 | Keep the QP a constant macroblock was coded at while it is copied, behind a parameter; off without `b_mb_info` and with deblocking, AQ, QP-RD, weighted prediction, intra refresh or frame threads. |
 | 0014 | With 0013's parameter, report the QP each macroblock was coded at, next to the one its picture was planned at. |
 | 0015 | With 0013's parameter, a forced QP codes constant macroblocks again only if they are coarser, or have a residual at the same QP; the closer version stays. |
+| 0016 | Let the caller hold back constant macroblocks at a forced QP; all that can be a P_SKIP with a zero vector are copied and keep the QP they were coded at. |
 
 ## Build
 

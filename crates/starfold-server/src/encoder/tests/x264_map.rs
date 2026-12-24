@@ -27,7 +27,7 @@ fn x264_codes_the_same_whatever_becomes_of_the_map() {
                 pts_ms: f as i64 * 16,
                 force_keyframe: false,
                 static_mbs: (f > 1).then_some(map.as_mut_slice()),
-                refine: None,
+                ..Default::default()
             };
             for au in enc.encode(&p.view(), opts).unwrap() {
                 stream.extend_from_slice(&au.data);
@@ -45,4 +45,32 @@ fn x264_codes_the_same_whatever_becomes_of_the_map() {
             "a map set to {value} after the call"
         );
     }
+}
+
+/// Any value but 0 marks a block that didn't change, and means nothing else to x264.
+#[test]
+fn x264_takes_any_mark_for_an_unchanged_block() {
+    let run = |mark: u8| {
+        let mut enc = open(&config(Backend::X264, 640, 480, 0)).unwrap();
+        let mut p = Picture::new(640, 480);
+        p.texture(0, 0, 0, 640, 480, 0);
+        let mut stream = Vec::new();
+        for f in 0..6 {
+            p.texture(f << 29, 0, 0, 64, 16, 0);
+            let mut map = vec![mark; 40 * 30];
+            map[..4].fill(0);
+            enc.set_rate(RateConfig::new(40.0 - 4.0 * f as f32, 0, 30))
+                .unwrap();
+            let opts = EncodeOptions {
+                pts_ms: f as i64 * 33,
+                static_mbs: Some(&mut map),
+                ..Default::default()
+            };
+            for au in enc.encode(&p.view(), opts).unwrap() {
+                stream.extend_from_slice(&au.data);
+            }
+        }
+        stream
+    };
+    assert!(run(0xff) == run(1));
 }

@@ -105,10 +105,11 @@ any that are missing:
 | macOS          | `brew install cmake nasm` (perl and libclang come with `xcode-select --install`) |
 
 Clone with the submodule (`git clone --recursive`, or `git submodule update --init` in an existing
-clone). The build applies [one patch](https://github.com/kyora-sh/starfold/blob/main/crates/starfold-aom-sys/patches/0001-scroll-hints.patch)
-to a copy of that source. It lets the server pass scroll hints to libaom at control ID 1000.
-It also turns off `split_for_chroma_detail`, which splits blocks to preserve small coloured
-details. The build checks that the submodule is at that commit with no file changed, so it
+clone). The build applies [two patches](https://github.com/kyora-sh/starfold/tree/main/crates/starfold-aom-sys/patches)
+to a copy of that source. The first lets the server pass scroll hints to libaom at control ID
+1000 and turns off `split_for_chroma_detail`, which splits blocks to preserve small coloured
+details. The second keeps a shortcut for still blocks on after a picture that left blocks out.
+The build checks that the submodule is at that commit with no file changed, so it
 needs the submodule's git metadata. GitHub's "Download ZIP" and its automatic source archives
 contain neither. For releases after 0.5.0, follow `SOURCE.txt` in the x264 archive to build offline.
 

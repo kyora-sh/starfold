@@ -109,10 +109,12 @@ struct Frame {
     paintover_final: bool,
     /// The QP a backend that refines by QP aims for: only once motion has stopped.
     refine_qp: Option<u8>,
-    /// A pass after the ladder: its bytes don't count against the refinement share.
+    /// A pass after the burst's own: its bytes don't count against the refinement share.
     refine_tail: bool,
-    /// A tail pass on a screen idle for REFINE_IDLE: it may take the tail's budget.
-    refine_idle: bool,
+    /// Input came just now: no pass starts.
+    held: bool,
+    /// How long input has gone on without a break.
+    run: Option<Duration>,
     /// Rows that changed in this capture.
     band: Option<Band>,
     /// Per-macroblock change map for this capture (None: analyse everything).
@@ -286,10 +288,8 @@ struct Shared {
     keyframes: AtomicU64,
     /// What this cohort's refining passes cost, tail passes left out.
     paintover_bytes: AtomicU64,
-    /// The last refining pass left something a tail pass could still sharpen, at the tail's
-    /// budget and at the ladder's.
+    /// The last refining pass left something another could still sharpen.
     refinable: AtomicBool,
-    refinable_small: AtomicBool,
     /// The QP its refinement settles a still picture at.
     finest: u8,
     /// The most this cohort takes frames at: its cap until encodes can't keep up, then
@@ -565,11 +565,11 @@ impl Cohort {
     }
 
     /// One pass in flight at most: what a viewer types next never waits behind two. Nor does
-    /// one go ahead of a keyframe that landed since the last look, which starts the ladder over.
+    /// one go ahead of a keyframe that landed since the last look, which starts the burst over.
     fn pass_due(&self, v: &View, now: Instant) -> bool {
         let r = &self.refine;
         r.burst.due(now)
-            && (!r.burst.ladder
+            && (!r.burst.by_qp
                 || (self.drained(v)
                     && r.keyframes == self.shared.keyframes.load(Ordering::Acquire)))
     }
@@ -1146,8 +1146,7 @@ impl Engine {
             keyframes: AtomicU64::new(0),
             paintover_bytes: AtomicU64::new(0),
             refinable: AtomicBool::new(true),
-            refinable_small: AtomicBool::new(true),
-            finest: finest_rung(&self.cfg, cand.backend),
+            finest: finest_qp(&self.cfg, cand.backend),
             fps: AtomicU32::new(fps),
             base_fps: base_fps(&self.cfg),
             hz: AtomicU32::new(u32::MAX),
@@ -1174,7 +1173,7 @@ impl Engine {
         if fps > shared.base_fps {
             log::info!("cohort {}: up to {fps} fps (--high-fps)", shared.id);
         }
-        let finest = shared.finest;
+        let qps = (first_qp(cand.backend), shared.finest);
         Ok(Cohort {
             shared,
             tx: Some(tx),
@@ -1186,7 +1185,7 @@ impl Engine {
             refine: Refinement::new(
                 &self.cfg,
                 qp_refinement(&self.cfg, cand.backend),
-                finest,
+                qps,
                 self.w,
                 self.h,
             ),
@@ -1615,35 +1614,65 @@ impl Engine {
     /// Brings each watched cohort's refinement up to date with what its encoder did.
     fn update_refinement(&mut self, views: &[View], now: Instant) {
         let capped = self.cfg.max_kbps != 0;
-        let input_at = *self.hub.input_at.lock();
+        let busy = self.busy(now);
         for (c, v) in self.cohorts.iter_mut().zip(views) {
             if v.watched() {
                 // --max-kbps 0: the controller's floor applies after congestion, the budget doesn't.
                 let kbps = if capped { c.rc.target as u32 } else { 0 };
-                c.refine.update(&c.shared, kbps, now, input_at);
+                c.refine.update(&c.shared, kbps, now, busy);
             }
         }
     }
 
     /// Which cohorts have a pass to take from this capture.
     fn passes(&self, views: &[View], takes: &[bool], now: Instant) -> Vec<bool> {
+        let held = !self.hold(now).is_zero();
         self.cohorts
             .iter()
             .zip(views)
             .zip(takes)
-            .map(|((c, v), &take)| take && c.pass_due(v, now))
+            .map(|((c, v), &take)| take && !held && c.pass_due(v, now))
             .collect()
+    }
+
+    /// How long passes still wait for what the last input changes on screen.
+    fn hold(&self, now: Instant) -> Duration {
+        self.hub
+            .input_at
+            .lock()
+            .map_or(Duration::ZERO, |(first, last)| {
+                (last + REFINE_HOLD)
+                    .min(first + REFINE_HOLD_MAX)
+                    .saturating_duration_since(now)
+            })
+    }
+
+    /// How long input has gone on, from its second key, click or turn of the wheel.
+    fn run(&self, now: Instant) -> Option<Duration> {
+        (self.hub.input_at.lock())
+            .filter(|&(first, last)| {
+                last > first && now.saturating_duration_since(last) < INPUT_GAP
+            })
+            .map(|(first, _)| now.saturating_duration_since(first))
+    }
+
+    /// Whether someone types, clicks or scrolls.
+    fn busy(&self, now: Instant) -> bool {
+        (self.hub.input_at.lock())
+            .is_some_and(|(_, last)| now.saturating_duration_since(last) < RECENT)
     }
 
     /// How long until a cohort's pass can come due, in ms.
     fn refine_wait_ms(&self, views: &[View], now: Instant) -> i32 {
+        let hold = self.hold(now).as_nanos().div_ceil(1_000_000) as i32;
         self.cohorts
             .iter()
             .zip(views)
             .filter(|(_, v)| v.watched())
             .map(|(c, _)| match c.refine.burst.due(now) {
+                true if hold > 0 => hold,
                 true => 100,
-                false => c.refine.burst.wait_ms(now),
+                false => c.refine.burst.wait_ms(now).max(hold),
             })
             .min()
             .unwrap_or(100)
@@ -1685,14 +1714,19 @@ impl Engine {
         if f.band.is_some() {
             self.moved(views, now);
         }
-        let input_at = *self.hub.input_at.lock();
         // While someone types, frames keep the full rate's budget: a key never waits behind a
         // frame sized for a slower rate. Pointer and wheel motion keep the rate frames are taken at.
         let typing = self
             .hub
             .key_at
             .lock()
-            .is_some_and(|k| now.saturating_duration_since(k) < REFINE_IDLE);
+            .is_some_and(|k| now.saturating_duration_since(k) < RECENT);
+        let busy = self.busy(now);
+        let f = &Frame {
+            held: !self.hold(now).is_zero(),
+            run: self.run(now),
+            ..f.clone()
+        };
         let stats = &self.hub.stats;
         let plans = turn.takes.iter().zip(&turn.passes);
         for (i, ((c, v), (&take, &pass))) in
@@ -1709,10 +1743,10 @@ impl Engine {
             }
             let force = turn.keys.get(i).copied().unwrap_or(v.want_key);
             let max_fps = c.fps();
-            let Some((mut frame, step)) = c.refine.plan(f, force, c.skipped.is_some(), pass) else {
+            let skipped = c.skipped.is_some();
+            let Some((frame, step)) = c.refine.plan(f, force, skipped, pass, busy) else {
                 continue;
             };
-            frame.refine_idle = frame.refine_tail && !c.refine.active(now, input_at);
             let Some(tx) = c.tx.as_ref() else { continue };
             let frame = match c.skipped.take() {
                 Some(s) => catch_up(s, frame),
@@ -1723,7 +1757,7 @@ impl Engine {
                 *c.shared.last_key.lock() = Instant::now();
             }
             c.shared.busy.fetch_add(1, Ordering::AcqRel);
-            let motion = frame.band.is_some() && !matches!(step, Step::Pass);
+            let motion = frame.band.is_some() && !matches!(step, Step::Pass { .. });
             match tx.try_send(Job {
                 frame,
                 force_idr: force,
@@ -1748,7 +1782,7 @@ impl Engine {
                         c.shared.idr_inflight.store(false, Ordering::Release);
                     }
                     let (mpsc::TrySendError::Full(j) | mpsc::TrySendError::Disconnected(j)) = e;
-                    if !matches!(step, Step::Pass) && j.frame.band.is_some() {
+                    if !matches!(step, Step::Pass { .. }) && j.frame.band.is_some() {
                         c.skipped = Some(skip(None, &j.frame));
                     }
                 }
@@ -2057,10 +2091,11 @@ struct Refiner {
 }
 
 /// One cohort's paint-over after motion: a few passes once the picture has been still for a
-/// moment, none while it keeps changing. New damage starts them over. An encoder that refines
-/// by QP takes them as a ladder: a burst then waits longer after costly ones close together,
-/// and for its share of the bitrate, but isn't dropped, so the picture still converges once
-/// the stops end. Any other encoder takes plain passes after the fixed delay.
+/// moment, none while it keeps changing. New damage starts them over. With an encoder that
+/// refines by QP they go on until the picture is as sharp as it gets. A burst then waits longer
+/// after costly ones close together, and for its share of the bitrate, but isn't dropped, so
+/// the picture still converges once the stops end. Any other encoder takes plain passes after
+/// the fixed delay.
 struct Burst {
     len: u32,
     delay: Duration,
@@ -2076,21 +2111,17 @@ struct Burst {
     /// The bitrate cap in kbit/s; 0 is uncapped.
     target: u32,
     /// The encoder refines by QP.
-    ladder: bool,
-    /// Last-rung passes after the ladder, while the encoder still has something one of them
-    /// could sharpen: they fill an idle link, so their bytes aren't counted in `spent`.
-    tail: u32,
-    /// The last rung's QP.
+    by_qp: bool,
+    /// The burst's own passes are through, but the encoder still has something to sharpen. The
+    /// passes that follow fill an idle link, so their bytes aren't counted in `spent`.
+    tail: bool,
+    /// The QP its passes aim for, and the one they stop at while someone types, clicks or scrolls.
     finest: u8,
+    first: u8,
 }
 
-/// Coarse to fine: a thin link gets something early, and new damage saves the costly last one.
-pub(crate) const REFINE_RUNGS: [u8; 3] = [20, 16, 12];
-
-/// The ladder spaced as REFINE_RUNGS, ending at `finest`.
-fn rungs(finest: u8) -> [u8; 3] {
-    REFINE_RUNGS.map(|r| (r + finest).saturating_sub(REFINE_RUNGS[2]).min(51))
-}
+/// The QP a still picture is sharpened to.
+pub(crate) const REFINE_FINEST: u8 = 12;
 
 /// Whether a cohort refines by QP. x264 can't undo a pass's rate-control change on a capped
 /// stream at CRF 0, so one that may run at it keeps its plain paint-over.
@@ -2100,23 +2131,47 @@ fn qp_refinement(cfg: &VideoConfig, backend: encoder::Backend) -> bool {
 }
 
 /// An encoder whose build-facts row says so (x264) settles at an explicit --paintover-crf;
-/// every other ladder at REFINE_RUNGS' last.
-fn finest_rung(cfg: &VideoConfig, backend: encoder::Backend) -> u8 {
+/// every other at REFINE_FINEST.
+fn finest_qp(cfg: &VideoConfig, backend: encoder::Backend) -> u8 {
     cfg.paintover_qp
         .filter(|_| crate::build_facts::refines_to_paintover_crf(backend.name()))
-        .unwrap_or(REFINE_RUNGS[2])
+        .unwrap_or(REFINE_FINEST)
 }
-/// The most of the bitrate cap a ladder pass may take. Ladder passes count against the share,
-/// so a stop leaves little debt and the burst after the next one isn't kept waiting.
-const REFINE_LADDER_MS: usize = 200;
-/// The most of the bitrate cap a tail pass may take on an idle screen; the viewer waits for it.
-const REFINE_FRAME_MS: usize = 1000;
-/// Input or damage this recent keeps tail passes to the ladder's size, so what is typed next
-/// never waits behind a large one.
-const REFINE_IDLE: Duration = Duration::from_secs(2);
+
+/// Where passes stop first with libaom: below this QP a page of text costs it several times the
+/// bytes, for sharpness nobody sees while typing.
+fn first_qp(backend: encoder::Backend) -> u8 {
+    match backend.name() {
+        "libaom" => 20,
+        _ => 0,
+    }
+}
+
+/// The most of the bitrate cap a pass may take. What is typed while one is on its way waits
+/// behind it.
+const REFINE_PASS_MS: usize = 200;
+/// How long input holds passes back: most programs answer a key within this, and that answer
+/// then has the link to itself.
+const REFINE_HOLD: Duration = Duration::from_millis(100);
+/// Input without a break holds them back no longer than this: a wheel turned at the end of a page
+/// changes nothing, and other viewers wait for them too.
+const REFINE_HOLD_MAX: Duration = Duration::from_secs(1);
+/// A break in the input. Passes hardly fit between keys closer together than this.
+pub(crate) const INPUT_GAP: Duration = Duration::from_millis(300);
+/// Someone typed, clicked or scrolled this recently.
+const RECENT: Duration = Duration::from_secs(2);
 /// The share of that a pass is planned at: estimates of one picture's cost were off by up to
 /// 1.8x on dense text, so a pass stays within the cap unless one is off by more.
 const REFINE_PLAN_PCT: usize = 55;
+/// The same while input goes on: the next key may come right behind a pass.
+const REFINE_RUN_PCT: usize = 18;
+
+/// What a pass may cost each of `stripes` stripes at `target` kbit/s.
+fn pass_bytes(target: u32, stripes: usize, run: bool) -> usize {
+    let pct = if run { REFINE_RUN_PCT } else { REFINE_PLAN_PCT };
+    target as usize * REFINE_PASS_MS / 8 / stripes * pct / 100
+}
+
 /// A burst this cheap (a cursor, a typed glyph) doesn't count towards backing off.
 const REFINE_CHEAP_BYTES: u64 = 32 * 1024;
 const REFINE_MAX_BACKOFF: u32 = 4;
@@ -2124,15 +2179,11 @@ const REFINE_MAX_BACKOFF: u32 = 4;
 /// keeps stopping still gets one about this often.
 const REFINE_QUIET: Duration = Duration::from_secs(5);
 /// Bursts may take this share of the cap, averaged over the window: enough for a whole
-/// ladder after a single stop, even on a thin link.
+/// burst after a single stop, even on a thin link.
 const REFINE_SHARE: f64 = 0.10;
 const REFINE_WINDOW_S: f64 = 10.0;
 /// The longest a pass waits for the last one to arrive.
 const REFINE_DRAIN_MS: u128 = 1000;
-/// The most last-rung passes one still picture gets: an estimate that never settles can't
-/// keep a link busy.
-const REFINE_TAIL_MAX: u32 = 64;
-
 impl Burst {
     fn new(len: u32, delay: Duration, now: Instant) -> Self {
         Burst {
@@ -2147,14 +2198,15 @@ impl Burst {
             tokens: f64::INFINITY,
             refilled: now,
             target: 0,
-            ladder: true,
-            tail: 0,
-            finest: REFINE_RUNGS[2],
+            by_qp: true,
+            tail: false,
+            finest: REFINE_FINEST,
+            first: REFINE_FINEST,
         }
     }
     fn moved(&mut self, now: Instant) {
         self.left = self.len;
-        self.tail = 0;
+        self.tail = false;
         self.last_motion = now;
     }
     /// Brings the byte budget up to date with what has been sent and the current cap.
@@ -2178,18 +2230,14 @@ impl Burst {
     }
     /// How long the picture must stay still before a burst.
     fn gap(&self, now: Instant) -> Duration {
-        match self.ladder {
+        match self.by_qp {
             true => self.delay * (1 << self.level(now)),
             false => self.delay,
         }
     }
     /// Only a burst's first pass waits for budget: one under way finishes.
     fn funded(&self) -> bool {
-        !self.ladder
-            || self.left < self.len
-            || self.tail > 0
-            || self.target == 0
-            || self.tokens > 0.0
+        !self.by_qp || self.left < self.len || self.tail || self.target == 0 || self.tokens > 0.0
     }
     fn due(&self, now: Instant) -> bool {
         self.left > 0
@@ -2206,18 +2254,16 @@ impl Burst {
     }
     fn stop(&mut self) {
         self.left = 0;
-        self.tail = 0;
+        self.tail = false;
     }
-    /// The next pass's QP; the last ones of a ladder get the rungs, so any burst length ends
-    /// at the finest.
-    fn rung(&self) -> Option<u8> {
-        let last = REFINE_RUNGS.len() - 1;
-        self.ladder
-            .then(|| rungs(self.finest)[last.saturating_sub(self.left as usize - 1)])
+    /// The QP the next pass aims for.
+    fn qp(&self, busy: bool) -> Option<u8> {
+        self.by_qp
+            .then_some(if busy { self.first } else { self.finest })
     }
     /// Takes a pass.
     fn pass(&mut self, now: Instant) {
-        if self.ladder && self.left == self.len && self.tail == 0 {
+        if self.by_qp && self.left == self.len && !self.tail {
             let costly = self.spent - self.spent_at_start >= REFINE_CHEAP_BYTES;
             self.backoff = (self.level(now) + costly as u32).min(REFINE_MAX_BACKOFF);
             self.last_burst = Some(now);
@@ -2225,10 +2271,10 @@ impl Burst {
         }
         self.left -= 1;
     }
-    /// One more pass at the last rung.
+    /// One more pass.
     fn more(&mut self) {
         self.left = 1;
-        self.tail += 1;
+        self.tail = true;
     }
 }
 
@@ -2239,8 +2285,14 @@ struct Refinement {
     refiner: Refiner,
     /// The cohort's keyframes as of the last look.
     keyframes: u64,
-    /// A ladder's last pass is with the encoder.
+    /// The last pass is with the encoder, which may ask for another.
     settling: bool,
+    /// The last pass went to the burst's first QP. Once nothing is coarser, the finer ones wait
+    /// for whoever types, clicks or scrolls to stop.
+    first: bool,
+    waiting: bool,
+    /// When the last pass went out.
+    passed: Instant,
 }
 
 /// What a job does to the refinement once it is queued.
@@ -2249,22 +2301,29 @@ enum Step {
     Plain,
     /// Motion that sharpens these blocks too.
     Piggyback(Vec<u8>),
-    Pass,
+    /// `first`: only to the burst's first QP.
+    Pass {
+        first: bool,
+    },
 }
 
 impl Refinement {
-    fn new(cfg: &VideoConfig, ladder: bool, finest: u8, w: u32, h: u32) -> Self {
+    fn new(cfg: &VideoConfig, by_qp: bool, (first, finest): (u8, u8), w: u32, h: u32) -> Self {
         let (w, h) = (w as usize, h as usize);
         let delay = Duration::from_millis(cfg.paintover_delay_ms);
         Refinement {
             burst: Burst {
-                ladder,
+                by_qp,
                 finest,
+                first: first.max(finest),
                 ..Burst::new(cfg.paintover_burst, delay, Instant::now())
             },
             refiner: Refiner::new(w.div_ceil(16) * h.div_ceil(16), w.div_ceil(16)),
             keyframes: 0,
             settling: false,
+            first: false,
+            waiting: false,
+            passed: Instant::now(),
         }
     }
 
@@ -2272,17 +2331,18 @@ impl Refinement {
     fn reset(&mut self) {
         let b = &self.burst;
         self.burst = Burst {
-            ladder: b.ladder,
+            by_qp: b.by_qp,
             finest: b.finest,
+            first: b.first,
             ..Burst::new(b.len, b.delay, Instant::now())
         };
-        self.settling = false;
+        (self.settling, self.waiting) = (false, false);
         self.refiner.clear_all();
     }
 
     /// A keyframe that landed unseen may be what the viewer started on.
     fn rearm(&mut self) {
-        if self.burst.ladder {
+        if self.burst.by_qp {
             self.burst.moved(Instant::now());
             self.refiner.mark_all();
         }
@@ -2295,16 +2355,10 @@ impl Refinement {
         self.burst.spent_at_start = self.burst.spent;
     }
 
-    /// A keyframe that went out is squeezed into the rate cap, so it starts a ladder. One only
+    /// A keyframe that went out is squeezed into the rate cap, so it starts a burst. One only
     /// asked for says nothing: an encoder that drops them is asked again and again.
-    /// Input or damage came within REFINE_IDLE of `now`.
-    fn active(&self, now: Instant, input_at: Option<Instant>) -> bool {
-        let last = input_at.map_or(self.burst.last_motion, |i| i.max(self.burst.last_motion));
-        now.saturating_duration_since(last) < REFINE_IDLE
-    }
-
-    fn update(&mut self, sh: &Shared, kbps: u32, now: Instant, input_at: Option<Instant>) {
-        if self.burst.ladder {
+    fn update(&mut self, sh: &Shared, kbps: u32, now: Instant, busy: bool) {
+        if self.burst.by_qp {
             self.burst
                 .account(now, kbps, sh.paintover_bytes.load(Ordering::Acquire));
             let sent = sh.keyframes.load(Ordering::Acquire);
@@ -2319,31 +2373,39 @@ impl Refinement {
             self.burst.stop();
         }
         // The last pass has landed: another if the encoder has room for one, else done.
-        // While input or damage is recent, a tail pass gets only the ladder's budget: one that
-        // only the tail's would fit waits for the screen to go idle.
         self.settling &= self.burst.left == 0;
         if self.settling && sh.busy.load(Ordering::Acquire) == 0 {
-            let more = sh.refinable.load(Ordering::Acquire) && self.burst.tail < REFINE_TAIL_MAX;
-            let fits = !self.active(now, input_at) || sh.refinable_small.load(Ordering::Acquire);
-            match (more, fits) {
-                (true, true) => {
-                    self.settling = false;
-                    self.burst.more();
-                }
-                (true, false) => {}
-                (false, _) => {
-                    self.settling = false;
+            self.settling = false;
+            match sh.refinable.load(Ordering::Acquire) {
+                true => self.burst.more(),
+                false if self.first => self.waiting = true,
+                false => {
                     self.burst.stop();
                     self.refiner.clear_all();
                 }
             }
         }
+        self.waiting &= self.burst.left == 0;
+        if self.waiting && !busy {
+            self.waiting = false;
+            self.burst.more();
+        }
     }
 
     /// What capture `f` means for this cohort, if anything. Changes nothing: `sent` does, once
     /// the job is queued.
-    fn plan(&self, f: &Frame, key: bool, skipped: bool, pass: bool) -> Option<(Frame, Step)> {
+    fn plan(
+        &self,
+        f: &Frame,
+        key: bool,
+        skipped: bool,
+        pass: bool,
+        busy: bool,
+    ) -> Option<(Frame, Step)> {
         let mut out = f.clone();
+        // Passes that stop at a first QP are cheap enough as they are.
+        let whole = self.burst.by_qp && self.burst.first == self.burst.finest;
+        out.run = f.run.filter(|_| whole);
         if key {
             out.mb_dirty = None;
             return Some((out, Step::Key));
@@ -2354,7 +2416,12 @@ impl Refinement {
         if let Some(b) = f.band {
             // Piggyback sharpening of blocks that have gone still on this frame: it encodes
             // what moved plus what is due, and everything else stays skipped.
-            let Some((due, band)) = self.refiner.due() else {
+            // While input goes on that is left to the passes in between, unless none has fitted for
+            // a while. An encoder that stops at a first QP answers any input without.
+            let passes =
+                (out.run).is_some_and(|run| run.min(self.passed.elapsed()) < REFINE_HOLD_MAX);
+            let alone = passes || (f.held && self.burst.first > self.burst.finest);
+            let Some((due, band)) = self.refiner.due().filter(|_| !alone) else {
                 return Some((out, Step::Plain));
             };
             let mut m = f
@@ -2369,7 +2436,7 @@ impl Refinement {
             out.paintover = true;
             return Some((out, Step::Piggyback(due)));
         }
-        if !pass {
+        if !pass || f.held {
             return None;
         }
         let (m, band) = self.refiner.pending_map()?;
@@ -2377,9 +2444,10 @@ impl Refinement {
         out.mb_dirty = Some(Arc::new(m));
         out.paintover = true;
         out.paintover_final = self.burst.left == 1;
-        out.refine_qp = self.burst.rung();
-        out.refine_tail = self.burst.tail > 0;
-        Some((out, Step::Pass))
+        out.refine_qp = self.burst.qp(busy);
+        let first = out.refine_qp > Some(self.burst.finest);
+        out.refine_tail = self.burst.tail;
+        Some((out, Step::Pass { first }))
     }
 
     fn sent(&mut self, step: Step, stats: &Stats, now: Instant) {
@@ -2391,10 +2459,12 @@ impl Refinement {
                 self.refiner.taken(&due);
                 stats.refines.fetch_add(1, Ordering::Relaxed);
             }
-            Step::Pass => {
+            Step::Pass { first } => {
+                self.first = first;
+                self.passed = now;
                 self.burst.pass(now);
                 stats.paintovers.fetch_add(1, Ordering::Relaxed);
-                match (self.burst.left, self.burst.ladder) {
+                match (self.burst.left, self.burst.by_qp) {
                     (0, true) => self.settling = true,
                     (0, false) => self.refiner.clear_all(),
                     _ => {}
@@ -2725,7 +2795,8 @@ fn capture_loop(
                 paintover: false,
                 paintover_final: false,
                 refine_tail: false,
-                refine_idle: false,
+                held: false,
+                run: None,
                 refine_qp: None,
                 mb_dirty: mb_dirty.map(Arc::new),
                 band,
@@ -2818,7 +2889,8 @@ struct StripeJob {
     target: u32,
     stripes: usize,
     paintover: bool,
-    refine: Option<PassBudget>,
+    refine: Option<Refine>,
+    answer: bool,
     fps: u32,
     /// The cohort's cap: the encoder's opening rate and the governor's frame budget.
     max_fps: u32,
@@ -2841,17 +2913,6 @@ impl StripeJob {
     }
 }
 
-/// A refining pass's QP, what its frame may cost, and what a tail pass after it may on a busy
-/// and on an idle screen (None: uncapped).
-#[derive(Clone, Copy)]
-struct PassBudget {
-    qp: u8,
-    finest: u8,
-    max_bytes: Option<usize>,
-    busy: Option<usize>,
-    idle: Option<usize>,
-}
-
 struct StripeResult {
     i: usize,
     /// Keyframe and the stripe's message (header space first); None: nothing to send.
@@ -2860,10 +2921,8 @@ struct StripeResult {
     failed: bool,
     /// What the failed encode said.
     error: Option<String>,
-    /// A refining pass left something a tail pass could still sharpen, at the tail's budget and
-    /// at the ladder's.
+    /// A refining pass left something another could still sharpen.
     refinable: bool,
-    refinable_small: bool,
 }
 
 /// x264's sliced threads run the same instructions as one thread but take more CPU time: on
@@ -3043,11 +3102,9 @@ fn stripe_worker(
             EncodeOptions {
                 pts_ms: job.ts,
                 force_keyframe: job.force_idr,
-                refine: refine.map(|b| Refine {
-                    qp: b.qp,
-                    max_bytes: b.max_bytes,
-                }),
+                refine,
                 static_mbs: info.as_deref_mut(),
+                answer: job.answer,
             },
         );
         let mut config = None;
@@ -3122,20 +3179,12 @@ fn stripe_worker(
         };
         // Done with the picture before saying so: the capture thread reuses it then.
         drop(job);
-        let can = |b: PassBudget, max_bytes| {
-            s.enc.refinable(Refine {
-                qp: b.finest,
-                max_bytes,
-            })
-        };
-        let (refinable, refinable_small) =
-            refine.map_or((false, false), |b| (can(b, b.idle), can(b, b.busy)));
+        let refinable = refine.is_some_and(|r| s.enc.refinable(r.qp));
         let r = StripeResult {
             i,
             out: res,
             config,
             refinable,
-            refinable_small,
             failed,
             error,
         };
@@ -3210,7 +3259,6 @@ fn encode_loop(
         if !selected.iter().any(|&x| x) {
             if job.refine_qp.is_some() {
                 sh.refinable.store(false, Ordering::Release);
-                sh.refinable_small.store(false, Ordering::Release);
             }
             drop(job);
             finish(force_idr);
@@ -3219,20 +3267,9 @@ fn encode_loop(
         let target = sh.target.load(Ordering::Relaxed);
         let want_crf = if job.paintover { po_crf } else { crf };
         let ts = job.captured_at.duration_since(start).as_millis() as i64;
-        let budget =
-            |ms: usize| (!uncapped).then_some(target as usize * ms / 8 / n * REFINE_PLAN_PCT / 100);
-        let refine = job.refine_qp.map(|qp| {
-            let ms = match job.refine_tail && job.refine_idle {
-                true => REFINE_FRAME_MS,
-                false => REFINE_LADDER_MS,
-            };
-            PassBudget {
-                qp,
-                finest: sh.finest,
-                max_bytes: budget(ms),
-                busy: budget(REFINE_LADDER_MS),
-                idle: budget(REFINE_FRAME_MS),
-            }
+        let refine = job.refine_qp.map(|qp| Refine {
+            qp,
+            max_bytes: (!uncapped).then(|| pass_bytes(target, n, job.run.is_some())),
         });
         // Persistent per-stripe workers keep each encoder's state warm in one core's cache.
         let mut pending = 0;
@@ -3248,6 +3285,7 @@ fn encode_loop(
                     stripes: n,
                     paintover: job.paintover,
                     refine,
+                    answer: job.held,
                     fps,
                     max_fps: sh.cap(),
                     mb_dirty: job.mb_dirty.clone(),
@@ -3260,7 +3298,6 @@ fn encode_loop(
         let mut configs: Vec<Option<StreamConfig>> = (0..n).map(|_| None).collect();
         let mut failed = false;
         let mut refinable = vec![false; n];
-        let mut refinable_small = false;
         for _ in 0..pending {
             if let Ok(r) = done_rx.recv() {
                 failed |= r.failed;
@@ -3268,7 +3305,6 @@ fn encode_loop(
                     *sh.last_error.lock() = Some(e);
                 }
                 refinable[r.i] = r.refinable;
-                refinable_small |= r.refinable_small;
                 fails[r.i] = if r.failed { fails[r.i] + 1 } else { 0 };
                 results[r.i] = r.out;
                 configs[r.i] = r.config;
@@ -3277,7 +3313,6 @@ fn encode_loop(
         if job.refine_qp.is_some() {
             sh.refinable
                 .store(refinable.contains(&true), Ordering::Release);
-            sh.refinable_small.store(refinable_small, Ordering::Release);
         }
         let worst = fails.iter().copied().max().unwrap_or(0);
         sh.failures.store(worst, Ordering::Release);
@@ -3312,7 +3347,7 @@ fn encode_loop(
             // whether or not its blocks are pending any more.
             if refine_qp.is_some() {
                 if selected[i] {
-                    *touched = refinable[i];
+                    *touched = refinable[i] || refine_qp > Some(sh.finest);
                 }
                 continue;
             }

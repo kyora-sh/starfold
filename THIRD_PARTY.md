@@ -17,12 +17,15 @@
   is the AV1 encoder. The build uses upstream libaom main (unreleased, after v3.15.3) at commit
   `d55148739ff4b10542a3d4ec080170d5cf08caf8`. starfold will move to the next release tag.
   The default build (the `libaom` feature) links it statically and stays under starfold's MIT
-  licence. The build applies one patch under libaom's licence to a copy of the git submodule
+  licence. The build applies two patches under libaom's licence to a copy of the git submodule
   `crates/starfold-aom-sys/aom`.
   [0001-scroll-hints.patch](crates/starfold-aom-sys/patches/0001-scroll-hints.patch)
   lets the server pass vertical scroll hints to the encoder at control ID 1000.
   It also turns off `split_for_chroma_detail`, which splits blocks to preserve small coloured
-  details. Licence and patent licence:
+  details.
+  [0002-still-shortcut-after-an-active-map.patch](crates/starfold-aom-sys/patches/0002-still-shortcut-after-an-active-map.patch)
+  keeps libaom's shortcut for still blocks on after a picture that left blocks out. Licence and
+  patent licence:
   [third_party/libaom/LICENSE](third_party/libaom/LICENSE) and
   [third_party/libaom/PATENTS](third_party/libaom/PATENTS); a binary distribution must carry both.
   From libaom's `third_party/` the library also includes **fastfeat** (BSD-3-Clause, Edward

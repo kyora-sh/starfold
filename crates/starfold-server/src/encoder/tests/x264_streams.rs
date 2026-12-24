@@ -149,6 +149,7 @@ fn stream(cfg: &EncoderConfig, scene: &str) -> Vec<u8> {
                 qp,
                 max_bytes: None,
             }),
+            ..Default::default()
         };
         let units = enc.encode(&p.view(), opts).unwrap();
         assert!(

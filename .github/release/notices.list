@@ -10,4 +10,5 @@ third_party/libaom/LICENSE libaom-LICENSE.txt all
 third_party/libaom/PATENTS libaom-PATENTS.txt all
 third_party/libaom/LICENSE-fastfeat libaom-LICENSE-fastfeat.txt all
 crates/starfold-aom-sys/patches/0001-scroll-hints.patch libaom-0001-scroll-hints.patch all
+crates/starfold-aom-sys/patches/0002-still-shortcut-after-an-active-map.patch libaom-0002-still-shortcut-after-an-active-map.patch all
 third_party/libaom/LICENSE-x86inc libaom-LICENSE-x86inc.txt all

@@ -503,8 +503,9 @@ pub struct Hub {
     /// Wakes the capture thread (acks, joins, keyframe requests).
     pub waker: Wake,
     pub input: Mutex<Option<std::sync::mpsc::Sender<crate::input::InputEvent>>>,
-    /// When input last went to the desktop, and when a key last did.
-    pub input_at: Mutex<Option<Instant>>,
+    /// When a key press, a click or the wheel last went to the desktop, after when the input
+    /// without a break before it began, and when a key did.
+    pub input_at: Mutex<Option<(Instant, Instant)>>,
     pub key_at: Mutex<Option<Instant>>,
     pub last_clipboard: Mutex<Option<String>>,
     /// Desktop size a client asked for (dynamic resolution), applied by the video thread.
@@ -593,8 +594,21 @@ impl Hub {
     }
 
     pub fn note_input_at(&self, ev: &crate::input::InputEvent, now: Instant) {
-        *self.input_at.lock() = Some(now);
-        if matches!(ev, crate::input::InputEvent::Key { .. }) {
+        use crate::input::InputEvent::*;
+        if matches!(
+            ev,
+            Key { down: true, .. } | Button { down: true, .. } | Scroll { .. } | ScrollPx { .. }
+        ) {
+            let mut at = self.input_at.lock();
+            let first = at.map_or(now, |(first, last)| {
+                match now.saturating_duration_since(last) < crate::video::INPUT_GAP {
+                    true => first,
+                    false => now,
+                }
+            });
+            *at = Some((first, now));
+        }
+        if matches!(ev, Key { .. }) {
             *self.key_at.lock() = Some(now);
         }
     }

@@ -18,10 +18,10 @@ pub use kept::set_x264_stored_screens;
 
 #[cfg(x264_scroll_hints)]
 use super::scroll::Scroll;
-use super::sharpness::Sharpness;
+use super::sharpness::{Parts, Sharpness, UNKNOWN_QP};
 use super::{
     AccessUnit, ColorInfo, EncodeError, EncodeOptions, EncoderConfig, FrameView, RateConfig,
-    Refine, VideoEncoder,
+    VideoEncoder,
 };
 use std::ffi::CString;
 use std::ptr;
@@ -41,9 +41,9 @@ const REFINE_CRF_MAX: f32 = 0.1;
 /// may still sit below it (sliced threads can lower one before slice 0 has set its first row's
 /// QP), so the QP is an upper bound, not an exact one.
 const REFINE_HELD: f64 = 1.5;
-/// What a frame outside a pass records for the blocks it coded: unknown, above any QP a pass
-/// can aim for (51 at most). VBV's row control may have raised them up to x264's emergency QPs.
-const MOTION_QP: i32 = 52;
+/// The fewest QP steps a pass goes down. In our recordings 3 took longer on a thin link, and 6
+/// ended slightly softer.
+const PASS_STEPS: i32 = 4;
 /// Under CAVLC without High profile x264 re-codes a block at QP + 1 when a level overflows the
 /// escape code (`encoder.c` "CAVLC level code overflow"), outside rate control. No 8-bit level
 /// reaches the overflow at QP 10 or above, luma and chroma alike; this keeps a margin.
@@ -83,6 +83,17 @@ pub struct X264 {
 }
 
 unsafe impl Send for X264 {}
+
+/// The QP each of a picture's `mbs` macroblocks was coded at, where x264 has starfold's patches
+/// and keeps track of it.
+fn coded_qps(_pic: &ffi::x264_picture_t, _mbs: usize) -> Option<&[u8]> {
+    #[cfg(x264_coded_qp)]
+    if !_pic.mb_qp.is_null() {
+        // Valid until the next call into x264.
+        return Some(unsafe { std::slice::from_raw_parts(_pic.mb_qp, _mbs) });
+    }
+    None
+}
 
 /// The streams compared with stock x264's, which has no true QP.
 #[cfg(x264_true_qp)]
@@ -186,6 +197,10 @@ impl X264 {
             ffi::x264_encoder_parameters(h, &mut applied);
             let cavlc_chroma_offset =
                 (applied.b_cabac == 0).then_some(applied.analyse.i_chroma_qp_offset);
+            #[cfg(x264_held)]
+            let holds = applied.analyse.b_mb_info_true_qp != 0;
+            #[cfg(not(x264_held))]
+            let holds = false;
             let mut pic: ffi::x264_picture_t = std::mem::zeroed();
             ffi::x264_picture_init(&mut pic);
             pic.img.i_csp = ffi::X264_CSP_I420 as i32;
@@ -199,8 +214,14 @@ impl X264 {
                 width: cfg.width,
                 height: cfg.height,
                 sharpness: Sharpness::new(
-                    cfg.width.div_ceil(16) as usize * cfg.height.div_ceil(16) as usize,
+                    cfg.width.div_ceil(16) as usize,
+                    cfg.height.div_ceil(16) as usize,
                     (cfg.best_quality.round() as i32).clamp(12, 51),
+                    Parts {
+                        area: holds.then_some(1),
+                        steps: if holds { PASS_STEPS } else { 1 },
+                        whole_at: None,
+                    },
                 ),
                 maps: Default::default(),
                 #[cfg(x264_scroll_hints)]
@@ -340,9 +361,8 @@ impl VideoEncoder for X264 {
             kept.update(p, opts.static_mbs.as_deref().filter(|_| !idr));
         }
         let refine = opts.refine.filter(|_| !idr);
-        let fixed = refine.and_then(|r| self.sharpness.pick(r));
+        let fixed = refine.and_then(|r| self.sharpness.pass(r));
         if refine.is_some() && fixed.is_none() {
-            self.sharpness.skipped();
             return Ok(Vec::new());
         }
         if let Some(r) = refine {
@@ -366,15 +386,33 @@ impl VideoEncoder for X264 {
                 ffi::X264_TYPE_AUTO as i32
             };
             self.pic.i_qpplus1 = fixed.map_or(0, |q| q + 1);
-            // X264_MBINFO_CONSTANT (1) on unchanged macroblocks lets x264 skip their
-            // analysis.
+            // X264_MBINFO_CONSTANT on unchanged macroblocks lets x264 skip their analysis.
             let static_mbs = opts.static_mbs.as_deref().map(|m| &m[..mbs]);
-            self.pic.prop.mb_info = static_mbs.map_or(ptr::null_mut(), |m| {
+            // Nothing has changed since the last picture when a pass comes.
+            #[cfg(x264_held)]
+            let held = fixed.and_then(|_| self.sharpness.held());
+            #[cfg(not(x264_held))]
+            let held: Option<&[bool]> = None;
+            self.pic.prop.mb_info = ptr::null_mut();
+            if held.is_some() || static_mbs.is_some() {
                 self.maps.swap(0, 1);
-                self.maps[0].clear();
-                self.maps[0].extend_from_slice(m);
-                self.maps[0].as_mut_ptr()
-            });
+                let map = &mut self.maps[0];
+                map.clear();
+                match (held, static_mbs) {
+                    #[cfg(x264_held)]
+                    (Some(held), _) => map.extend(held.iter().map(|&h| match h {
+                        true => (ffi::X264_MBINFO_CONSTANT | ffi::X264_MBINFO_HELD) as u8,
+                        false => ffi::X264_MBINFO_CONSTANT as u8,
+                    })),
+                    (_, still) => map.extend(
+                        still
+                            .unwrap_or_default()
+                            .iter()
+                            .map(|&s| (s != 0) as u8 * ffi::X264_MBINFO_CONSTANT as u8),
+                    ),
+                }
+                self.pic.prop.mb_info = map.as_mut_ptr();
+            }
             self.pic.prop.mb_info_free = None;
             // Strictly increasing pts even if the wall clock stalls.
             self.pts = opts.pts_ms.max(self.pts + 1);
@@ -441,29 +479,29 @@ impl VideoEncoder for X264 {
             if let Some(kept) = self.kept.as_mut().filter(|_| size > 0) {
                 kept.coded(self.pts, pic_out.i_pts, plan, pic_out.b_keyframe != 0);
             }
-            if size > 0 {
-                match fixed {
-                    // A pass counts only where no block can be above its QP; otherwise the
-                    // picture stays as coarse as it was for the next one.
-                    Some(qp)
-                        if self.uniform()
-                            && self.overflow_free(qp)
-                            && (self.param.rc.i_vbv_max_bitrate == 0
-                                || pic_out.prop.f_crf_avg >= REFINE_HELD) =>
-                    {
-                        self.sharpness.refined(qp, size as usize)
-                    }
-                    Some(_) => {}
-                    None => {
-                        let key = pic_out.b_keyframe != 0;
-                        let map = static_mbs.filter(|_| !key);
-                        self.sharpness.moved(MOTION_QP, map);
-                        // x264 may code a still block beside a moving one again.
-                        #[cfg(x264_coded_qp)]
-                        if (key || map.is_some()) && !pic_out.mb_qp.is_null() {
-                            let qps = std::slice::from_raw_parts(pic_out.mb_qp, mbs);
-                            self.sharpness.coded(qps, map);
-                        }
+            let coded = coded_qps(&pic_out, mbs).filter(|_| size > 0);
+            match fixed {
+                // Every block a pass took is at its QP only where nothing can have raised one.
+                Some(qp)
+                    if size > 0
+                        && self.uniform()
+                        && self.overflow_free(qp)
+                        && (self.param.rc.i_vbv_max_bitrate == 0
+                            || pic_out.prop.f_crf_avg >= REFINE_HELD) =>
+                {
+                    self.sharpness.refined(qp, size as usize)
+                }
+                Some(_) => match coded {
+                    Some(qps) => self.sharpness.coded(qps, None),
+                    None => self.sharpness.missed(),
+                },
+                None => {
+                    let key = pic_out.b_keyframe != 0;
+                    let map = static_mbs.filter(|_| !key);
+                    self.sharpness.moved(UNKNOWN_QP, map);
+                    // x264 may code a still block beside a moving one again.
+                    if let Some(qps) = coded.filter(|_| key || map.is_some()) {
+                        self.sharpness.coded(qps, map);
                     }
                 }
             }
@@ -498,8 +536,8 @@ impl VideoEncoder for X264 {
     }
 
     /// Never with adaptive quantisation: no pass could count, so tails would only repeat.
-    fn refinable(&self, r: Refine) -> bool {
-        self.uniform() && self.sharpness.pick(r).is_some()
+    fn refinable(&self, qp: u8) -> bool {
+        self.uniform() && self.sharpness.refinable(qp)
     }
 }
 

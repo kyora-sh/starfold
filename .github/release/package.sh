@@ -37,9 +37,7 @@ starfold-x264-*) x264=1 ;;
 *) x264=0 ;;
 esac
 
-for link in $(grep -o -E '\]\([^)#]+\)' "$root/THIRD_PARTY.md" | sed 's/^](//; s/)$//' | grep -v -E '^[a-z]+:'); do
-	awk -v l="$link" '$1 == l { f = 1 } END { exit !f }' "$here/notices.list" || fail "THIRD_PARTY.md links $link, which notices.list doesn't name"
-done
+"$here/check-notices.sh"
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
@@ -109,7 +107,7 @@ Check them there with sha256sum -c *.sha256 (macOS: shasum -a 256 -c *.sha256).
 
 Native Linux build
 Install Rust and the native dependencies in README.md. From the archive root,
-restore libaom and unpack its patch and the locked Rust crates.
+restore libaom and unpack its patches and the locked Rust crates.
   mkdir -p crates/starfold-aom-sys/aom
   tar -xzf ../${aom#*/} -C crates/starfold-aom-sys/aom
   tar -xzf ../starfold-aom-sys-patches.tar.gz -C crates/starfold-aom-sys

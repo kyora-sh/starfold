@@ -1,0 +1,91 @@
+From db66b4ed0a4c709402af011d8737a9d927d0d417 Mon Sep 17 00:00:00 2001
+From: Elia <83713217+eliahilse@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 13:00:00 +0100
+Subject: [PATCH 16/16] Let the caller hold back constant macroblocks
+
+A picture at a forced QP is there to sharpen, and it sharpens every constant
+macroblock that is coarser. On a thin link the whole picture can be too much for
+one frame. X264_MBINFO_HELD marks the ones to copy instead. They keep the QP they
+were coded at, so a later picture still finds them. The few that can't be a P_SKIP
+with a zero vector are still coded at the picture's QP. It needs b_mb_info_true_qp;
+without the flag the stream is unchanged.
+---
+ encoder/analyse.c     | 2 +-
+ encoder/encoder.c     | 4 ++--
+ encoder/ratecontrol.h | 7 ++++---
+ x264.h                | 4 ++++
+ 4 files changed, 11 insertions(+), 6 deletions(-)
+
+diff --git a/encoder/analyse.c b/encoder/analyse.c
+index 9538aad..1bb6502 100644
+--- a/encoder/analyse.c
++++ b/encoder/analyse.c
+@@ -3099,7 +3099,7 @@ intra_analysis:
+             if( h->fdec->mb_info && (h->fdec->mb_info[h->mb.i_mb_xy]&X264_MBINFO_CONSTANT) )
+             {
+                 if( !SLICE_MBAFF && (h->fdec->i_frame - h->fref[0][0]->i_frame) == 1 && !h->sh.b_weighted_pred &&
+-                    x264_constant_is_copied( h->fref[0][0]->effective_qp[h->mb.i_mb_xy], X264_MIN( h->mb.i_qp, QP_MAX_SPEC ), x264_ratecontrol_sharpens( h ) ) )
++                    x264_constant_is_copied( h->fref[0][0]->effective_qp[h->mb.i_mb_xy], h->fdec->mb_info[h->mb.i_mb_xy], X264_MIN( h->mb.i_qp, QP_MAX_SPEC ), x264_ratecontrol_sharpens( h ) ) )
+                 {
+                     h->mb.i_partition = D_16x16;
+                     /* Use the P-SKIP MV if we can... */
+diff --git a/encoder/encoder.c b/encoder/encoder.c
+index 064041e..c9ebe9f 100644
+--- a/encoder/encoder.c
++++ b/encoder/encoder.c
+@@ -2902,7 +2902,7 @@ static int macroblock_skip_constant( x264_t *h, int mb_x, int mb_y )
+         qp = abs(qp - h->mb.i_last_qp) == 1 ? h->mb.i_last_qp : qp;
+     /* The full path compares against the QP x264_mb_analyse_init_qp codes with, which an
+      * emergency QP above QP_MAX_SPEC only sets lambda from; it stores the QP it analysed at. */
+-    if( !x264_constant_is_copied( h->fref[0][0]->effective_qp[mb_xy], X264_MIN( qp, QP_MAX_SPEC ), x264_ratecontrol_sharpens( h ) ) )
++    if( !x264_constant_is_copied( h->fref[0][0]->effective_qp[mb_xy], h->fdec->mb_info[mb_xy], X264_MIN( qp, QP_MAX_SPEC ), x264_ratecontrol_sharpens( h ) ) )
+         return 0;
+     h->fdec->effective_qp[mb_xy] = h->param.analyse.b_mb_info_true_qp ? h->fref[0][0]->effective_qp[mb_xy] : qp;
+ 
+@@ -2977,7 +2977,7 @@ static int macroblock_skip_constant_run( x264_t *h, int mb_x, int mb_y )
+     const int sharpens = x264_ratecontrol_sharpens( h );
+     const int end = X264_MIN( row + h->mb.i_mb_width - 1, h->sh.i_last_mb );
+     int last = mb_xy;
+-    while( last < end && (info[last] & X264_MBINFO_CONSTANT) && x264_constant_is_copied( ref_qp[last], max_qp, sharpens ) )
++    while( last < end && (info[last] & X264_MBINFO_CONSTANT) && x264_constant_is_copied( ref_qp[last], info[last], max_qp, sharpens ) )
+         last++;
+     const int count = last - mb_xy - 1;
+     if( count <= 0 )
+diff --git a/encoder/ratecontrol.h b/encoder/ratecontrol.h
+index 4d0111b..da67a23 100644
+--- a/encoder/ratecontrol.h
++++ b/encoder/ratecontrol.h
+@@ -77,11 +77,12 @@ int  x264_ratecontrol_qp( x264_t * );
+ #define x264_ratecontrol_sharpens x264_template(ratecontrol_sharpens)
+ int  x264_ratecontrol_sharpens( x264_t *h );
+ /* Whether a constant macroblock with this effective_qp in the reference is copied at qp: if it
+- * was coded no coarser. When the picture sharpens, one with a residual is coded again at its own
++ * was coded no coarser, or its mb_info holds it back. When the picture sharpens, one with a residual is coded again at its own
+  * QP, where another look can still improve it. */
+-static ALWAYS_INLINE int x264_constant_is_copied( int effective_qp, int qp, int b_sharpens )
++static ALWAYS_INLINE int x264_constant_is_copied( int effective_qp, int info, int qp, int b_sharpens )
+ {
+-    return (effective_qp & (EFFECTIVE_QP_RESIDUAL-1)) + (b_sharpens && (effective_qp & EFFECTIVE_QP_RESIDUAL)) <= qp;
++    return (info & X264_MBINFO_HELD) ||
++           (effective_qp & (EFFECTIVE_QP_RESIDUAL-1)) + (b_sharpens && (effective_qp & EFFECTIVE_QP_RESIDUAL)) <= qp;
+ }
+ #define x264_ratecontrol_mb_qp x264_template(ratecontrol_mb_qp)
+ int  x264_ratecontrol_mb_qp( x264_t *h );
+diff --git a/x264.h b/x264.h
+index 39f6e9f..c6a7fb7 100644
+--- a/x264.h
++++ b/x264.h
+@@ -859,6 +859,10 @@ typedef struct x264_image_properties_t
+ 
+     /* The macroblock is constant and remains unchanged from the previous frame. */
+     #define X264_MBINFO_CONSTANT   (1U<<0)
++    /* With X264_MBINFO_CONSTANT and analyse.b_mb_info_true_qp: the macroblock is copied however
++     * coarse it was coded, and keeps that QP for a later picture to sharpen. One that can't be a
++     * P_SKIP with a zero vector still codes a residual. */
++    #define X264_MBINFO_HELD       (1U<<1)
+     /* More flags may be added in the future. */
+ 
+     /* one value per macroblock in raster order: how many rows further down
+-- 
+2.43.0
+

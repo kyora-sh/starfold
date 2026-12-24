@@ -337,7 +337,7 @@ fn a_return_to_a_kept_screen_takes_few_bytes() {
                 pts_ms: n * 33,
                 force_keyframe: n == 0 || n == 7000,
                 static_mbs: Some(&mut map),
-                refine: None,
+                ..Default::default()
             };
             for au in enc.encode(&p.view(), opts).unwrap() {
                 if stored {
@@ -397,6 +397,7 @@ fn kept_screens_outlast_rate_changes_and_paint_overs() {
                     force_keyframe: n == 0,
                     static_mbs: Some(&mut map),
                     refine,
+                    ..Default::default()
                 };
                 for au in enc.encode(&screens[on].view(), opts).unwrap() {
                     if stored {

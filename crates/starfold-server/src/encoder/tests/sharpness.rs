@@ -1,0 +1,259 @@
+//! What a pass takes of a picture, and what the passes before it teach the next one.
+
+use super::super::sharpness::{Parts, Sharpness, UNKNOWN_QP};
+use super::Refine;
+
+const COLS: usize = 40;
+const ROWS: usize = 25;
+const BLOCKS: Parts = Parts {
+    area: Some(1),
+    steps: 4,
+    whole_at: None,
+};
+const TILES: Parts = Parts {
+    area: Some(4),
+    steps: UNKNOWN_QP,
+    whole_at: Some(12),
+};
+const WHOLE: Parts = Parts {
+    area: None,
+    steps: 1,
+    whole_at: None,
+};
+
+fn at(qp: i32, parts: Parts) -> Sharpness {
+    Sharpness::new(COLS, ROWS, qp, parts)
+}
+
+fn budget(max_bytes: usize) -> Refine {
+    Refine {
+        qp: 12,
+        max_bytes: Some(max_bytes),
+    }
+}
+
+/// The blocks the pass just planned takes.
+fn taken(s: &Sharpness) -> Vec<usize> {
+    let held = s.held().unwrap();
+    (0..held.len()).filter(|&i| !held[i]).collect()
+}
+
+/// A change map for blocks `changed`.
+fn map(changed: std::ops::Range<usize>) -> Vec<u8> {
+    let mut m = vec![1; COLS * ROWS];
+    m[changed].fill(0);
+    m
+}
+
+#[test]
+fn a_pass_goes_as_low_as_its_budget_allows() {
+    let mut s = at(24, BLOCKS);
+    assert_eq!(s.pass(budget(1_000_000)), Some(12));
+    assert_eq!(s.pass(budget(30_000)), Some(18));
+    assert_eq!(s.pass(budget(20_000)), Some(20));
+    assert_eq!(taken(&s).len(), COLS * ROWS);
+    // A coarse picture sharpens far further for the same bytes.
+    assert_eq!(at(48, BLOCKS).pass(budget(30_000)), Some(35));
+    let unlimited = Refine {
+        qp: 16,
+        max_bytes: None,
+    };
+    assert_eq!(s.pass(unlimited), Some(16));
+}
+
+#[test]
+fn a_pass_too_large_for_its_budget_takes_what_fits() {
+    let mut s = at(24, BLOCKS);
+    assert_eq!(s.pass(budget(10_000)), Some(20));
+    assert_eq!(taken(&s), Vec::from_iter(0..500));
+    assert_eq!(s.pass(budget(1)), Some(20));
+    assert_eq!(taken(&s), [0], "one block at least");
+    // What it left out comes next.
+    s.pass(budget(10_000));
+    s.refined(20, 0);
+    s.pass(budget(10_000));
+    assert_eq!(taken(&s), Vec::from_iter(500..1000));
+}
+
+#[test]
+fn a_pass_leaves_out_what_is_as_sharp_already() {
+    let mut s = at(18, BLOCKS);
+    s.moved(24, Some(&map(100..140)));
+    assert_eq!(s.pass(budget(800)), Some(20));
+    assert_eq!(taken(&s), Vec::from_iter(100..140));
+}
+
+#[test]
+fn parts_start_at_the_last_change() {
+    let mut s = at(24, BLOCKS);
+    s.moved(24, Some(&map(10 * COLS..13 * COLS)));
+    s.pass(budget(5 * COLS * 4 * 5));
+    assert_eq!(taken(&s), Vec::from_iter(9 * COLS..14 * COLS));
+}
+
+#[test]
+fn an_encoder_that_codes_areas_whole_gets_them_whole() {
+    let mut s = at(24, TILES);
+    assert_eq!(s.pass(budget(1)), Some(12));
+    let tile = (0..4).flat_map(|y| (0..4).map(move |x| y * COLS + x));
+    assert_eq!(taken(&s), Vec::from_iter(tile));
+}
+
+/// Frames smear the edges of blocks they leave out, so the last pass is over everything.
+#[test]
+fn the_last_pass_of_an_encoder_that_smears_takes_the_whole_picture() {
+    let mut s = at(12, TILES);
+    s.moved(24, Some(&map(0..8)));
+    let first = Refine {
+        qp: 20,
+        ..budget(1_000_000)
+    };
+    assert_eq!(s.pass(first), Some(20));
+    assert_eq!(taken(&s).len(), 32, "not the last one yet");
+    assert_eq!(s.pass(budget(1)), Some(12));
+    assert_eq!(taken(&s).len(), 16, "one of two areas");
+    s.refined(12, 0);
+    for max_bytes in [1, 1_000_000] {
+        assert_eq!(s.pass(budget(max_bytes)), Some(12));
+        assert_eq!(taken(&s).len(), COLS * ROWS);
+    }
+}
+
+#[test]
+fn an_encoder_without_parts_takes_the_smallest_step_whatever_it_costs() {
+    let mut s = at(24, WHOLE);
+    assert_eq!(s.pass(budget(10_000)), Some(22));
+    assert_eq!(s.pass(budget(1)), Some(23));
+    assert!(s.held().is_none());
+    s.refined(23, 0);
+    assert!(s.qp.iter().all(|&q| q == 23));
+}
+
+/// As long as frames cost what was expected, no pass but one over a single area goes over its
+/// budget, and the picture gets there.
+#[test]
+fn passes_reach_the_finest_qp_within_their_budget() {
+    for (parts, area) in [(BLOCKS, 1), (TILES, 16)] {
+        for max_bytes in [500, 5_000, 50_000] {
+            let mut s = at(0, parts);
+            for (i, q) in s.qp.iter_mut().enumerate() {
+                *q = 12 + (i * 7919 % 41) as u8;
+            }
+            let mut passes = 0;
+            while s.refinable(12) {
+                let before = s.qp.clone();
+                let qp = s.pass(budget(max_bytes)).unwrap();
+                let mut taken = taken(&s);
+                taken.retain(|&i| before[i] as i32 > qp);
+                let price = |q: i32| (qp + 1..=q).map(|q| ((53 - q) as f64 / 24.0).min(1.0));
+                let cost: f64 = taken.iter().flat_map(|&i| price(before[i] as i32)).sum();
+                assert!(
+                    taken.len() <= area || cost * 5.0 <= max_bytes as f64 + 1e-6,
+                    "pass {passes} at {qp}: {} blocks, {cost}",
+                    taken.len()
+                );
+                s.refined(qp, 0);
+                passes += 1;
+                assert!(passes < 2_000, "still at it");
+            }
+            assert!(s.qp.iter().all(|&q| q == 12));
+        }
+    }
+}
+
+#[test]
+fn the_estimate_learns_from_what_frames_cost() {
+    let mut s = at(24, WHOLE);
+    assert_eq!(s.pass(budget(10_000)), Some(22));
+    // More than expected counts at once, up to the most a screen costs.
+    s.refined(22, 80_000);
+    assert_eq!(s.pass(budget(30_000)), Some(20));
+    // Cheaper than expected counts by half; next to nothing doesn't count.
+    s.refined(20, 2_000);
+    assert_eq!(s.pass(budget(16_000)), Some(18));
+    s.refined(18, 13);
+    assert_eq!(s.pass(budget(16_000)), Some(16));
+}
+
+#[test]
+fn the_estimate_counts_every_block_still_coarse() {
+    let mut s = at(12, WHOLE);
+    s.moved(24, Some(&map(0..100)));
+    assert_eq!(s.pass(budget(1_000)), Some(22));
+    // A region that went still earlier still counts when another one stops later.
+    s.moved(24, Some(&map(100..1000)));
+    assert_eq!(s.pass(budget(10_000)), Some(22));
+    // A pass that only got part of the way leaves all of it that coarse, however small
+    // the next stop is.
+    s.refined(20, 0);
+    s.moved(24, Some(&map(0..1)));
+    assert_eq!(s.pass(budget(5_000)), Some(20));
+    assert_eq!(s.pass(budget(5_020)), Some(19));
+    // A map that doesn't match counts as everything.
+    let mut s = at(12, WHOLE);
+    s.moved(24, Some(&[0; 10]));
+    assert!(s.qp.iter().all(|&q| q == 24));
+    s.pass(budget(1_000_000));
+    s.refined(12, 0);
+    assert_eq!(s.pass(budget(1_000_000)), None, "nothing left to sharpen");
+}
+
+/// What changes in an area coded as one leaves all of it coarser, still blocks included.
+#[test]
+fn a_change_counts_for_all_of_its_area() {
+    let mut s = at(12, TILES);
+    s.moved(UNKNOWN_QP, Some(&map(5 * COLS + 6..5 * COLS + 7)));
+    let tile = (4..8).flat_map(|y| (4..8).map(move |x| y * COLS + x));
+    let coarse = (0..COLS * ROWS).filter(|&i| s.qp[i] > 12);
+    assert_eq!(Vec::from_iter(coarse), Vec::from_iter(tile));
+}
+
+/// An encoder may never get a block to the QP it was asked for. Passes end once enough of them
+/// in a row brought nothing, until the picture moves again.
+#[test]
+fn passes_that_bring_nothing_end() {
+    let passes = |s: &mut Sharpness| {
+        (0..100)
+            .take_while(|_| s.refinable(12).then(|| s.missed()).is_some())
+            .count()
+    };
+    let mut s = at(24, BLOCKS);
+    assert_eq!(passes(&mut s), 8);
+    s.moved(24, None);
+    assert_eq!(passes(&mut s), 8);
+}
+
+/// The first pass after the picture moved counts like every other.
+#[cfg(feature = "x264")]
+#[test]
+fn passes_that_leave_every_qp_as_it_was_end() {
+    let mut s = at(24, BLOCKS);
+    s.moved(24, None);
+    let mut passes = 0;
+    while s.pass(budget(1_000_000)).is_some() {
+        s.coded(&[24; COLS * ROWS], None);
+        passes += 1;
+        assert!(passes < 100);
+    }
+    assert_eq!(passes, 8);
+}
+
+#[cfg(feature = "x264")]
+#[test]
+fn passes_that_end_no_sharper_than_the_best_one_end() {
+    let mut s = at(24, BLOCKS);
+    s.moved(UNKNOWN_QP, None);
+    s.coded(&[20; COLS * ROWS], None);
+    let mut passes = 0;
+    while s.refinable(12) {
+        s.coded(&[[19, 20][passes % 2]; COLS * ROWS], None);
+        passes += 1;
+        assert!(passes < 100);
+    }
+    assert_eq!(passes, 9);
+    // Bit 7 marks a residual, and emergency QPs are above 51.
+    s.coded(&[0x80 | 14; COLS * ROWS], None);
+    assert!(s.qp.iter().all(|&q| q == 14));
+    s.coded(&[69; COLS * ROWS], None);
+    assert!(s.qp.iter().all(|&q| q as i32 == UNKNOWN_QP));
+}
