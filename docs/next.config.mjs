@@ -8,8 +8,11 @@ const config = {
 	reactStrictMode: true,
 	turbopack: { root: import.meta.dirname },
 	outputFileTracingRoot: import.meta.dirname,
+	async redirects() {
+		return [{ source: '/', destination: '/docs', permanent: false }];
+	},
 	async rewrites() {
-		return [{ source: '/:path*.mdx', destination: '/llms.mdx/:path*' }];
+		return [{ source: '/docs/:path*.mdx', destination: '/llms.mdx/:path*' }];
 	},
 };
 

@@ -3,7 +3,7 @@ title: HTTP API
 description: Screenshots, waiting for the screen, mouse and keyboard input, and recordings over plain HTTP.
 ---
 
-Every route takes the same password as the page: `curl -u ":$STARFOLD_PASSWORD"` or `Authorization: Bearer <password>`. The examples assume a server started with `STARFOLD_PASSWORD` set, on port 6901. The [TypeScript](/sdk/typescript) and [Python](/sdk/python) clients wrap all of this.
+Every route takes the same password as the page: `curl -u ":$STARFOLD_PASSWORD"` or `Authorization: Bearer <password>`. The examples assume a server started with `STARFOLD_PASSWORD` set, on port 6901. The [TypeScript](../sdk/typescript.mdx) and [Python](../sdk/python.mdx) clients wrap all of this.
 
 | Route                                                         |                                                                       |
 | ------------------------------------------------------------- | --------------------------------------------------------------------- |
@@ -100,8 +100,8 @@ curl -u ":$STARFOLD_PASSWORD" -o clip.mp4 -X POST "localhost:6901/record/stop?id
 
 A recording is the stream starfold sends to viewers, saved as MP4 without re-encoding: H.264 from an H.264 encoder, AV1 from an AV1 one. It doesn't include the cursor, which viewers draw, except on macOS when the cursor is in the video. Only the holder of the id that start returned can stop a recording or get its clip: treat the id like a secret.
 
-[Recordings](/server/recordings) has the limits, the disk space a recording reserves, what it costs, players for AV1 clips and what `format=zip` returns.
+[Recordings](./recordings.mdx) has the limits, the disk space a recording reserves, what it costs, players for AV1 clips and what `format=zip` returns.
 
 ## Files
 
-File transfer is off unless `--files-root` names a folder. Every path is resolved beneath that folder, and symlinks are never followed. Uploads go to `--upload-dir` (default `Downloads`, under the root) and never replace an existing file. [File transfer](/server/files) has the rules in full. The clients' `filesList`/`files_list`, `filesDownload`/`files_download` and `filesUpload`/`files_upload` wrap these routes.
+File transfer is off unless `--files-root` names a folder. Every path is resolved beneath that folder, and symlinks are never followed. Uploads go to `--upload-dir` (default `Downloads`, under the root) and never replace an existing file. [File transfer](./files.mdx) has the rules in full. The clients' `filesList`/`files_list`, `filesDownload`/`files_download` and `filesUpload`/`files_upload` wrap these routes.

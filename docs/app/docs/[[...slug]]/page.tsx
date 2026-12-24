@@ -1,3 +1,4 @@
+import type { ComponentProps } from 'react';
 import type { Metadata } from 'next';
 import { notFound } from 'next/navigation';
 import {
@@ -10,17 +11,26 @@ import {
 } from 'fumadocs-ui/layouts/docs/page';
 import { createRelativeLink } from 'fumadocs-ui/mdx';
 import { getMDXComponents } from '@/components/mdx';
+import { base } from '@/lib/layout.shared';
 import { repo } from '@/lib/packages';
 import { source } from '@/lib/source';
 
 type Params = { slug?: string[] };
+
+/** The pages link to each other by file, as on GitHub; fumadocs resolves only paths that start with ./ */
+function linkFrom(page: NonNullable<ReturnType<typeof source.getPage>>) {
+	const Link = createRelativeLink(source, page);
+	return ({ href, ...props }: ComponentProps<'a'>) => (
+		<Link {...props} href={href?.replace(/^\.\.\//, './../')} />
+	);
+}
 
 export default async function Page({ params }: { params: Promise<Params> }) {
 	const { slug } = await params;
 	const page = source.getPage(slug);
 	if (!page) notFound();
 	const MDX = page.data.body;
-	const markdownUrl = `${page.url === '/' ? '/index' : page.url}.mdx`;
+	const markdownUrl = `${page.url === base ? `${base}/index` : page.url}.mdx`;
 
 	return (
 		<DocsPage toc={page.data.toc} full={page.data.full}>
@@ -36,9 +46,7 @@ export default async function Page({ params }: { params: Promise<Params> }) {
 				/>
 			</div>
 			<DocsBody>
-				<MDX
-					components={getMDXComponents({ a: createRelativeLink(source, page) })}
-				/>
+				<MDX components={getMDXComponents({ a: linkFrom(page) })} />
 			</DocsBody>
 		</DocsPage>
 	);

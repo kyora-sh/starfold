@@ -1,6 +1,6 @@
 ---
 title: Browser client
-description: The page the server serves, and mount() to show a starfold desktop inside a page of your own.
+description: The page the server serves, which browsers it works in, and mount() to show a starfold desktop inside a page of your own.
 ---
 
 ## The server's own page
@@ -15,7 +15,26 @@ Every server serves its client at `/`: open the link it prints. The page takes t
 | `?view=1:1`         | start in the [1:1 view](#11-view)                                                                  |
 | `?framed=1`         | for a server started with `--framed`                                                               |
 
+The page draws the desktop before it opens audio: that waits for the first picture, for 2 s without one, or for the first click or key press.
+
 A page that embeds it in an iframe can wait for the `starfold:firstframe` event on `window` rather than `load`.
+
+## Which browsers work
+
+Any browser with WebCodecs, on an HTTPS page or on `localhost`:
+
+| Browser                                                                | Works |
+| ---------------------------------------------------------------------- | ----- |
+| Chrome, Edge and other Chromium browsers 94+, desktop and Android      | Yes   |
+| Firefox 130+, desktop                                                  | Yes   |
+| Safari 16.4+ and any browser on iPhone or iPad (sound needs Safari 26) | Yes   |
+| Firefox for Android                                                    | No    |
+
+The versions are those with WebCodecs' `VideoDecoder` in [MDN's browser compatibility data](https://github.com/mdn/browser-compat-data/blob/main/api/VideoDecoder.json).
+
+Where the stream is AV1 (the default build on a host without hardware H.264), the viewer needs a protocol 2 client, such as starfold's own web page. Its WebCodecs decodes AV1 in current Chrome, Edge and Firefox, and in Safari, or any browser on iPhone or iPad, on a device whose hardware decodes AV1. Where WebCodecs can't, the page decodes AV1 with dav1d compiled to WebAssembly, on the CPU: on 4 vCPUs it holds 30 fps up to 1600x900 in Chromium and about 26 fps at 1080p (29 in Firefox, 30 in WebKit). For less load on the viewer, use the x264 build or a host with hardware H.264.
+
+Phones and tablets get touch input and an on-screen keyboard.
 
 ## 1:1 view
 
@@ -51,7 +70,7 @@ const desktop = mount(document.getElementById('desktop')!, {
 desktop.unmount();
 ```
 
-`mount()` throws on a page that isn't a secure context (HTTPS or `localhost`) or in a browser without OffscreenCanvas. The server has to let the page's site connect: start it with `--allowed-origins` naming that site (see [Auth and network](/server/auth-and-network#hosts-and-origins)).
+`mount()` throws on a page that isn't a secure context (HTTPS or `localhost`) or in a browser without OffscreenCanvas. The server has to let the page's site connect: start it with `--allowed-origins` naming that site (see [Auth and network](./server/auth-and-network.mdx#hosts-and-origins)).
 
 ### Options
 
@@ -125,4 +144,4 @@ The defaults:
 | `capMs`                         | `30000`                             |
 | `maxAttempts`                   | `10`                                |
 | `maxMs`                         | `300000` (5 min, on the wall clock) |
-| `shouldReconnect(code, reason)` | the table below                     |
+| `shouldReconnect(code, reason)` | the table above                     |

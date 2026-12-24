@@ -4,6 +4,8 @@
 	"main": ".open-next/worker.js",
 	"compatibility_date": "2025-05-05",
 	"compatibility_flags": ["nodejs_compat"],
+	// names would be kept by calls to __name, also in the theme script that pages run inline, where it doesn't exist
+	"keep_names": false,
 	"routes": [{ "pattern": "starfold.kyora.sh", "custom_domain": true }],
 	"assets": {
 		"directory": ".open-next/assets",

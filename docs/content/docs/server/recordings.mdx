@@ -14,14 +14,14 @@ id=$(curl -u ":$STARFOLD_PASSWORD" -s -X POST localhost:6901/record/start | jq -
 curl -u ":$STARFOLD_PASSWORD" -o clip.mp4 -X POST "localhost:6901/record/stop?id=$id"
 ```
 
-**Breaking change:** recording is off unless starfold runs with `--enable-recording`; without it
-the three `/record` routes answer 403 (`"recording": false`). A recording's id is now a
-32-character string: scripts need `jq -r .id` where they had `jq .id`.
+Recording is off unless starfold runs with `--enable-recording`; without it the three `/record`
+routes answer 403 (`"recording": false`).
 
-Only a holder of the id that start returned can stop a recording or obtain its clip. The id
-is returned once, to the caller of start, over the same authenticated channel; it is 128 bits
-from the OS and compared in constant time. Treat the id like a secret: anyone who has it and
-can reach the server can stop the recording and take the clip.
+Only a holder of the id that start returned can stop a recording or obtain its clip. The id,
+a string of 32 hex digits, is returned once, to the caller of start, over the same
+authenticated channel; it is 128 bits from the OS and compared in constant time. Treat the id
+like a secret: anyone who has it and can reach the server can stop the recording and take the
+clip.
 
 Under `--read-only` the three routes are refused even with `--enable-recording`.
 

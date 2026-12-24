@@ -2,7 +2,7 @@ import type { Metadata } from 'next';
 import type { ReactNode } from 'react';
 import { RootProvider } from 'fumadocs-ui/provider/next';
 import { Inter } from 'next/font/google';
-import { site } from '@/lib/layout.shared';
+import { base, site } from '@/lib/layout.shared';
 import './global.css';
 
 const inter = Inter({ subsets: ['latin'] });
@@ -17,7 +17,7 @@ export const metadata: Metadata = {
 	applicationName: 'starfold docs',
 	openGraph: {
 		type: 'website',
-		url: site,
+		url: base,
 		title: 'starfold docs',
 		siteName: 'starfold docs',
 		description,
