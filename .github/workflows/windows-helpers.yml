@@ -30,8 +30,8 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          submodules: true
           persist-credentials: false
+      - uses: ./.github/actions/libaom
       - run: cat .github/pins.env >> "$GITHUB_ENV"
       - name: MinGW, NASM and vcpkg's build tools
         run: |

@@ -148,6 +148,7 @@ jobs:
       - run: .github/release/linked-sources-test.sh
       - run: .github/release/install-step-test.sh
       - run: .github/release/crates-index-test.sh
+      - run: .github/release/libaom-source-test.sh
       - run: .github/release/release-lookup-test.sh
       - run: .github/release/npm-has-test.sh
       - run: .github/release/npm-dry-run-test.sh
@@ -171,8 +172,7 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
-        with:
-          submodules: true
+      - uses: ./.github/actions/libaom
       - run: cat .github/pins.env >> "$GITHUB_ENV"
       # libyuv, Opus, PulseAudio and xcb for linking, cmake, nasm and perl to build libaom,
       # libclang for its bindings, esbuild for build.rs, Xvfb for the tests that start the
@@ -212,8 +212,7 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
-        with:
-          submodules: true
+      - uses: ./.github/actions/libaom
       - run: cat .github/pins.env >> "$GITHUB_ENV"
       - name: x264 source hashes
         working-directory: third_party/x264
@@ -269,8 +268,7 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
-        with:
-          submodules: true
+      - uses: ./.github/actions/libaom
       - run: cat .github/pins.env >> "$GITHUB_ENV"
       # The Rust job's libraries, plus the arms' build tools, x265 as bench/arms/libs.sh takes it
       # (Ubuntu's package) and Xvfb for the startup check.
@@ -342,8 +340,7 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
-        with:
-          submodules: true
+      - uses: ./.github/actions/libaom
       - run: cat .github/pins.env >> "$GITHUB_ENV"
       - name: libaom's commit
         run: |
@@ -426,8 +423,7 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
-        with:
-          submodules: true
+      - uses: ./.github/actions/libaom
       - run: cat .github/pins.env >> "$GITHUB_ENV"
       # Checked, not linked: musl-gcc for the C dependencies, the host g++ for the C++ compiler
       # libaom's cmake asks for, cmake, nasm and perl to build libaom and libclang for its bindings.
@@ -467,8 +463,7 @@ jobs:
       VCPKG_BINARY_SOURCES: clear;files,${{ github.workspace }}/.vcpkg-cache,readwrite
     steps:
       - uses: actions/checkout@v7
-        with:
-          submodules: true
+      - uses: ./.github/actions/libaom
       - run: cat .github/pins.env >> "$GITHUB_ENV"
       - name: MinGW, NASM and vcpkg's build tools
         run: |
@@ -522,8 +517,7 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
-        with:
-          submodules: true
+      - uses: ./.github/actions/libaom
       - run: cat .github/pins.env >> "$GITHUB_ENV"
       - uses: dtolnay/rust-toolchain@master
         with:
