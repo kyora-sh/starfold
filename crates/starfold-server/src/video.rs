@@ -3510,6 +3510,11 @@ fn encode_loop(
     }
 }
 
+/// A viewer with more frames than this unacknowledged is dropped. One whose QUIC went quiet
+/// does not hold the pace back ([`followed`]), so its oldest frames make room at half of it,
+/// until it answers again or its media moves.
+const HOPELESS: usize = 600;
+
 /// Sends one encoded frame to cohort `cohort`'s viewers that get frames: protocol 1
 /// clients as is, protocol 2 clients in the epoch they confirmed, or were told of when they
 /// get early pictures. A viewer that has started over sees nothing until a frame that is a
@@ -3542,7 +3547,10 @@ fn deliver(hub: &Hub, cohort: u64, frame_id: u32, all_key: bool, bytes: usize, m
         }
         {
             let mut q = c.inflight.lock();
-            if q.len() > 600 {
+            if c.quiet.load(Ordering::Relaxed) && q.len() >= HOPELESS / 2 {
+                q.pop_front();
+            }
+            if q.len() > HOPELESS {
                 log::warn!("client {} hopelessly behind; dropping", c.id);
                 drop(q);
                 c.send(Out::Text("{\"t\":\"close\"}".into()));

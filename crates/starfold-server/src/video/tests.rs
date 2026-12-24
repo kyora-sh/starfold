@@ -1303,6 +1303,34 @@ fn a_viewer_whose_quic_went_quiet_costs_the_others_no_pictures_and_no_bitrate() 
 }
 
 #[test]
+fn a_viewer_whose_quic_went_quiet_is_not_dropped_for_what_it_did_not_acknowledge() {
+    let hub = Hub::new();
+    let mut eng = engine(&hub, &[H264], Opts::default());
+    let (c, mut rx) = client(&hub);
+    join_v2(&hub, &c, &[Codec::H264]);
+    push(&mut eng);
+    ready(&c, &drain(&mut rx));
+    push(&mut eng);
+    assert_eq!(c.backlog().0, 1);
+    let cohort = c.route.lock().cohort.unwrap();
+    let mut id = 1000;
+    let mut closed = |frames: usize| {
+        for _ in 0..frames {
+            id += 1;
+            deliver(&hub, cohort, id, false, 1, &[]);
+        }
+        drain(&mut rx)
+            .iter()
+            .any(|m| matches!(m, Msg::Json(j) if j["t"] == "close"))
+    };
+    c.quiet.store(true, Ordering::Relaxed);
+    assert!(!closed(3 * HOPELESS));
+    c.quiet.store(false, Ordering::Relaxed);
+    assert!(!closed(HOPELESS / 4), "it answers again");
+    assert!(closed(HOPELESS), "nor does it acknowledge anything now");
+}
+
+#[test]
 fn an_early_viewer_beside_another_waits_for_its_codec_ready() {
     let hub = Hub::new();
     let mut eng = engine(&hub, &[H264], Opts::default());

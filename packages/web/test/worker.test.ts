@@ -260,6 +260,18 @@ describe('media on QUIC', () => {
 		await until(() => asks() === 2, 5000);
 	});
 
+	test("it asks for the socket too when the session is gone before the server's notice of it", async () => {
+		const { acks, asks, got, key, offer, moved } = await showing();
+		offer(QUIC_PORT.refused);
+		await until(() => got.includes('media,ws'), 5000);
+		moved('quic');
+		moved('ws');
+		key(31);
+		await until(() => acks().includes(31), 5000);
+		await until(() => asks() === 2, 5000);
+		expect(got.filter((m) => m === 'media,ws').length).toBe(1);
+	});
+
 	test('a server without QUIC is asked once', async () => {
 		const w = await asking();
 		await until(() => w.asks() === 1, 5000);
