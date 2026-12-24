@@ -15,6 +15,7 @@ from starfold import (
     ReadOnlyError,
     Recording,
     RecordingOffError,
+    Screenshot,
     Segments,
     Starfold,
     StarfoldConnectionError,
@@ -118,6 +119,24 @@ def test_screenshot(sf):
 
 def test_screenshot_save(sf, tmp_path):
     assert sf.screenshot().save(tmp_path / "s.png").read_bytes() == PNG
+
+
+def test_screenshot_image():
+    pil = pytest.importorskip("PIL.Image")
+    out = io.BytesIO()
+    pil.new("RGB", (3, 2), (10, 20, 30)).save(out, "PNG")
+    image = Screenshot(png=out.getvalue(), seq=1).image()
+    assert (image.format, image.mode, image.size) == ("PNG", "RGB", (3, 2))
+    assert image.getpixel((2, 1)) == (10, 20, 30)
+
+
+@pytest.mark.parametrize("fmt", ["GIF", "JPEG", "TIFF"])
+def test_screenshot_image_opens_only_png(fmt):
+    pil = pytest.importorskip("PIL.Image")
+    out = io.BytesIO()
+    pil.new("RGB", (3, 2)).save(out, fmt)
+    with pytest.raises(OSError, match="cannot identify image file"):
+        Screenshot(png=out.getvalue(), seq=1).image()
 
 
 def test_wait_params_and_result(sf, server):

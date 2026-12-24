@@ -50,6 +50,8 @@
 ### Changes
 
 - On Linux, starfold connects to a local X display only through its socket file `/tmp/.X11-unix/X<N>`, no longer the abstract socket (x11rb 0.14). An X server that can't write to `/tmp/.X11-unix`, for example in a container where that directory belongs to root with mode 755, listens on the abstract socket only. starfold then stops at start, says so and names the fix: mode 1777 on `/tmp/.X11-unix`, then restart the X server
+- The Python client's `pillow` extra asks for Pillow 13 or newer, which fixes a series of security advisories. Python 3.10 gets 12.3 or newer, without those fixes, because Pillow 13 needs Python 3.11
+- `Screenshot.image()` in the Python client opens PNG only, the format the server sends. Before, Pillow would have opened any image format it knows
 
 ## 0.5.0
 
