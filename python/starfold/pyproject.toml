@@ -14,8 +14,8 @@ Repository = "https://github.com/kyora-sh/starfold"
 [project.optional-dependencies]
 # pillow 13 needs python 3.11
 pillow = [
-    "pillow>=13; python_version >= '3.11'",
-    "pillow>=12.3; python_version < '3.11'",
+	"pillow>=13; python_version >= '3.11'",
+	"pillow>=12.3; python_version < '3.11'",
 ]
 
 [dependency-groups]
