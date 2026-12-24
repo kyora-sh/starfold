@@ -33,6 +33,7 @@
 - A key let go while a button of the page's toolbar has the focus is released on the desktop. Before, it stayed down, and an X11 desktop typed its letter again and again
 - When the window loses focus right after Ctrl+V, before the page has sent the paste, the V no longer stays down on the desktop
 - On a link that keeps losing packets, a lost picture no longer comes about 0.1 s late while somebody types or scrolls text: the server sends a browser on QUIC each picture that fits in one packet a second time, unless its answer is back within 10 ms, and the page takes whichever comes first. With 5 % of the packets lost on a 40 ms round trip, 95 % of the keys had their picture within 54 ms. Before, that took 150 ms. The server starts with this when packets get lost for the second time within 30 s and stops when none got lost for 30 s. Meanwhile text that scrolls takes up to twice the bandwidth
+- Where a viewer comes in through a network device that refuses several packets at once, as Linux does for some tunnels, the first packets the server sent on QUIC after its start were lost, and on a fast network a page of text came up about 30 ms later. The server now sends them again at once, one by one
 
 ### Features
 

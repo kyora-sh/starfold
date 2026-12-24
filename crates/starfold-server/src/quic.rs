@@ -219,11 +219,11 @@ impl Quic {
     /// the same one, or says in one line why not there.
     fn bind_with(at: SocketAddr, other: Option<IpAddr>) -> io::Result<Arc<Self>> {
         let (config, cert) = make(SystemTime::now())?;
-        let endpoint = quinn::Endpoint::server(config.clone(), at)?;
+        let endpoint = crate::udp::server(config.clone(), at)?;
         let port = endpoint.local_addr()?.port();
         let other = other.and_then(|ip| {
             let o = SocketAddr::new(ip, port);
-            quinn::Endpoint::server(config, o)
+            crate::udp::server(config, o)
                 .inspect_err(|e| {
                     log::info!("media on quic: not on udp {o} as well: {e}; a page opened as localhost may keep its video and audio on the WebSocket");
                 })
@@ -646,8 +646,7 @@ impl Silence {
 }
 
 /// Whether a connection keeps losing packets: whether looks found new losses twice within
-/// [`LOSSY`], however many each time. One such look alone says little about the link: where the
-/// network device can't split a batch of packets, the first batch a server sends is lost.
+/// [`LOSSY`], however many each time. One such look alone says little about the link.
 #[derive(Default)]
 struct Losses {
     lost: u64,

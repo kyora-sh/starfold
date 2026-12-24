@@ -43,6 +43,7 @@ mod record;
 mod screen;
 mod server;
 mod trace;
+mod udp;
 mod video;
 mod wait;
 #[cfg(windows)]
