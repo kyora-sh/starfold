@@ -10,6 +10,8 @@ mod av1;
 mod scroll;
 #[cfg(x264_kept_refs)]
 mod x264_kept;
+#[cfg(x264_coded_qp)]
+mod x264_key_qp;
 #[cfg(feature = "x264")]
 mod x264_map;
 #[cfg(feature = "x264")]

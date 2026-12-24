@@ -57,7 +57,7 @@ pub struct X264 {
     pts: i64,
     width: u32,
     height: u32,
-    sharpness: Sharpness,
+    pub(super) sharpness: Sharpness,
     /// The maps of the last two pictures that had one, the newest first. With sliced threads
     /// x264 still reads a picture's map while it deblocks, after `x264_encoder_encode` has
     /// returned. It waits for that in the next call and when it closes.
@@ -455,8 +455,15 @@ impl VideoEncoder for X264 {
                     }
                     Some(_) => {}
                     None => {
-                        let map = static_mbs.filter(|_| pic_out.b_keyframe == 0);
+                        let key = pic_out.b_keyframe != 0;
+                        let map = static_mbs.filter(|_| !key);
                         self.sharpness.moved(MOTION_QP, map);
+                        // x264 may code a still block beside a moving one again.
+                        #[cfg(x264_coded_qp)]
+                        if (key || map.is_some()) && !pic_out.mb_qp.is_null() {
+                            let qps = std::slice::from_raw_parts(pic_out.mb_qp, mbs);
+                            self.sharpness.coded(qps, map);
+                        }
                     }
                 }
             }

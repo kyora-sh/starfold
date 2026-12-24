@@ -39,6 +39,18 @@ impl Sharpness {
         }
     }
 
+    /// A picture went out coded at `qps`, each macroblock's in the low 7 bits. They hold for a
+    /// key's macroblocks and for the ones `static_mbs` marks: one that moved may be a copy of
+    /// something coarser.
+    #[cfg(x264_coded_qp)]
+    pub(crate) fn coded(&mut self, qps: &[u8], static_mbs: Option<&[u8]>) {
+        for (i, (q, &c)) in self.qp.iter_mut().zip(qps).enumerate() {
+            if static_mbs.is_none_or(|m| m[i] != 0) {
+                *q = (c & 0x7f).min(52);
+            }
+        }
+    }
+
     /// Macroblock-steps from where the picture stands to `qp`, in units of `cost`. A block at
     /// 52 is one an encoder can't vouch for: it is a step above 51.
     fn steps(&self, qp: i32) -> f64 {
