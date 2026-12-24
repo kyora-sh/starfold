@@ -1503,7 +1503,7 @@ impl Engine {
             }
             if joined {
                 c.refine.baseline(&c.shared);
-                c.refine.rearm();
+                c.refine.rearm(self.hub.activity.changed_at());
             }
             c.viewers.clear();
             c.viewers.extend(v.clients.iter().map(|x| x.id));
@@ -1695,6 +1695,17 @@ impl Engine {
         for (c, v) in self.cohorts.iter_mut().zip(views) {
             if v.watched() {
                 c.refine.burst.moved(now);
+            }
+        }
+    }
+
+    /// The capture just dispatched was a whole one for a viewer that came; the screen itself
+    /// last changed at `changed`. Only passes that wait for the keyframe to land can go by that.
+    fn unmoved(&mut self, views: &[View], changed: Instant) {
+        for (c, v) in self.cohorts.iter_mut().zip(views) {
+            let b = &mut c.refine.burst;
+            if v.watched() && b.by_qp {
+                b.last_motion = b.last_motion.min(changed);
             }
         }
     }
@@ -2205,9 +2216,13 @@ impl Burst {
         }
     }
     fn moved(&mut self, now: Instant) {
+        self.restart();
+        self.last_motion = now;
+    }
+    /// All passes again, without the picture having moved.
+    fn restart(&mut self) {
         self.left = self.len;
         self.tail = false;
-        self.last_motion = now;
     }
     /// Brings the byte budget up to date with what has been sent and the current cap.
     fn account(&mut self, now: Instant, target_kbps: u32, spent: u64) {
@@ -2340,10 +2355,11 @@ impl Refinement {
         self.refiner.clear_all();
     }
 
-    /// A keyframe that landed unseen may be what the viewer started on.
-    fn rearm(&mut self) {
+    /// A keyframe that landed unseen may be what the viewer started on. The screen last changed
+    /// at `changed`.
+    fn rearm(&mut self, changed: Instant) {
         if self.burst.by_qp {
-            self.burst.moved(Instant::now());
+            self.burst.moved(changed);
             self.refiner.mark_all();
         }
     }
@@ -2355,8 +2371,9 @@ impl Refinement {
         self.burst.spent_at_start = self.burst.spent;
     }
 
-    /// A keyframe that went out is squeezed into the rate cap, so it starts a burst. One only
-    /// asked for says nothing: an encoder that drops them is asked again and again.
+    /// A keyframe that went out is squeezed into the rate cap, so it starts a burst: at once if
+    /// the screen has been still for long enough. One only asked for says nothing: an encoder that
+    /// drops them is asked again and again.
     fn update(&mut self, sh: &Shared, kbps: u32, now: Instant, busy: bool) {
         if self.burst.by_qp {
             self.burst
@@ -2364,7 +2381,7 @@ impl Refinement {
             let sent = sh.keyframes.load(Ordering::Acquire);
             if sent != self.keyframes {
                 self.keyframes = sent;
-                self.burst.moved(now);
+                self.burst.restart();
                 self.refiner.mark_all();
             }
         }
@@ -2746,11 +2763,9 @@ fn capture_loop(
             .damage_wait_us
             .fetch_add((t0 - origin).as_micros() as u64, Ordering::Relaxed);
         let mut band = None;
-        let mb_dirty = (!full_next).then(|| cap.take_mb_map());
-        if full_next {
-            cap.take_mb_map();
-            full_next = false;
-        }
+        let whole = std::mem::take(&mut full_next);
+        let map = cap.take_mb_map();
+        let mb_dirty = (!whole).then_some(map);
         eng.mark(&views, mb_dirty.as_deref());
         if cap.damaged {
             band = cap.take_damage()?;
@@ -2807,6 +2822,9 @@ fn capture_loop(
             &turn,
             Instant::now(),
         );
+        if whole {
+            eng.unmoved(&views, hub.activity.changed_at());
+        }
     }
 }
 

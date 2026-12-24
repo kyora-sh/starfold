@@ -29,6 +29,7 @@
 
 ### Features
 
+- When someone opens a desktop on which nothing has changed for 0.15 s, the picture is sharpened as soon as the first one has arrived. Before, the server waited another 0.15 s, as it does after a change on screen. The same goes for a page that asks for a new key picture. In replays of our recordings at 30 Mbit/s, x264 and libaom reached 50 dB 0.1 s sooner, with the same number of bytes. At 2 Mbit/s nothing changes: there the first picture takes about that long to arrive
 - The combined x264 build is now labelled GPL-3.0-or-later. x264 stays GPL-2.0-or-later. starfold's source and default build stay MIT
 - Releases now attach libaom, its patches and the locked Rust crates, adding about 35 MB per release
 - With starfold's patched x264 at the default preset and with a bitrate cap (the default), sharpening a still screen after a key picture no longer starts with a row of empty updates. In our recordings at 1 to 8 Mbit/s there were up to 13, each waiting for the viewer's answer to the last, and now there is at most one

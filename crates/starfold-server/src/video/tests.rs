@@ -2467,7 +2467,6 @@ fn a_cohort_that_joins_mid_burst_changes_nothing_for_the_other() {
     push(&mut eng);
     acked(&b, &mut rb);
     let mut t = Instant::now();
-    still(&mut eng, &mut t);
     seen.lock().unwrap().clear();
     still(&mut eng, &mut t);
     acked(&b, &mut rb);
@@ -2633,7 +2632,6 @@ fn a_catch_up_takes_no_pass_of_a_one_pass_burst() {
     push(&mut eng);
     acked(&c, &mut rx);
     let mut t = Instant::now();
-    still(&mut eng, &mut t);
     eng.cohorts[0].skipped = Some(skip(None, &whole(W, H)));
     seen.lock().unwrap().clear();
     still(&mut eng, &mut t);
@@ -2658,7 +2656,6 @@ fn a_job_that_found_no_room_changes_no_refinement() {
     push(&mut eng);
     acked(&c, &mut rx);
     let mut t = Instant::now();
-    still(&mut eng, &mut t);
     let (tx, _) = mpsc::sync_channel::<Job>(1);
     let queue = eng.cohorts[0].tx.replace(tx);
     still(&mut eng, &mut t);
@@ -2764,7 +2761,10 @@ fn a_viewer_joining_an_empty_cohort_gets_a_burst() {
     let views = p.eng.views();
     p.eng.update_rates(&views);
     assert_eq!(p.left(Codec::H264), 3);
-    assert!(p.cohort(Codec::H264).refine.refiner.any_pending());
+    let r = &p.cohort(Codec::H264).refine;
+    assert!(r.refiner.any_pending());
+    // It counts from the last change on screen, not from when the viewer came.
+    assert_eq!(r.burst.last_motion, p.hub.activity.changed_at());
 }
 
 #[test]
@@ -2822,10 +2822,71 @@ fn a_cohorts_own_keyframe_starts_its_burst_over_and_only_a_landed_one() {
     still(&mut eng, &mut t);
     still(&mut eng, &mut t);
     assert_eq!(eng.cohorts[0].refine.burst.last_motion, motion);
+    eng.cohorts[0].refine.burst.left = 1;
     let sh = eng.cohorts[0].shared.clone();
     sh.keyframes.fetch_add(1, Ordering::Release);
-    still(&mut eng, &mut t);
-    assert_eq!(eng.cohorts[0].refine.burst.last_motion, t);
+    let views = eng.views();
+    eng.turn(&views, 33.0, t);
+    let burst = &eng.cohorts[0].refine.burst;
+    assert_eq!((burst.left, burst.last_motion), (burst.len, motion));
+}
+
+/// A keyframe is no motion: on a screen that stands still its passes wait only until it has
+/// landed, after a change as long as after any other.
+#[test]
+fn a_keyframe_on_a_still_screen_is_sharpened_once_it_has_landed() {
+    let left = Arc::new(AtomicUsize::new(100));
+    let (hub, mut eng, c, mut rx, t) = refining(config(), &left);
+    let t = t + Duration::from_secs(60);
+    let delay = Duration::from_millis(config().paintover_delay_ms);
+    let ms = Duration::from_millis;
+    let keys = || hub.stats.keyframes.load(Ordering::Relaxed);
+    let before = keys();
+    let mut run = |at: Instant, band: Option<Band>, key: bool, ack: bool| {
+        c.needs_keyframe.store(key, Ordering::Relaxed);
+        capture(&mut eng, W, H, band, at);
+        if ack {
+            acked(&c, &mut rx);
+        }
+        eng.cohorts[0].refine.passed == at
+    };
+    assert!(!run(t, None, true, false));
+    assert_eq!(keys(), before + 1);
+    assert!(!run(t + ms(33), None, false, true));
+    assert!(run(t + ms(66), None, false, true));
+
+    let t = t + ms(1000);
+    assert!(!run(t, Some(Band { y0: 0, y1: 16 }), false, true));
+    assert!(!run(t + ms(33), None, true, true));
+    assert_eq!(keys(), before + 2);
+    assert!(!run(t + ms(66), None, false, true));
+    assert!(run(t + delay, None, false, true));
+}
+
+/// The whole capture for a viewer that came says nothing about when the screen last changed.
+/// Passes that don't wait for the keyframe to land keep their distance to it.
+#[test]
+fn a_first_capture_counts_from_the_last_change_on_screen() {
+    let ms = Duration::from_millis;
+    let delay = config().paintover_delay_ms;
+    for (by_qp, still, waits) in [
+        (true, 1000, 0),
+        (true, 50, delay - 50),
+        (true, 0, delay),
+        (false, 1000, delay),
+    ] {
+        let left = Arc::new(AtomicUsize::new(100));
+        let (_hub, mut eng, _c, _rx, t) = refining(config(), &left);
+        eng.cohorts[0].refine.burst.by_qp = by_qp;
+        let t = t + Duration::from_secs(60);
+        capture(&mut eng, W, H, Some(Band { y0: 0, y1: H }), t);
+        let views = eng.views();
+        eng.unmoved(&views, t - ms(still));
+        let b = &eng.cohorts[0].refine.burst;
+        assert_eq!(b.due(t), waits == 0, "{by_qp} {still}");
+        assert!(b.due(t + ms(waits)), "{by_qp} {still}");
+        assert!(waits == 0 || !b.due(t + ms(waits - 1)), "{by_qp} {still}");
+    }
 }
 
 #[test]
@@ -3297,7 +3358,6 @@ fn refines_through_holding(cand: Candidate, holds: bool) -> Vec<(Option<Refine>,
     push(&mut eng);
     acked(&c, &mut rx);
     let mut t = Instant::now();
-    still(&mut eng, &mut t);
     seen.lock().unwrap().clear();
     still(&mut eng, &mut t);
     let got = seen.lock().unwrap().clone();
