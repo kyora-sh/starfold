@@ -86,11 +86,14 @@ fn x264_a_page_too_large_for_a_slow_link_sharpens_in_parts() {
 }
 
 /// Someone reads page after page. What the last steps on one cost says little about the first
-/// ones on the next, and the pass that follows a turn keeps to its budget all the same.
+/// ones on the next, and the pass that follows a turn keeps to its budget all the same, also with
+/// the two threads a server with four CPUs or more gives x264.
 #[test]
 fn x264_the_first_pass_over_a_new_page_keeps_to_its_budget() {
-    for kbps in [2000, 8000] {
-        let mut s = Refining::sized(open(&capped(kbps)).unwrap(), W, H);
+    for (kbps, threads) in [(2000, 1), (8000, 1), (2000, 2), (8000, 2)] {
+        let mut cfg = capped(kbps);
+        cfg.threads = threads;
+        let mut s = Refining::sized(open(&cfg).unwrap(), W, H);
         for page in 0..4 {
             s.pic = letters(page << 20);
             s.step(page == 0, None);
@@ -98,7 +101,7 @@ fn x264_the_first_pass_over_a_new_page_keeps_to_its_budget() {
             let (first, _) = s.step(false, Some(planned(kbps)));
             assert!(
                 page == 0 || (budget / 4..budget * 3 / 2).contains(&first),
-                "{kbps}, page {page}: {first} of {budget} bytes"
+                "{kbps}, {threads} threads, page {page}: {first} of {budget} bytes"
             );
             while s.enc.refinable(12) {
                 s.step(false, Some(planned(kbps)));
