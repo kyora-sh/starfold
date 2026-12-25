@@ -414,6 +414,11 @@ impl VideoEncoder for X264 {
                 self.pic.prop.mb_info = map.as_mut_ptr();
             }
             self.pic.prop.mb_info_free = None;
+            #[cfg(x264_held)]
+            {
+                let most = fixed.and(refine).and_then(|r| r.max_bytes);
+                self.pic.prop.mb_info_max_bytes = most.map_or(0, |b| b.min(i32::MAX as _) as i32);
+            }
             // Strictly increasing pts even if the wall clock stalls.
             self.pts = opts.pts_ms.max(self.pts + 1);
             self.pic.i_pts = self.pts;
@@ -489,6 +494,12 @@ impl VideoEncoder for X264 {
                         && (self.param.rc.i_vbv_max_bitrate == 0
                             || pic_out.prop.f_crf_avg >= REFINE_HELD) =>
                 {
+                    #[cfg(x264_held)]
+                    self.sharpness.cut(
+                        self.maps[0]
+                            .iter()
+                            .map(|m| m & ffi::X264_MBINFO_HELD as u8 != 0),
+                    );
                     self.sharpness.refined(qp, size as usize)
                 }
                 Some(_) => match coded {

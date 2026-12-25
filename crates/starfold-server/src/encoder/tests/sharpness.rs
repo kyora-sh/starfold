@@ -175,6 +175,21 @@ fn the_estimate_learns_from_what_frames_cost() {
     assert_eq!(s.pass(budget(16_000)), Some(16));
 }
 
+/// A pass that reached its limit leaves the rest to the next one, as coarse as it was, and has
+/// learned what the blocks it took cost.
+#[test]
+#[cfg(x264_held)]
+fn the_next_pass_takes_what_the_limit_left_out() {
+    let mut s = at(24, BLOCKS);
+    assert_eq!(s.pass(budget(20_000)), Some(20));
+    s.cut((0..COLS * ROWS).map(|i| i >= 400));
+    s.refined(20, 20_000);
+    assert!(s.qp[..400].iter().all(|&q| q == 20));
+    assert!(s.qp[400..].iter().all(|&q| q == 24));
+    assert_eq!(s.pass(budget(20_000)), Some(20));
+    assert_eq!(taken(&s), Vec::from_iter(400..800));
+}
+
 #[test]
 fn the_estimate_counts_every_block_still_coarse() {
     let mut s = at(12, WHOLE);

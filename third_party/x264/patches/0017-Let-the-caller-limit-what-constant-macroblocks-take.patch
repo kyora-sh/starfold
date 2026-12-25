@@ -1,0 +1,225 @@
+From ade89ee04231c7ded4d59d0779ef6809a00e3211 Mon Sep 17 00:00:00 2001
+From: Elia <83713217+eliahilse@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 22:00:00 +0100
+Subject: [PATCH 17/17] Let the caller limit what constant macroblocks take
+
+What it takes to sharpen a macroblock differs several times over within a picture,
+so one that sharpens as much as should fit a thin link can come out several times
+too large, and the next one waits behind it. mb_info_max_bytes ends that: once a
+slice has its share of the bytes, it holds the rest of its constant macroblocks back
+as X264_MBINFO_HELD does, and marks them for the caller to see. It needs
+b_mb_info_true_qp; without a limit the stream is unchanged.
+---
+ common/frame.c    |  7 ++++--
+ common/frame.h    |  9 +++++---
+ encoder/encoder.c | 58 ++++++++++++++++++++++++++++++++++++++++++++---
+ x264.h            | 14 +++++++++---
+ 4 files changed, 77 insertions(+), 11 deletions(-)
+
+diff --git a/common/frame.c b/common/frame.c
+index 5e2913d..52acad7 100644
+--- a/common/frame.c
++++ b/common/frame.c
+@@ -2,10 +2,12 @@
+  * frame.c: frame handling
+  *****************************************************************************
+  * modified by the starfold project (https://github.com/kyora-sh/starfold)
+- * and contributors, 2026-11-04, 2026-11-05, 2026-11-19, 2026-12-21, 2026-12-22:
++ * and contributors, 2026-11-04, 2026-11-05, 2026-11-19, 2026-12-21, 2026-12-22,
++ * 2026-12-25:
+  * unchanged macroblocks are skipped; optional vertical scroll hints
+  * added 2026-12-21; the caller can choose which references to
+- * retain; see its third_party/x264/patches
++ * retain; constant macroblocks can be limited in bytes; see its
++ * third_party/x264/patches
+  *
+  * Copyright (C) 2003-2025 x264 project
+  *
+@@ -509,6 +511,7 @@ int x264_frame_copy_picture( x264_t *h, x264_frame_t *dst, x264_picture_t *src )
+     }
+     dst->mb_info    = h->param.analyse.b_mb_info ? src->prop.mb_info : NULL;
+     dst->mb_info_free = h->param.analyse.b_mb_info ? src->prop.mb_info_free : NULL;
++    dst->i_mb_info_max_bytes = dst->mb_info ? src->prop.mb_info_max_bytes : 0;
+ 
+     uint8_t *pix[3];
+     int stride[3];
+diff --git a/common/frame.h b/common/frame.h
+index a638c95..c4b87a5 100644
+--- a/common/frame.h
++++ b/common/frame.h
+@@ -2,11 +2,12 @@
+  * frame.h: frame handling
+  *****************************************************************************
+  * modified by the starfold project (https://github.com/kyora-sh/starfold)
+- * and contributors, 2026-11-04, 2026-12-21, 2026-12-22, 2026-12-23:
++ * and contributors, 2026-11-04, 2026-12-21, 2026-12-22, 2026-12-23,
++ * 2026-12-25:
+  * unchanged macroblocks are skipped; optional vertical scroll hints
+  * added 2026-12-21; the caller can choose which references to
+- * retain; which macroblocks have a residual; see its
+- * third_party/x264/patches
++ * retain; which macroblocks have a residual; constant macroblocks
++ * can be limited in bytes; see its third_party/x264/patches
+  *
+  * Copyright (C) 2003-2025 x264 project
+  *
+@@ -192,6 +193,8 @@ typedef struct x264_frame
+     const int16_t *scroll_rows;
+     uint8_t *mb_info;
+     void (*mb_info_free)( void* );
++    int i_mb_info_max_bytes;
++    int i_mb_info_open; /* the macroblocks that mb_info didn't hold to begin with */
+ 
+ #if HAVE_OPENCL
+     x264_frame_opencl_t opencl;
+diff --git a/encoder/encoder.c b/encoder/encoder.c
+index c9ebe9f..a70599b 100644
+--- a/encoder/encoder.c
++++ b/encoder/encoder.c
+@@ -3,10 +3,10 @@
+  *****************************************************************************
+  * modified by the starfold project (https://github.com/kyora-sh/starfold)
+  * and contributors, 2026-11-04, 2026-11-19, 2026-12-21, 2026-12-22,
+- * 2026-12-23:
++ * 2026-12-23, 2026-12-25:
+  * unchanged macroblocks are skipped; the caller can choose which
+- * references to retain; each macroblock's QP is an output; see its
+- * third_party/x264/patches
++ * references to retain; each macroblock's QP is an output; constant
++ * macroblocks can be limited in bytes; see its third_party/x264/patches
+  *
+  * Copyright (C) 2003-2025 x264 project
+  *
+@@ -3039,6 +3039,32 @@ static int macroblock_skip_constant_run( x264_t *h, int mb_x, int mb_y )
+     return count;
+ }
+ 
++/* How many bits the slice may have before it holds its constant macroblocks back. */
++static int64_t slice_held_after( x264_t *h )
++{
++    if( h->fenc->i_mb_info_max_bytes <= 0 || !h->param.analyse.b_mb_info_true_qp ||
++        h->sh.i_type != SLICE_TYPE_P || SLICE_MBAFF || h->param.i_slice_max_size )
++        return INT64_MAX;
++    int64_t open = 0;
++    for( int i = h->sh.i_first_mb; i <= h->sh.i_last_mb; i++ )
++        open += !(h->fdec->mb_info[i] & X264_MBINFO_HELD);
++    return open * 8 * h->fenc->i_mb_info_max_bytes / X264_MAX( h->fenc->i_mb_info_open, 1 );
++}
++
++/* The row is coded again at a higher QP: forget what it did to the slice's limit. */
++static void slice_held_restore( x264_t *h, int last_mb, int mb_y, int *coded_row, int *held_row )
++{
++    if( *coded_row == mb_y )
++        *coded_row = -1;
++    if( *held_row == mb_y )
++    {
++        for( int i = X264_MAX( h->sh.i_first_mb, mb_y * h->mb.i_mb_width ); i <= last_mb; i++ )
++            if( h->fdec->mb_info[i] & X264_MBINFO_LIMITED )
++                h->fdec->mb_info[i] &= ~(X264_MBINFO_HELD | X264_MBINFO_LIMITED);
++        *held_row = -1;
++    }
++}
++
+ static intptr_t slice_write( x264_t *h )
+ {
+     int i_skip;
+@@ -3068,6 +3094,9 @@ static intptr_t slice_write( x264_t *h )
+     b_deblock &= b_hpel || h->param.b_full_recon || h->param.psz_dump_yuv;
+     b_skip_constant &= !b_deblock;
+     int b_skip_runs = b_skip_constant && CHROMA_FORMAT == CHROMA_420 && !h->param.rc.i_aq_mode && !slice_max_size;
++    int64_t held_after = slice_held_after( h );
++    int coded_row = -1; /* the row of the first macroblock coded that wasn't held */
++    int held_row = -1; /* the row in which the slice reached its limit */
+     bs_realign( &h->out.bs );
+ 
+     /* Slice */
+@@ -3152,6 +3181,7 @@ static intptr_t slice_write( x264_t *h )
+             i_skip++;
+             if( x264_ratecontrol_mb( h, 0 ) < 0 )
+             {
++                slice_held_restore( h, orig_last_mb, i_mb_y, &coded_row, &held_row );
+                 bitstream_restore( h, &bs_bak[BS_BAK_ROW_VBV], &i_skip, 1 );
+                 h->mb.b_reencode_mb = 1;
+                 i_mb_x = 0;
+@@ -3235,6 +3265,19 @@ reencode:
+         int total_bits = bs_pos(&h->out.bs) + x264_cabac_pos(&h->cabac);
+         int mb_size = total_bits - mb_spos;
+ 
++        if( held_after < INT64_MAX && held_row < 0 )
++        {
++            if( coded_row < 0 && !IS_SKIP( h->mb.i_type ) && !(h->fdec->mb_info[mb_xy] & X264_MBINFO_HELD) )
++                coded_row = i_mb_y;
++            if( coded_row >= 0 && total_bits - starting_bits >= held_after )
++            {
++                for( int i = mb_xy + 1; i <= orig_last_mb; i++ )
++                    if( (h->fdec->mb_info[i] & (X264_MBINFO_CONSTANT | X264_MBINFO_HELD)) == X264_MBINFO_CONSTANT )
++                        h->fdec->mb_info[i] |= X264_MBINFO_HELD | X264_MBINFO_LIMITED;
++                held_row = i_mb_y;
++            }
++        }
++
+         if( slice_max_size && (!SLICE_MBAFF || (i_mb_y&1)) )
+         {
+             /* Count the skip run, just in case. */
+@@ -3302,6 +3345,7 @@ cont:
+ 
+         if( x264_ratecontrol_mb( h, mb_size ) < 0 )
+         {
++            slice_held_restore( h, orig_last_mb, i_mb_y, &coded_row, &held_row );
+             bitstream_restore( h, &bs_bak[BS_BAK_ROW_VBV], &i_skip, 1 );
+             h->mb.b_reencode_mb = 1;
+             i_mb_x = 0;
+@@ -3896,6 +3940,14 @@ int     x264_encoder_encode( x264_t *h,
+     h->fdec->mb_info_free = h->fenc->mb_info_free;
+     h->fenc->mb_info = NULL;
+     h->fenc->mb_info_free = NULL;
++    /* Slices mark what they hold back while others start, so this is counted before. */
++    h->fenc->i_mb_info_open = 0;
++    if( h->fenc->i_mb_info_max_bytes > 0 )
++        for( int i = 0; i < h->mb.i_mb_count; i++ )
++        {
++            h->fdec->mb_info[i] &= ~X264_MBINFO_LIMITED;
++            h->fenc->i_mb_info_open += !(h->fdec->mb_info[i] & X264_MBINFO_HELD);
++        }
+ 
+     h->fdec->i_pts = h->fenc->i_pts;
+     if( h->frames.i_bframe_delay )
+diff --git a/x264.h b/x264.h
+index cab653d..7e75a65 100644
+--- a/x264.h
++++ b/x264.h
+@@ -2,11 +2,11 @@
+  * x264.h: x264 public header
+  *****************************************************************************
+  * modified by the starfold project (https://github.com/kyora-sh/starfold)
+- * and contributors, 2026-12-21, 2026-12-22, 2026-12-23:
++ * and contributors, 2026-12-21, 2026-12-22, 2026-12-23, 2026-12-25:
+  * optional vertical scroll hints; the caller can choose which
+  * references to retain; constant macroblocks can keep the QP they
+- * were coded at; each macroblock's QP is an output; see its
+- * third_party/x264/patches
++ * were coded at; each macroblock's QP is an output; constant
++ * macroblocks can be limited in bytes; see its third_party/x264/patches
+  *
+  * Copyright (C) 2003-2025 x264 project
+  *
+@@ -863,8 +863,16 @@ typedef struct x264_image_properties_t
+      * coarse it was coded, and keeps that QP for a later picture to sharpen. One that can't be a
+      * P_SKIP with a zero vector still codes a residual. */
+     #define X264_MBINFO_HELD       (1U<<1)
++    /* Out: mb_info_max_bytes held the macroblock back. */
++    #define X264_MBINFO_LIMITED    (1U<<2)
+     /* More flags may be added in the future. */
+ 
++    /* In: with analyse.b_mb_info_true_qp, the bytes after which a P picture holds the rest of its
++     * constant macroblocks back, 0 = no limit. x264 sets X264_MBINFO_HELD and _LIMITED on them.
++     * Each slice gets the share that it has of the macroblocks not held to begin with, and codes
++     * at least one macroblock before it stops. No limit with i_slice_max_size or b_interlaced. */
++    int mb_info_max_bytes;
++
+     /* one value per macroblock in raster order: how many rows further down
+      * the content was in the previous picture. 0 = none, NULL = no hints.
+      * read only while x264_encoder_encode copies and encodes this picture.
+-- 
+2.39.5 (Apple Git-154)
+
