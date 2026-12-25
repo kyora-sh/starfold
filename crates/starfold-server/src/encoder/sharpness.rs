@@ -8,6 +8,12 @@ use super::Refine;
 /// starting low one that blocks input.
 const REFINE_COST: f64 = 5.0;
 const REFINE_COST_RANGE: (f64, f64) = (1.0, 15.0);
+/// The same for macroblocks no pass took yet, on a picture that left detail out: ordinary text
+/// about 0.5, a screen packed with it 1.3 to 2 (x264, measured).
+const FIRST_COST: f64 = 1.0;
+const FIRST_COST_RANGE: (f64, f64) = (0.1, 15.0);
+/// A macroblock coarser than this was in no pass yet, where one goes down 4 steps or more.
+const PASSED_QP: u8 = 48;
 /// Passes in a row that brought nothing after which the picture is left as it is.
 const REFINE_FRUITLESS: u8 = 8;
 /// An encoder can't vouch for a macroblock at this QP: it is a step above the coarsest, 51.
@@ -30,6 +36,9 @@ pub(crate) struct Parts {
 /// same below 28 and less and less above it, down to almost nothing at 51 (1080p text,
 /// measured). A pass takes every macroblock coarser than its QP, changed or not, unless it leaves
 /// that one out.
+///
+/// A picture that is at 51 nearly all over left detail out to keep to the rate, and the first
+/// steps bring that back: they are not almost free, but cost `first` each.
 pub(crate) struct Sharpness {
     /// No macroblock is coarser than this.
     pub(crate) qp: Vec<u8>,
@@ -40,10 +49,23 @@ pub(crate) struct Sharpness {
     /// The rows of the last change.
     changed: (usize, usize),
     cost: f64,
+    first: f64,
+    starved: bool,
     /// The least all QPs came to since the picture moved, and the passes that left it there.
     lowest: u64,
     fruitless: u8,
     pub(crate) off: bool,
+}
+
+/// `cost` after a frame that came to `seen`. One larger than expected replaces it at once, a
+/// smaller one moves it `share` of half the way: passes over the same picture vary several times
+/// over, and only too large a frame hurts.
+fn learned(cost: f64, seen: f64, share: f64, range: (f64, f64)) -> f64 {
+    let cost = match seen > cost {
+        true => seen,
+        false => cost + (seen - cost) * share / 2.0,
+    };
+    cost.clamp(range.0, range.1)
 }
 
 /// What a macroblock at each QP costs to sharpen to `qp`, in units of `cost`.
@@ -64,6 +86,8 @@ impl Sharpness {
             parts,
             changed: (0, 0),
             cost: REFINE_COST,
+            first: FIRST_COST,
+            starved: false,
             lowest: u64::MAX,
             fruitless: 0,
             off: false,
@@ -127,6 +151,33 @@ impl Sharpness {
         self.settle();
     }
 
+    /// A frame coded what `static_mbs` doesn't mark at `qps`. If that is much of the picture, it
+    /// tells whether that is starved.
+    #[cfg(feature = "x264")]
+    pub(crate) fn turned(&mut self, qps: &[u8], static_mbs: Option<&[u8]>) {
+        let (mut blocks, mut above) = (0, 0);
+        for (i, &q) in qps.iter().enumerate() {
+            if static_mbs.is_none_or(|m| m[i] == 0) {
+                blocks += 1;
+                above += 51 - (q & 0x7f).min(51) as usize;
+            }
+        }
+        if blocks * 4 >= self.qp.len() {
+            self.starved = above * 2 <= blocks;
+        }
+    }
+
+    /// What a macroblock at each QP costs to sharpen to `qp`, in bytes.
+    fn bytes(&self, qp: i32) -> [f64; 53] {
+        let mut c = costs(qp).map(|c| c * self.cost);
+        if self.starved {
+            for (q, c) in c.iter_mut().enumerate().skip(PASSED_QP as usize + 1) {
+                *c = c.max(self.first * (q as i32 - qp).max(0) as f64);
+            }
+        }
+        c
+    }
+
     fn sum(&self) -> u64 {
         self.qp.iter().map(|&q| q as u64).sum()
     }
@@ -167,12 +218,12 @@ impl Sharpness {
         self.lowest = self.lowest.min(self.sum());
         let want = r.qp as i32;
         let least = want.max(self.top() - self.parts.steps);
-        let most = r.max_bytes.map_or(f64::INFINITY, |b| b as f64 / self.cost);
+        let most = r.max_bytes.map_or(f64::INFINITY, |b| b as f64);
         let mut blocks = [0; 53];
         self.qp.iter().for_each(|&q| blocks[q as usize] += 1);
         let whole = (want..=least).find(|&qp| {
-            let steps = blocks.iter().zip(costs(qp));
-            steps.map(|(&n, c): (&u32, f64)| n as f64 * c).sum::<f64>() <= most
+            let bytes = blocks.iter().zip(self.bytes(qp));
+            bytes.map(|(&n, c): (&u32, f64)| n as f64 * c).sum::<f64>() <= most
         });
         let qp = whole.unwrap_or(least);
         for (h, &q) in self.held.iter_mut().zip(&self.qp) {
@@ -192,7 +243,7 @@ impl Sharpness {
     /// change come first, then those next to them, and among equals the upper ones. Whether that
     /// left out anything coarse.
     fn hold_rest(&mut self, qp: i32, area: usize, most: f64) -> bool {
-        let c = costs(qp);
+        let c = self.bytes(qp);
         let mut bands: Vec<usize> = (0..self.qp.len() / self.cols).step_by(area).collect();
         let (first, last) = self.changed;
         bands.sort_by_key(|&y| {
@@ -216,24 +267,38 @@ impl Sharpness {
         rest
     }
 
-    /// A pass at `qp` went out. A frame larger than expected replaces the estimate at once, a
-    /// smaller one by half: passes over the same picture vary several times over, and only too
-    /// large a frame hurts. One with next to nothing to sharpen says nothing about the next.
+    /// A pass at `qp` went out. One with next to nothing to sharpen says nothing about the next.
+    /// One over macroblocks of a starved picture that no pass took yet teaches `first`, and
+    /// lowers `cost` only by its share of them.
     pub(crate) fn refined(&mut self, qp: i32, bytes: usize) {
         let c = costs(qp);
-        let mut steps = 0.0;
-        for (q, _) in self.qp.iter_mut().zip(&self.held).filter(|(_, &h)| !h) {
+        let (mut steps, mut down, mut new) = (0.0, 0, 0);
+        let (mut took, mut left) = (0, 0);
+        for (q, &held) in self.qp.iter_mut().zip(&self.held) {
+            let untouched = (*q > PASSED_QP) as i32;
+            left += untouched;
+            if held {
+                continue;
+            }
+            let d = (*q as i32 - qp).max(0);
             steps += c[*q as usize];
+            down += d;
+            new += d * untouched;
+            took += untouched;
             *q = (*q).min(qp as u8);
         }
         self.settle();
+        let mut share = 1.0;
+        if self.starved && new * 2 > down {
+            share = took as f64 / left as f64;
+            // One that was to be large and came out empty says they are cheap.
+            if down >= 100 && (bytes >= 1024 || down as f64 * self.first >= 4096.0) {
+                let seen = bytes as f64 / down as f64;
+                self.first = learned(self.first, seen, 1.0, FIRST_COST_RANGE);
+            }
+        }
         if steps >= 100.0 && bytes >= 1024 {
-            let seen = bytes as f64 / steps;
-            let cost = match seen > self.cost {
-                true => seen,
-                false => (self.cost + seen) / 2.0,
-            };
-            self.cost = cost.clamp(REFINE_COST_RANGE.0, REFINE_COST_RANGE.1);
+            self.cost = learned(self.cost, bytes as f64 / steps, share, REFINE_COST_RANGE);
         }
     }
 }

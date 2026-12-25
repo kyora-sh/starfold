@@ -27,6 +27,24 @@ fn text() -> Picture {
     p
 }
 
+/// A page of random letters, 5 by 7 dots in cells of 8 by 16, that shares nothing with that of
+/// another seed.
+fn letters(seed: u32) -> Picture {
+    let mut p = Picture::new(W, H);
+    for (i, v) in p.y.iter_mut().enumerate() {
+        let (x, y) = (i % W, i / W);
+        let (dot, line) = (x % 8, y % 16 / 2);
+        let mut h = seed ^ (x / 8 + y / 16 * (W / 8)) as u32;
+        for _ in 0..2 {
+            h = (h ^ (h >> 15)).wrapping_mul(0x85eb_ca6b);
+            h = (h ^ (h >> 13)).wrapping_mul(0xc2b2_ae35);
+        }
+        let ink = dot < 5 && line < 7 && h.rotate_right((line * 5 + dot) as u32) & 1 != 0;
+        *v = if ink { 30 } else { 220 };
+    }
+    p
+}
+
 /// A page of text needs far more than a slow link carries in one go. It comes in passes that
 /// each keep to their budget once the first has shown what text costs, and ends as sharp as
 /// without a cap.
@@ -65,6 +83,31 @@ fn x264_a_page_too_large_for_a_slow_link_sharpens_in_parts() {
         slow > free - 0.5,
         "{slow:.2} dB after {passes} passes, {free:.2} uncapped"
     );
+}
+
+/// Someone reads page after page. What the last steps on one cost says little about the first
+/// ones on the next, and the pass that follows a turn keeps to its budget all the same, also with
+/// the two threads a server with four CPUs or more gives x264.
+#[test]
+fn x264_the_first_pass_over_a_new_page_keeps_to_its_budget() {
+    for (kbps, threads) in [(2000, 1), (8000, 1), (2000, 2), (8000, 2)] {
+        let mut cfg = capped(kbps);
+        cfg.threads = threads;
+        let mut s = Refining::sized(open(&cfg).unwrap(), W, H);
+        for page in 0..4 {
+            s.pic = letters(page << 20);
+            s.step(page == 0, None);
+            let budget = planned(kbps).max_bytes.unwrap();
+            let (first, _) = s.step(false, Some(planned(kbps)));
+            assert!(
+                page == 0 || (budget / 4..budget * 3 / 2).contains(&first),
+                "{kbps}, {threads} threads, page {page}: {first} of {budget} bytes"
+            );
+            while s.enc.refinable(12) {
+                s.step(false, Some(planned(kbps)));
+            }
+        }
+    }
 }
 
 const FINEST: Refine = Refine {

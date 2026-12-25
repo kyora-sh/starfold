@@ -257,3 +257,27 @@ fn passes_that_end_no_sharper_than_the_best_one_end() {
     s.coded(&[69; COLS * ROWS], None);
     assert!(s.qp.iter().all(|&q| q as i32 == UNKNOWN_QP));
 }
+
+/// The first pass over a picture that dropped detail to keep to the rate goes by what the first
+/// ones on the last such picture cost, and the later ones by what they always did.
+#[cfg(feature = "x264")]
+#[test]
+fn the_first_steps_on_a_picture_without_its_detail_are_not_free() {
+    let all = COLS * ROWS;
+    let turn = |s: &mut Sharpness, qp: u8, changed: Option<&[u8]>| {
+        s.moved(UNKNOWN_QP, None);
+        s.turned(&[qp; COLS * ROWS], changed);
+        (s.pass(budget(5000)).unwrap(), taken(s).len())
+    };
+    let mut s = at(51, BLOCKS);
+    assert_eq!(turn(&mut s, 44, None), (46, all));
+    // 5 steps at a byte each.
+    assert_eq!(turn(&mut s, 51, None), (47, all));
+    s.refined(47, 10_000);
+    assert_eq!(turn(&mut s, 51, None), (48, 625));
+    // A line that changed says nothing about what is around it.
+    assert_eq!(turn(&mut s, 44, Some(&map(0..COLS))), (48, 625));
+    // A pass that brings nothing says they are cheaper, and what the others cost stands.
+    s.refined(48, 0);
+    assert_eq!(turn(&mut s, 51, None), (48, 800));
+}

@@ -1,9 +1,16 @@
+/// What starfold's patches add to x264.h, and the cfg for the code that needs it.
+const X264_PATCHES: [(&str, &str); 5] = [
+    ("scroll_rows", "x264_scroll_hints"),
+    ("kept_pts", "x264_kept_refs"),
+    ("b_mb_info_true_qp", "x264_true_qp"),
+    ("mb_qp", "x264_coded_qp"),
+    ("X264_MBINFO_HELD", "x264_held"),
+];
+
 fn main() {
-    println!("cargo:rustc-check-cfg=cfg(x264_scroll_hints)");
-    println!("cargo:rustc-check-cfg=cfg(x264_kept_refs)");
-    println!("cargo:rustc-check-cfg=cfg(x264_true_qp)");
-    println!("cargo:rustc-check-cfg=cfg(x264_coded_qp)");
-    println!("cargo:rustc-check-cfg=cfg(x264_held)");
+    for (_, cfg) in X264_PATCHES {
+        println!("cargo:rustc-check-cfg=cfg({cfg})");
+    }
     let target = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     let out = std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap());
     println!("cargo:rerun-if-changed=build.rs");
@@ -35,34 +42,30 @@ fn x264_bindings(include_paths: &[std::path::PathBuf], out: &std::path::Path) {
         .allowlist_type("x264_.*")
         .allowlist_var("X264_.*")
         .layout_tests(false);
+    let mut patched = false;
     for p in include_paths {
         b = b.clang_arg(format!("-I{}", p.display()));
         for header in [p.join("x264.h"), p.join("x264_config.h")] {
             if header.exists() {
                 println!("cargo:rerun-if-changed={}", header.display());
+                patched |= std::fs::read_to_string(&header)
+                    .is_ok_and(|h| h.contains("modified by the starfold project"));
             }
         }
     }
     let mut code = b.generate().expect("bindgen x264").to_string();
-    if code.contains("scroll_rows") {
-        println!("cargo:rustc-cfg=x264_scroll_hints");
-    }
-    if code.contains("kept_pts") {
-        println!("cargo:rustc-cfg=x264_kept_refs");
-    }
-    if code.contains("b_mb_info_true_qp") {
-        println!("cargo:rustc-cfg=x264_true_qp");
-    }
-    if code.contains("pub mb_qp:") {
-        println!("cargo:rustc-cfg=x264_coded_qp");
-    }
-    if code.contains("X264_MBINFO_HELD") {
-        println!("cargo:rustc-cfg=x264_held");
+    // Whole names: without rustfmt bindgen puts spaces between all tokens.
+    let words = || code.split(|c: char| !(c.is_alphanumeric() || c == '_'));
+    for (name, cfg) in X264_PATCHES {
+        if words().any(|w| w == name) {
+            println!("cargo:rustc-cfg={cfg}");
+        } else if patched {
+            panic!("x264 has other patches than third_party/x264: no {name} in x264.h");
+        }
     }
     // x264.h renames x264_encoder_open after the library's build number (a macro
     // bindgen can't follow); alias whichever version this x264 has.
-    let open = code
-        .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+    let open = words()
         .find(|w| {
             w.strip_prefix("x264_encoder_open_")
                 .is_some_and(|n| n.chars().all(|c| c.is_ascii_digit()))
