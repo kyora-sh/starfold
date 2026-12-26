@@ -40,6 +40,7 @@ vcpkg_from_gitlab(
         0014-Report-the-QP-each-macroblock-was-coded-at.patch
         0015-Copy-still-macroblocks-that-a-forced-QP-cannot-impro.patch
         0016-Let-the-caller-hold-back-constant-macroblocks.patch
+        0017-Let-the-caller-limit-what-constant-macroblocks-take.patch
 )
 
 function(mark_modified path)

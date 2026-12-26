@@ -1651,15 +1651,16 @@ impl Refining {
     }
 }
 
-/// x264 under VBV, as it streams, at one thread and sliced, each with and without a byte
-/// budget: every pass sends bytes and no IDR. At one thread no pass leaves the picture worse,
-/// a budget holds within twice itself, and the last leaves it far sharper than motion did and
-/// complete. Sliced runs under VBV assert only bytes and no IDR: x264's row rate control reads
-/// the other slices' live size estimates (`ratecontrol.c` `x264_ratecontrol_mb`), so their
-/// pictures and sizes depend on thread timing; under the full suite's load a first budgeted
-/// step once came out 6.06e-5 dB below the one before. Sliced refinement is asserted pass by
-/// pass without VBV, below. A budgeted first step may change nothing: motion records its blocks
-/// at QP 52, above any QP a pass aims for, until a pass proves better.
+/// x264 under VBV, as it streams, at one thread and sliced, each with and without a byte budget:
+/// every pass sends bytes and no IDR. At one thread no pass leaves the picture worse, a budget
+/// holds within twice itself, and the last leaves it far sharper than motion did. Three passes were
+/// enough with a budget while one could run far over it; now up to four more take the rest. Sliced
+/// runs under VBV assert only bytes and no IDR: x264's row rate control reads the other slices'
+/// live size estimates (`ratecontrol.c` `x264_ratecontrol_mb`), so their pictures and sizes depend
+/// on thread timing; under the full suite's load a first budgeted step once came out 6.06e-5 dB
+/// below the one before. Sliced refinement is asserted pass by pass without VBV, below. A budgeted
+/// first step may change nothing: motion records its blocks at QP 52, above any QP a pass aims for,
+/// until a pass proves better.
 #[cfg(feature = "x264")]
 #[test]
 fn x264_refining_sharpens_without_an_idr_at_any_thread_count_or_budget() {
@@ -1672,9 +1673,13 @@ fn x264_refining_sharpens_without_an_idr_at_any_thread_count_or_budget() {
         s.scroll(30);
         let motion = s.psnr();
         let mut prev = motion;
-        for qp in [20, 16, 12] {
+        let more = max_bytes.filter(|_| threads == 1).map_or(0, |_| 4);
+        for (i, qp) in [20, 16, 12, 12, 12, 12, 12].into_iter().enumerate() {
+            if i >= 3 + more || (i >= 3 && !s.enc.refinable(12)) {
+                break;
+            }
             let (n, key) = s.pass(qp, max_bytes);
-            let at = format!("t{threads} {max_bytes:?} qp {qp}");
+            let at = format!("t{threads} {max_bytes:?} pass {i}, qp {qp}");
             assert!(n > 0 && !key, "{at}: {n} bytes, key {key}");
             if threads == 1 {
                 assert!(max_bytes.is_none_or(|m| n <= m * 2), "{at}: {n} bytes");

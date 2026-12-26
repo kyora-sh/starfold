@@ -4,7 +4,7 @@ const X264_PATCHES: [(&str, &str); 5] = [
     ("kept_pts", "x264_kept_refs"),
     ("b_mb_info_true_qp", "x264_true_qp"),
     ("mb_qp", "x264_coded_qp"),
-    ("X264_MBINFO_HELD", "x264_held"),
+    ("mb_info_max_bytes", "x264_held"),
 ];
 
 fn main() {
