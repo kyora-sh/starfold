@@ -1605,6 +1605,7 @@ impl Refining {
                     pts_ms: self.pts,
                     force_keyframe,
                     static_mbs: map.as_deref_mut(),
+                    along: None,
                     refine,
                     answer: self.answer,
                 },

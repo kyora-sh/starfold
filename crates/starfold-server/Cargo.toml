@@ -169,6 +169,7 @@ name = "windows_helpers"
 harness = false
 
 [dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
 tokio-tungstenite = { version = "0.29", default-features = false, features = [
 	"handshake",
 ] }

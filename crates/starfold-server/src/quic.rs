@@ -32,7 +32,7 @@
 //! more, never read, within the 1 KiB it may send in all. The token follows the same rules as
 //! on TCP (media.rs), and so do the switch notices on the WebSocket, with `"on":"quic"`.
 //!
-//! `"input":1` says that the server reads datagrams once the media is on the connection: each
+//! `"input":1` says that the server reads datagrams as soon as it has the token: each
 //! holds copies of input and acknowledgements that the viewer also sends on its WebSocket, one
 //! to a line. A copy overtakes a WebSocket that waits for a lost packet, and input_order.rs
 //! applies each message once and in order. Before that, up to 4 KiB of datagrams are held.
@@ -80,7 +80,7 @@
 //! stays on the WebSocket until it asks again.
 
 use crate::hub::{Client, Hub};
-use crate::media::{carry, Slot, Tokens, TOKEN_LEN, TOKEN_WAIT};
+use crate::media::{carry, Slot, Start, Tokens, SHOWN_WITHIN, TOKEN_LEN, TOKEN_WAIT};
 use crate::negotiate::{HDR_V2, VIDEO_V2};
 use bytes::Bytes;
 use parking_lot::Mutex;
@@ -402,10 +402,12 @@ async fn connection(incoming: quinn::Incoming, q: &Quic, hub: &Hub) -> io::Resul
     };
     let closing = conn.clone();
     let viewer = Arc::downgrade(&c);
-    let r = carry(hub, c, offer, Slot::Quic, |rx, stop| {
+    let listener = tokio::spawn(listen(conn.clone(), viewer.clone(), Bytes::new()));
+    let r = carry(hub, c, offer, Slot::Quic, Start::Keyframe, |rx, stop| {
         pump(conn, viewer, rx, stop, None)
     })
     .await;
+    listener.abort();
     closing.close(VarInt::from_u32(0), b"");
     r
 }
@@ -504,10 +506,23 @@ async fn webtransport(
     };
     let closing = conn.clone();
     let viewer = Arc::downgrade(&c);
-    let r = carry(hub, c, offer, Slot::Quic, |rx, stop| {
+    let from = Start::Next {
+        within: match conn.stats().path.lost_packets {
+            0 => SHOWN_WITHIN,
+            _ => Duration::ZERO,
+        },
+        gone: Box::pin({
+            let conn = conn.clone();
+            async move { drop(conn.closed().await) }
+        }),
+    };
+    // the page acknowledges here from now on, also what `carry` waits for
+    let listener = tokio::spawn(listen(conn.clone(), viewer.clone(), datagram_head(id)));
+    let r = carry(hub, c, offer, Slot::Quic, from, |rx, stop| {
         pump(conn, viewer, rx, stop, Some(id))
     })
     .await;
+    listener.abort();
     closing.close(VarInt::from_u32(0), b"");
     drop(session);
     r
@@ -685,7 +700,6 @@ async fn pump(
     let head = wt.map(wt_head).unwrap_or_default();
     let mut counts = wt.map(|_| [0u32; 256]);
     let ask = wt.map(datagram_head).unwrap_or_default();
-    let listener = tokio::spawn(listen(conn.clone(), viewer.clone(), ask.clone()));
     let mut audio: Option<mpsc::UnboundedSender<Bytes>> = None;
     let mut live: Vec<Live> = Vec::new();
     let (open, opening) = mpsc::unbounded_channel();
@@ -772,7 +786,6 @@ async fn pump(
         let _ = open.send(([head.clone(), m, tail], copy, gone));
     }
     opener.abort();
-    listener.abort();
     Ok(())
 }
 
@@ -2059,6 +2072,83 @@ mod tests {
         want.sort();
         assert_eq!(got, want);
         serving.abort();
+    }
+
+    /// A browser that has yet to show a picture it can read, once the server has heard from it on
+    /// QUIC, and whether its media still waits to move there: a machine may take longer than that.
+    async fn moving() -> (
+        Arc<Client>,
+        browser::Browser,
+        tokio::task::JoinHandle<()>,
+        bool,
+    ) {
+        let hub = Hub::new();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let c = hub.add_client(tx);
+        c.started.store(true, Ordering::Relaxed);
+        c.needs_keyframe.store(false, Ordering::Relaxed);
+        c.legible.store(true, Ordering::Relaxed);
+        let (to, mut heard) = mpsc::channel(1);
+        *c.datagrams.lock() = Some(to);
+        c.inflight.lock().push_back(crate::hub::Inflight {
+            id: 7,
+            sent: Instant::now(),
+            bytes: 100,
+            held: false,
+            pass: false,
+        });
+        let q = Quic::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let serving = tokio::spawn(serve(q.clone(), hub.clone()));
+        let offer: serde_json::Value = serde_json::from_str(&q.offer(&c)).unwrap();
+        let b = browser::connect(
+            q.port,
+            offer["cert"].as_str().unwrap(),
+            browser::MEDIA,
+            offer["token"].as_str().unwrap().as_bytes(),
+        )
+        .await
+        .unwrap();
+        let ack = [&datagram_head(0)[..], b"ack"].concat();
+        b.conn.send_datagram(ack.into()).unwrap();
+        let got = tokio::time::timeout(Duration::from_secs(5), heard.recv()).await;
+        assert_eq!(got.unwrap().as_deref(), Some(&b"ack"[..]));
+        let waits = matches!(*c.media.lock(), Slot::Ws);
+        (c, b, serving, waits)
+    }
+
+    #[tokio::test]
+    async fn a_browser_is_heard_on_quic_before_its_media_moves_there() {
+        for _ in 0..10 {
+            let (_c, _b, serving, waits) = moving().await;
+            serving.abort();
+            if waits {
+                return;
+            }
+        }
+        panic!("only heard after the move");
+    }
+
+    #[tokio::test]
+    async fn a_session_that_ends_before_its_media_moved_there_costs_no_keyframe() {
+        for _ in 0..10 {
+            let (c, b, serving, waits) = moving().await;
+            b.conn.close(VarInt::from_u32(0), b"");
+            // the server's task for the session holds the viewer until it is done with it
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while Arc::strong_count(&c) > 2 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("the session is over within 5 s");
+            serving.abort();
+            let goes_on = c.started.load(Ordering::Relaxed);
+            if waits && goes_on && !c.needs_keyframe.load(Ordering::Relaxed) {
+                assert!(matches!(*c.media.lock(), Slot::Ws));
+                return;
+            }
+        }
+        panic!("the media moved to a session that had ended");
     }
 
     #[tokio::test]

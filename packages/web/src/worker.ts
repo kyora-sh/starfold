@@ -12,7 +12,7 @@
 //
 // On a protocol 2 server, a browser whose WebTransport can pin a certificate hash asks for
 // its video and audio on QUIC (quic.ts). Until the server's notice of the switch, or a
-// keyframe on QUIC that overtakes it, the media stays on the socket and what QUIC brings is
+// picture on QUIC that overtakes it, the media stays on the socket and what QUIC brings is
 // held; after a failed try, or the notice that media is back on the socket, it asks again on
 // the same socket after a pause.
 import { FrameQueue, KeyRequests, Percentiles } from './assembly';
@@ -362,14 +362,15 @@ function mediaOnQuic() {
 }
 
 /**
- * Whether `m` from QUIC is a keyframe the decoders are set up for. The server sends one first
- * and its notice at the same moment, but the notice comes behind all the pictures the socket
- * still has to deliver, on a link that loses packets seconds later.
+ * Whether `m` from QUIC is a picture the decoders are set up for. The first one needs nothing
+ * the socket still has to deliver: it is a keyframe, or the server knows that all before it
+ * were shown. Its notice, sent at the same moment, comes seconds later on a link that loses
+ * packets.
  */
-function startsOver(m: Uint8Array) {
+function isSwitch(m: Uint8Array) {
 	if (m[0] !== Bin.VideoV2) return false;
 	const h = parseVideoHeader(m);
-	return h.key && isCurrent(h, proto, epoch, ready);
+	return isCurrent(h, proto, epoch, ready);
 }
 
 /** Media back on the socket: a QUIC session is closed and nothing more from it counts. */
@@ -411,7 +412,7 @@ function onQuicOffer(o: QuicOffer) {
 			if (mediaOn === 'quic') onMessage(b);
 			else {
 				quicHeld.push(b);
-				if (!startsOver(m)) return;
+				if (!isSwitch(m)) return;
 				frames.cut();
 				mediaOnQuic();
 			}

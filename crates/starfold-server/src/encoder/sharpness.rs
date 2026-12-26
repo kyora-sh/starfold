@@ -19,6 +19,10 @@ const REFINE_FRUITLESS: u8 = 8;
 /// An encoder can't vouch for a macroblock at this QP: it is a step above the coarsest, 51.
 pub(crate) const UNKNOWN_QP: i32 = 52;
 
+/// The side of libaom's largest coding block, in macroblocks.
+#[cfg(feature = "libaom")]
+const LARGEST_BLOCK: usize = 8;
+
 /// How an encoder takes a pass that is too much for one frame.
 #[derive(Clone, Copy)]
 pub(crate) struct Parts {
@@ -44,6 +48,10 @@ pub(crate) struct Parts {
 pub(crate) struct Sharpness {
     /// No macroblock is coarser than this.
     pub(crate) qp: Vec<u8>,
+    /// The coarsest QP any picture since the last key was coded at under rate control.
+    roughest: u8,
+    /// The QP that macroblocks were at before a frame took them along unchanged.
+    before: Option<Vec<u8>>,
     /// What the last pass left out.
     held: Vec<bool>,
     cols: usize,
@@ -83,6 +91,8 @@ impl Sharpness {
     pub(crate) fn new(cols: usize, rows: usize, qp: i32, parts: Parts) -> Self {
         Sharpness {
             qp: vec![qp as u8; cols * rows],
+            roughest: UNKNOWN_QP as u8,
+            before: None,
             held: vec![false; cols * rows],
             cols,
             parts,
@@ -125,10 +135,60 @@ impl Sharpness {
         }
     }
 
+    /// [`Self::moved`] by a frame that also took along what `along` marks. Nothing changed there,
+    /// so however coarse the frame was, that is no harder to read than before. A coding block that
+    /// something changed in may be predicted from another picture as a whole.
+    #[cfg(feature = "libaom")]
+    pub(crate) fn took(&mut self, qp: i32, static_mbs: Option<&[u8]>, along: Option<&[u8]>) {
+        let mut before = self.before.take();
+        if let Some(m) = static_mbs.filter(|_| along.is_some() || before.is_some()) {
+            let b = before.get_or_insert_with(|| vec![UNKNOWN_QP as u8; m.len()]);
+            let along = |i: usize| along.is_some_and(|a| a[i] != 0);
+            let rows = self.qp.len() / self.cols;
+            for y in (0..rows).step_by(LARGEST_BLOCK) {
+                for x in (0..self.cols).step_by(LARGEST_BLOCK) {
+                    let blocks = self.area(x, y, LARGEST_BLOCK);
+                    let changed = blocks.clone().any(|i| m[i] == 0 && !along(i));
+                    for i in blocks {
+                        b[i] = match changed {
+                            true => UNKNOWN_QP as u8,
+                            false if along(i) => b[i].min(self.qp[i]),
+                            false => b[i],
+                        };
+                    }
+                }
+            }
+            self.before = before;
+        }
+        self.moved(qp, static_mbs);
+    }
+
+    /// A picture went out under rate control, no part of it coarser than `qp`.
+    pub(crate) fn went_out(&mut self, qp: i32, key: bool) {
+        self.roughest = match key {
+            true => qp as u8,
+            false => self.roughest.max(qp as u8),
+        };
+    }
+
+    /// Whether all but less than a quarter of the picture is at `qp` or finer: a letter typed on
+    /// a busy link may be coarse on a page that isn't. What moved is new or a copy, so it is no
+    /// coarser than the pictures since the last key were.
+    pub(crate) fn legible(&self, qp: u8) -> bool {
+        let before = |i| self.before.as_ref().map_or(UNKNOWN_QP as u8, |b| b[i]);
+        let qps = self.qp.iter().enumerate().map(|(i, &q)| q.min(before(i)));
+        let coarse = qps.filter(|&q| match q as i32 {
+            UNKNOWN_QP => self.roughest > qp,
+            _ => q > qp,
+        });
+        coarse.count() * 4 < self.qp.len()
+    }
+
     /// The frame that just moved the picture brought back one that stood at `qps`. It smeared
     /// that one as well, so a block asks for the pass that takes everything.
     #[cfg(feature = "libaom")]
     pub(crate) fn back(&mut self, qps: &[u8]) {
+        self.before = None;
         self.qp.copy_from_slice(qps);
         self.qp[0] = UNKNOWN_QP as u8;
     }

@@ -516,6 +516,9 @@ impl VideoEncoder for X264 {
                 None => {
                     let key = pic_out.b_keyframe != 0;
                     let map = static_mbs.filter(|_| !key);
+                    let roughest = coded.and_then(|qps| qps.iter().map(|q| q & 0x7f).max());
+                    self.sharpness
+                        .went_out(roughest.map_or(UNKNOWN_QP, i32::from), key);
                     self.sharpness.moved(UNKNOWN_QP, map);
                     if let Some(qps) = coded {
                         self.sharpness.turned(qps, map);
@@ -563,6 +566,10 @@ impl VideoEncoder for X264 {
 
     fn coarse(&self, qp: u8) -> Option<bool> {
         self.sharpness.by_area().then(|| self.refinable(qp))
+    }
+
+    fn legible(&self, qp: u8) -> bool {
+        self.sharpness.legible(qp)
     }
 }
 

@@ -733,6 +733,7 @@ impl Aom {
         }
         let key = opts.force_keyframe || self.fresh;
         let still = opts.static_mbs.as_deref().map(|m| &m[..mbs]);
+        let along = opts.along.filter(|a| a.len() >= mbs);
         if let Some(kept) = &mut self.kept {
             kept.update(p, still.filter(|_| !key));
         }
@@ -846,7 +847,7 @@ impl Aom {
         if out.is_empty() {
             match fixed {
                 Some(_) => self.sharpness.missed(),
-                None => self.sharpness.moved(UNKNOWN_QP, still),
+                None => self.sharpness.took(UNKNOWN_QP, still, along),
             }
             return Ok(out);
         }
@@ -862,8 +863,9 @@ impl Aom {
             // libaom skips the blocks whose source didn't change at whatever quantizer the frame
             // runs, so only a key's says where they are.
             None => {
+                self.sharpness.went_out(as_qp(q), whole);
                 let qp = if whole { as_qp(q) } else { UNKNOWN_QP };
-                self.sharpness.moved(qp, still.filter(|_| !whole))
+                self.sharpness.took(qp, still.filter(|_| !whole), along)
             }
         }
         match plan.screen {
@@ -900,6 +902,10 @@ impl VideoEncoder for Aom {
 
     fn refinable(&self, qp: u8) -> bool {
         self.sharpness.refinable(qp)
+    }
+
+    fn legible(&self, qp: u8) -> bool {
+        self.sharpness.legible(qp)
     }
 
     fn set_target(&mut self, kbps: u32, pixels: u64) {

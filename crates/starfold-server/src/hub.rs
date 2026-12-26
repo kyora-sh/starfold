@@ -115,6 +115,11 @@ pub struct Client {
     pub inflight: Mutex<VecDeque<Inflight>>,
     /// When an ack last retired a frame in flight.
     pub acked_at: Mutex<Instant>,
+    /// Tells a connection that waits to take the media over when an ack leaves no frame in
+    /// flight, and when a picture went out that can't be read.
+    pub(crate) waiting: tokio::sync::Notify,
+    /// The last frame it was sent leaves a picture that can be read, but for a small part.
+    pub(crate) legible: AtomicBool,
     /// Smoothed min RTT (ms), from pings.
     pub min_rtt_ms: AtomicU32,
     /// Exponentially-weighted estimate of delivered bytes/sec, from acks.
@@ -331,9 +336,13 @@ impl Client {
                 break;
             }
         }
+        let shown = retired > 0 && q.is_empty();
         drop(q);
         if retired > 0 {
             *self.acked_at.lock() = now;
+        }
+        if shown {
+            self.waiting.notify_one();
         }
         // To the bitrate control it is as if these passes had never been sent.
         let copy = retired == 0 && self.link.lock().passed.contains(&id);
@@ -801,6 +810,8 @@ impl Hub {
             audio: AtomicBool::new(false),
             inflight: Mutex::new(VecDeque::new()),
             acked_at: Mutex::new(Instant::now()),
+            waiting: tokio::sync::Notify::new(),
+            legible: AtomicBool::new(false),
             min_rtt_ms: AtomicU32::new(0),
             delivered: Mutex::new(RateEst {
                 window_start: Instant::now(),

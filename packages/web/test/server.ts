@@ -62,6 +62,7 @@ export const QUIC_PORT = {
 	half: 5,
 	dies: 6,
 	replaced: 7,
+	goesOn: 8,
 };
 
 /** One stripe of `parts` of a protocol 2 keyframe, without a picture in it. */
@@ -76,6 +77,13 @@ export function keyframe(
 	b[10] = stripe;
 	b[12] = parts;
 	b[19] = epoch;
+	return b;
+}
+
+/** A picture that needs the one before it. */
+export function delta(epoch: number, frame: number) {
+	const b = keyframe(epoch, frame);
+	b[1] = 0;
 	return b;
 }
 

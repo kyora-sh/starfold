@@ -189,6 +189,9 @@ pub struct EncodeOptions<'a> {
     /// One byte per macroblock (row-major, `width.div_ceil(16)` per row), nonzero where
     /// nothing changed since the last frame.
     pub static_mbs: Option<&'a mut [u8]>,
+    /// Nonzero on blocks that `static_mbs` doesn't mark although nothing changed there: the
+    /// frame takes them along to sharpen them.
+    pub along: Option<&'a [u8]>,
     /// Only with `Backend::refines_by_qp`; no frame comes out if nothing is coarser.
     pub refine: Option<Refine>,
     /// What input just changed: blocks `static_mbs` marks can wait for a pass, however coarse.
@@ -236,6 +239,11 @@ pub trait VideoEncoder: Send {
     /// every block, codes only those again and ends a pass at its bytes.
     fn coarse(&self, _qp: u8) -> Option<bool> {
         None
+    }
+    /// Whether nearly all of the picture is at `qp` or finer; false from an encoder that can't
+    /// tell.
+    fn legible(&self, _qp: u8) -> bool {
+        false
     }
     /// The target rate in kbit/s (0 = uncapped) and the pixels of the whole picture, of which
     /// this stream may be one stripe. The rate set for a keyframe is raised and hides it.
@@ -814,6 +822,10 @@ impl VideoEncoder for Pad {
 
     fn coarse(&self, qp: u8) -> Option<bool> {
         self.inner.coarse(qp)
+    }
+
+    fn legible(&self, qp: u8) -> bool {
+        self.inner.legible(qp)
     }
 
     fn set_target(&mut self, kbps: u32, pixels: u64) {
