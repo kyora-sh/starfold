@@ -35,6 +35,9 @@ pub struct Inflight {
     pub bytes: usize,
     /// It waited in the page for the decoders, so its ack says nothing about the link.
     pub held: bool,
+    /// A pass that makes a page readable. It fills the link by design and brings nothing new, so
+    /// the bitrate control doesn't see it. Later passes count for it.
+    pub pass: bool,
 }
 
 /// The protocol a client speaks: unknown until it sends `v,0|1` (protocol 1) or a
@@ -120,6 +123,7 @@ pub struct Client {
     /// Has received a keyframe since (re)starting video.
     pub started: AtomicBool,
     pub delay: Mutex<DelayEst>,
+    pub(crate) link: Mutex<Link>,
     pub route: Mutex<Route>,
     /// The display's refresh rate from the capability hello (0: not said).
     pub hz: AtomicU32,
@@ -147,6 +151,128 @@ pub struct DelayEst {
     pub queue_ms: f64,
 }
 
+/// How long a pass may keep the link busy. Whatever is typed meanwhile waits for it.
+pub(crate) const PASS_MS: f64 = 40.0;
+/// No pass is planned smaller than this, however slow the link, except [`PASS_PROBE`].
+pub(crate) const PASS_LEAST: usize = 4096;
+/// A pass so small that its time is the distance, on any link.
+pub(crate) const PASS_PROBE: usize = 512;
+
+/// What a viewer's link carries, by nothing but its last frames: whatever was true before the link
+/// changed is gone after [`LINK_MEMORY`]. When in doubt it says too little.
+#[derive(Default)]
+pub(crate) struct Link {
+    seen: VecDeque<Seen>,
+    /// The last passes that came back. Their acks may come again, and late.
+    passed: VecDeque<u32>,
+}
+
+const LINK_MEMORY: Duration = Duration::from_secs(10);
+const LINK_FRAMES: usize = 64;
+/// Frames whose times differ by less than this only show that the link is at least that fast: the
+/// rest may be jitter.
+const LINK_TELLS_MS: f64 = 30.0;
+/// A frame's time tells the speed only beside that of one this many times smaller.
+const LINK_SMALLER: usize = 4;
+
+fn keep<T>(last: &mut VecDeque<T>, new: T) {
+    if last.len() == LINK_FRAMES {
+        last.pop_front();
+    }
+    last.push_back(new);
+}
+
+#[derive(Clone, Copy)]
+struct Seen {
+    at: Instant,
+    bytes: usize,
+    ms: f64,
+    /// Nothing else was on its way when it was sent, so its time holds no wait.
+    alone: bool,
+}
+
+impl Link {
+    fn recent(&self, now: Instant, within: Duration) -> impl Iterator<Item = &Seen> {
+        let age = move |s: &&Seen| now.saturating_duration_since(s.at) < within;
+        self.seen.iter().filter(age)
+    }
+
+    /// The fastest frame of at most `most` bytes that was alone.
+    fn nearest(&self, now: Instant, within: Duration, most: usize) -> Option<Seen> {
+        let small = self.recent(now, within);
+        let small = small.filter(|s| s.alone && s.bytes <= most);
+        small.min_by(|a, b| a.ms.total_cmp(&b.ms)).copied()
+    }
+
+    /// A frame came back. One faster than every smaller one says that the viewer is nearer than
+    /// before, and the times until then mislead. One that tells the speed replaces those before it,
+    /// which would otherwise be measured against the small frames of a later link.
+    pub(crate) fn acked(&mut self, now: Instant, bytes: usize, ms: f64, alone: bool) {
+        let bytes = bytes.max(1);
+        let small = bytes / LINK_SMALLER;
+        if let Some(near) = self.nearest(now, LINK_MEMORY, small) {
+            if ms + 10.0 < near.ms {
+                self.seen.clear();
+            } else if ms - near.ms >= LINK_TELLS_MS {
+                self.seen.retain(|s| s.bytes <= small);
+            }
+        }
+        let seen = Seen {
+            at: now,
+            bytes,
+            ms,
+            alone,
+        };
+        keep(&mut self.seen, seen);
+    }
+
+    /// The bytes that take the link [`PASS_MS`]: what a frame has more than a much smaller one, by
+    /// what it took longer. One that was faster than the smaller one says nothing.
+    fn fits(&self, now: Instant) -> Option<f64> {
+        let mut fits: Option<f64> = None;
+        for s in self.recent(now, LINK_MEMORY) {
+            let Some(near) = self.nearest(now, LINK_MEMORY, s.bytes / LINK_SMALLER) else {
+                continue;
+            };
+            let longer = s.ms - near.ms;
+            if longer >= LINK_TELLS_MS {
+                fits = Some((s.bytes - near.bytes) as f64 * PASS_MS / longer);
+            } else if longer >= 0.0 {
+                let least = s.bytes as f64 * PASS_MS / LINK_TELLS_MS;
+                fits = Some(fits.map_or(least, |f| f.max(least)));
+            }
+        }
+        fits
+    }
+
+    /// The size of the next pass. Without a small frame lately there is nothing to compare with,
+    /// and it is one. Small enough also for a pass that ends well below its size, as most do.
+    pub(crate) fn pass(&self, now: Instant) -> usize {
+        let fits = self.fits(now).map_or(0, |f| f as usize).max(PASS_LEAST);
+        match self.nearest(now, LINK_MEMORY / 2, fits / (LINK_SMALLER + 2)) {
+            Some(_) => fits,
+            None => PASS_PROBE,
+        }
+    }
+
+    /// When a frame of `bytes` sent at `sent` leaves the link, if the last answer came at `acked`.
+    /// None: nobody knows, or the next pass has to be alone.
+    fn through(
+        &self,
+        now: Instant,
+        bytes: usize,
+        sent: Instant,
+        acked: Instant,
+    ) -> Option<Instant> {
+        let fits = self.fits(now).filter(|_| self.pass(now) > PASS_PROBE)?;
+        let away = self.nearest(now, LINK_MEMORY, usize::MAX)?.ms;
+        let ms = |ms: f64| Duration::from_secs_f64(ms / 1000.0);
+        let free = acked.checked_sub(ms(away));
+        let from = free.map_or(sent, |t| t.max(sent));
+        Some(from + ms(bytes as f64 * PASS_MS / fits))
+    }
+}
+
 pub struct RateEst {
     pub window_start: Instant,
     pub bytes: usize,
@@ -169,22 +295,36 @@ impl Client {
     }
 
     pub fn on_ack(&self, id: u32) {
+        self.on_ack_at(id, Instant::now())
+    }
+
+    pub(crate) fn on_ack_at(&self, id: u32, now: Instant) {
+        let last = *self.acked_at.lock();
         let mut q = self.inflight.lock();
         let mut acked = 0;
         let mut sample = None;
-        let mut retired = false;
+        let (mut retired, mut passes) = (0, 0);
         while let Some(f) = q.front() {
             if wrapping_le(f.id, id) {
-                retired = true;
-                acked += f.bytes;
+                retired += 1;
+                if f.pass {
+                    passes += 1;
+                    keep(&mut self.link.lock().passed, f.id);
+                } else {
+                    acked += f.bytes;
+                }
                 crate::trace::emit(|| {
                     let now = crate::trace::wall_ms();
                     let sent = now - f.sent.elapsed().as_secs_f64() * 1000.0;
                     serde_json::json!({"e": "ack", "c": self.id, "f": f.id,
                         "sent": sent, "at": now, "own": f.id == id})
                 });
-                if f.id == id && !f.held {
-                    sample = Some(f.sent.elapsed().as_secs_f64() * 1000.0);
+                if !f.held {
+                    let ms = now.saturating_duration_since(f.sent).as_secs_f64() * 1000.0;
+                    let own = f.id == id;
+                    let alone = own && retired == 1 && last <= f.sent;
+                    self.link.lock().acked(now, f.bytes, ms, alone);
+                    sample = (own && !f.pass).then_some(ms);
                 }
                 q.pop_front();
             } else {
@@ -192,21 +332,26 @@ impl Client {
             }
         }
         drop(q);
-        if retired {
-            *self.acked_at.lock() = Instant::now();
+        if retired > 0 {
+            *self.acked_at.lock() = now;
+        }
+        // To the bitrate control it is as if these passes had never been sent.
+        let copy = retired == 0 && self.link.lock().passed.contains(&id);
+        if copy || (passes > 0 && passes == retired) {
+            return;
         }
         if let Some(ms) = sample {
             let mut e = self.delay.lock();
-            if ms < e.base_ms || e.base_at.elapsed().as_secs() >= 10 {
+            if ms < e.base_ms || now.saturating_duration_since(e.base_at).as_secs() >= 10 {
                 e.base_ms = ms;
-                e.base_at = Instant::now();
+                e.base_at = now;
             }
             let qd = ms - e.base_ms;
             e.queue_ms = e.queue_ms * 0.7 + qd * 0.3;
         }
         let mut d = self.delivered.lock();
         d.bytes += acked;
-        let el = d.window_start.elapsed().as_secs_f64();
+        let el = now.saturating_duration_since(d.window_start).as_secs_f64();
         if el >= 0.5 {
             let r = d.bytes as f64 * 8.0 / el;
             d.rate_bps = if d.rate_bps == 0.0 {
@@ -215,7 +360,7 @@ impl Client {
                 d.rate_bps * 0.6 + r * 0.4
             };
             d.bytes = 0;
-            d.window_start = Instant::now();
+            d.window_start = now;
         }
     }
 
@@ -345,6 +490,21 @@ impl Client {
             q.len(),
             q.front().map(|f| f.sent.elapsed().as_millis()).unwrap_or(0),
         )
+    }
+
+    /// How long the oldest frame in flight has been on its way that the bitrate control follows.
+    pub(crate) fn overdue_ms(&self) -> u128 {
+        let q = self.inflight.lock();
+        let f = q.iter().find(|f| !f.pass);
+        f.map_or(0, |f| f.sent.elapsed().as_millis())
+    }
+
+    /// When the one frame in flight should have left the link. None: only its ack can tell.
+    pub(crate) fn through(&self, now: Instant) -> Option<Instant> {
+        let q = self.inflight.lock();
+        let f = q.front().filter(|_| q.len() == 1)?;
+        let acked = *self.acked_at.lock();
+        self.link.lock().through(now, f.bytes, f.sent, acked)
     }
 
     /// How long frames have been waiting with no ack retiring any of them: a slow link
@@ -654,6 +814,7 @@ impl Hub {
                 base_at: Instant::now(),
                 queue_ms: 0.0,
             }),
+            link: Default::default(),
             route: Mutex::new(Route::default()),
             hz: AtomicU32::new(0),
             slow: AtomicBool::new(false),

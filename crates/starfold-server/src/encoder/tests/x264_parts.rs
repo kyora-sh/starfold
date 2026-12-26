@@ -45,6 +45,15 @@ fn letters(seed: u32) -> Picture {
     p
 }
 
+/// A page nothing of which was on screen before, as a link of `kbps` first shows it.
+fn turned(kbps: u32) -> Refining {
+    let mut s = Refining::sized(open(&capped(kbps)).unwrap(), W, H);
+    s.step(false, None);
+    s.pic = letters(1 << 20);
+    assert!(!s.step(false, None).1);
+    s
+}
+
 /// A page of text needs far more than a slow link carries in one go. It comes in passes that
 /// each keep to their budget once the first has shown what text costs, and ends about as sharp as
 /// without a cap. The 0.8 dB are for this pattern: only a pass far over its budget, which the limit
@@ -209,6 +218,58 @@ fn x264_a_pass_always_takes_a_block() {
             assert!(last > 48.0, "{threads} threads: {first:.2} -> {last:.2} dB");
         }
     }
+}
+
+/// A page turned on a slow link is too coarse to read until passes that aim no finer have made
+/// it readable, and they take far less than the whole way.
+#[test]
+fn x264_says_when_a_page_can_be_read() {
+    if without_ffmpeg("x264_says_when_a_page_can_be_read") {
+        return;
+    }
+    let read = |kbps: u32, qp: u8| {
+        let mut s = turned(kbps);
+        assert_eq!(s.enc.coarse(32), Some(true), "{:.1} dB", s.psnr());
+        let (mut bytes, before) = (0, s.psnr());
+        while s.enc.coarse(qp) == Some(true) {
+            let r = Refine {
+                qp,
+                ..planned(kbps)
+            };
+            bytes += s.step(false, Some(r)).0;
+            assert!(bytes < 8 << 20, "never readable");
+        }
+        (s.psnr(), before, bytes)
+    };
+    for kbps in [2000, 8000] {
+        let ((rough, before, few), (_, _, all)) = (read(kbps, 32), read(kbps, 12));
+        assert!(rough > before + 8.0, "{kbps}: {before:.1} -> {rough:.1} dB");
+        assert!(few * 4 < all * 3, "{kbps}: {few} of {all} bytes");
+    }
+}
+
+/// On a page a slow link left coarse a frame sharpens still blocks too. What input changed goes out
+/// without that, and passes sharpen the rest later.
+#[test]
+fn x264_an_answer_leaves_what_is_still_as_it_is() {
+    if without_ffmpeg("x264_an_answer_leaves_what_is_still_as_it_is") {
+        return;
+    }
+    let run = |answer| {
+        let mut s = turned(8000);
+        let before = s.psnr();
+        let mut still = vec![1; W.div_ceil(16) * H.div_ceil(16)];
+        still[..4].fill(0);
+        s.map = Some(still);
+        s.answer = answer;
+        s.pic.texture(0, 0, 0, 64, 16, 8);
+        let (bytes, _) = s.step(false, None);
+        (bytes, s.psnr() - before)
+    };
+    let (alone, usual) = (run(true), run(false));
+    assert!(alone.0 * 4 < usual.0, "{alone:?}, {usual:?}");
+    assert!(alone.1.abs() < 0.05, "{alone:?}, {usual:?}");
+    assert!(usual.1 > 0.2, "{alone:?}, {usual:?}");
 }
 
 const FINEST: Refine = Refine {

@@ -9,16 +9,19 @@ const BLOCKS: Parts = Parts {
     area: Some(1),
     steps: 4,
     whole_at: None,
+    ends: false,
 };
 const TILES: Parts = Parts {
     area: Some(4),
     steps: UNKNOWN_QP,
     whole_at: Some(12),
+    ends: false,
 };
 const WHOLE: Parts = Parts {
     area: None,
     steps: 1,
     whole_at: None,
+    ends: false,
 };
 
 fn at(qp: i32, parts: Parts) -> Sharpness {
@@ -295,4 +298,24 @@ fn the_first_steps_on_a_picture_without_its_detail_are_not_free() {
     // A pass that brings nothing says they are cheaper, and what the others cost stands.
     s.refined(48, 0);
     assert_eq!(turn(&mut s, 51, None), (48, 800));
+}
+
+/// A game teaches that sharpening is dear, and once it stops the first steps cost next to nothing.
+/// Where a pass ends at its budget anyway, one that came out empty lets the next take more.
+#[test]
+fn an_empty_pass_lets_the_next_take_more() {
+    let passes = |ends| {
+        let mut s = at(28, Parts { ends, ..BLOCKS });
+        s.pass(budget(1_000_000));
+        s.refined(12, 240_000);
+        s.moved(44, None);
+        let mut n = 0;
+        while s.refinable(40) {
+            let qp = s.pass(budget(4096)).unwrap();
+            s.refined(qp, 100);
+            n += 1;
+        }
+        n
+    };
+    assert_eq!((passes(true), passes(false)), (3, 7));
 }

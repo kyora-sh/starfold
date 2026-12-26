@@ -160,6 +160,7 @@ const PARTS: Parts = Parts {
     area: Some(4),
     steps: UNKNOWN_QP,
     whole_at: Some(FINEST_QP as i32),
+    ends: false,
 };
 
 pub struct Aom {

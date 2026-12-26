@@ -232,6 +232,11 @@ pub trait VideoEncoder: Send {
     fn refinable(&self, _qp: u8) -> bool {
         false
     }
+    /// Whether part of the picture is still coarser than `qp`, from an encoder that knows it of
+    /// every block, codes only those again and ends a pass at its bytes.
+    fn coarse(&self, _qp: u8) -> Option<bool> {
+        None
+    }
     /// The target rate in kbit/s (0 = uncapped) and the pixels of the whole picture, of which
     /// this stream may be one stripe. The rate set for a keyframe is raised and hides it.
     fn set_target(&mut self, _kbps: u32, _pixels: u64) {}
@@ -805,6 +810,10 @@ impl VideoEncoder for Pad {
 
     fn refinable(&self, qp: u8) -> bool {
         self.inner.refinable(qp)
+    }
+
+    fn coarse(&self, qp: u8) -> Option<bool> {
+        self.inner.coarse(qp)
     }
 
     fn set_target(&mut self, kbps: u32, pixels: u64) {

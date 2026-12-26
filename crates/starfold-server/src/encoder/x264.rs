@@ -221,6 +221,7 @@ impl X264 {
                         area: holds.then_some(1),
                         steps: if holds { PASS_STEPS } else { 1 },
                         whole_at: None,
+                        ends: holds,
                     },
                 ),
                 maps: Default::default(),
@@ -391,6 +392,13 @@ impl VideoEncoder for X264 {
             // Nothing has changed since the last picture when a pass comes.
             #[cfg(x264_held)]
             let held = fixed.and_then(|_| self.sharpness.held());
+            #[cfg(x264_held)]
+            let still = match opts.answer && fixed.is_none() && self.sharpness.by_area() {
+                true => ffi::X264_MBINFO_CONSTANT | ffi::X264_MBINFO_HELD,
+                false => ffi::X264_MBINFO_CONSTANT,
+            };
+            #[cfg(not(x264_held))]
+            let still = ffi::X264_MBINFO_CONSTANT;
             #[cfg(not(x264_held))]
             let held: Option<&[bool]> = None;
             self.pic.prop.mb_info = ptr::null_mut();
@@ -404,11 +412,10 @@ impl VideoEncoder for X264 {
                         true => (ffi::X264_MBINFO_CONSTANT | ffi::X264_MBINFO_HELD) as u8,
                         false => ffi::X264_MBINFO_CONSTANT as u8,
                     })),
-                    (_, still) => map.extend(
-                        still
-                            .unwrap_or_default()
+                    (_, mbs) => map.extend(
+                        mbs.unwrap_or_default()
                             .iter()
-                            .map(|&s| (s != 0) as u8 * ffi::X264_MBINFO_CONSTANT as u8),
+                            .map(|&s| (s != 0) as u8 * still as u8),
                     ),
                 }
                 self.pic.prop.mb_info = map.as_mut_ptr();
@@ -552,6 +559,10 @@ impl VideoEncoder for X264 {
     /// Never with adaptive quantisation: no pass could count, so tails would only repeat.
     fn refinable(&self, qp: u8) -> bool {
         self.uniform() && self.sharpness.refinable(qp)
+    }
+
+    fn coarse(&self, qp: u8) -> Option<bool> {
+        self.sharpness.by_area().then(|| self.refinable(qp))
     }
 }
 

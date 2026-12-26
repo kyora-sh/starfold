@@ -30,6 +30,8 @@ pub(crate) struct Parts {
     /// Its frames touch blocks they don't code, so the pass at this QP that takes the last coarse
     /// blocks is over the whole picture.
     pub(crate) whole_at: Option<i32>,
+    /// It ends a pass at the bytes planned for it, so a guess that is too low costs nothing.
+    pub(crate) ends: bool,
 }
 
 /// How coarse each macroblock still is, and what sharpening them costs. A QP step costs the
@@ -202,6 +204,12 @@ impl Sharpness {
         !self.off && self.fruitless < REFINE_FRUITLESS && (qp as i32) < self.top()
     }
 
+    /// Whether a pass can leave out what is sharp enough.
+    #[cfg(feature = "x264")]
+    pub(crate) fn by_area(&self) -> bool {
+        self.parts.area.is_some()
+    }
+
     /// What the pass just planned leaves out, for an encoder that can.
     #[cfg(any(test, feature = "libaom", x264_held))]
     pub(crate) fn held(&self) -> Option<&[bool]> {
@@ -274,7 +282,8 @@ impl Sharpness {
         self.held.iter_mut().zip(left).for_each(|(h, l)| *h |= l);
     }
 
-    /// A pass at `qp` went out. One with next to nothing to sharpen says nothing about the next.
+    /// A pass at `qp` went out. One with next to nothing to sharpen says nothing about the next,
+    /// one that was to be large and came out empty lets it take more where a pass ends at its bytes.
     /// One over macroblocks of a starved picture that no pass took yet teaches `first`, and
     /// lowers `cost` only by its share of them.
     pub(crate) fn refined(&mut self, qp: i32, bytes: usize) {
@@ -304,7 +313,8 @@ impl Sharpness {
                 self.first = learned(self.first, seen, 1.0, FIRST_COST_RANGE);
             }
         }
-        if steps >= 100.0 && bytes >= 1024 {
+        let empty = self.parts.ends && steps * self.cost >= 2048.0;
+        if steps >= 100.0 && (bytes >= 1024 || empty) {
             self.cost = learned(self.cost, bytes as f64 / steps, share, REFINE_COST_RANGE);
         }
     }
