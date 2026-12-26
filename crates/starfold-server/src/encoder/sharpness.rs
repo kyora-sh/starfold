@@ -267,6 +267,13 @@ impl Sharpness {
         rest
     }
 
+    /// The pass that just went out reached the bytes it may take, and left out what `left` says
+    /// as well.
+    #[cfg(x264_held)]
+    pub(crate) fn cut(&mut self, left: impl Iterator<Item = bool>) {
+        self.held.iter_mut().zip(left).for_each(|(h, l)| *h |= l);
+    }
+
     /// A pass at `qp` went out. One with next to nothing to sharpen says nothing about the next.
     /// One over macroblocks of a starved picture that no pass took yet teaches `first`, and
     /// lowers `cost` only by its share of them.

@@ -46,8 +46,9 @@ fn letters(seed: u32) -> Picture {
 }
 
 /// A page of text needs far more than a slow link carries in one go. It comes in passes that
-/// each keep to their budget once the first has shown what text costs, and ends as sharp as
-/// without a cap.
+/// each keep to their budget once the first has shown what text costs, and ends about as sharp as
+/// without a cap. The 0.8 dB are for this pattern: only a pass far over its budget, which the limit
+/// rules out, brought it closer.
 #[test]
 fn x264_a_page_too_large_for_a_slow_link_sharpens_in_parts() {
     if without_ffmpeg("x264_a_page_too_large_for_a_slow_link_sharpens_in_parts") {
@@ -80,7 +81,7 @@ fn x264_a_page_too_large_for_a_slow_link_sharpens_in_parts() {
     let ((slow, passes), (free, _)) = (settle(1000), settle(0));
     assert!(passes > 1);
     assert!(
-        slow > free - 0.5,
+        slow > free - 0.8,
         "{slow:.2} dB after {passes} passes, {free:.2} uncapped"
     );
 }
@@ -106,6 +107,106 @@ fn x264_the_first_pass_over_a_new_page_keeps_to_its_budget() {
             while s.enc.refinable(12) {
                 s.step(false, Some(planned(kbps)));
             }
+        }
+    }
+}
+
+/// Codes `pic` as picture `n` of `stream`, and says how many bytes that took.
+#[cfg(x264_held)]
+fn coded(
+    enc: &mut X264,
+    pic: &Picture,
+    n: usize,
+    refine: Option<Refine>,
+    stream: &mut Vec<u8>,
+) -> usize {
+    let opts = EncodeOptions {
+        pts_ms: n as i64 * 33,
+        refine,
+        ..Default::default()
+    };
+    let units = enc.encode(&pic.view(), opts).unwrap();
+    assert_eq!(units.iter().any(|u| u.keyframe), n == 0);
+    let before = stream.len();
+    units.iter().for_each(|u| stream.extend_from_slice(&u.data));
+    stream.len() - before
+}
+
+/// A page that is nearly blank above and full of letters below. What the upper part costs says
+/// nothing about the lower one, and still no pass goes past its budget by more than a few blocks,
+/// with one thread or two. None is left behind.
+#[test]
+#[cfg(x264_held)]
+fn x264_no_pass_takes_more_than_it_may() {
+    let mut page = letters(1);
+    for (i, v) in page.y[..W * H / 2].iter_mut().enumerate() {
+        if i % W > 64 || i / W % 64 > 16 {
+            *v = 220;
+        }
+    }
+    for (kbps, threads) in [(1000, 1), (2000, 1), (8000, 1), (2000, 2)] {
+        let mut cfg = capped(kbps);
+        cfg.threads = threads;
+        let mut enc = X264::new(&cfg).unwrap();
+        let mut stream = Vec::new();
+        coded(&mut enc, &Picture::new(W, H), 0, None, &mut stream);
+        coded(&mut enc, &page, 1, None, &mut stream);
+        let budget = planned(kbps).max_bytes.unwrap();
+        let mut n = 2;
+        while enc.refinable(12) {
+            let bytes = coded(&mut enc, &page, n, Some(planned(kbps)), &mut stream);
+            assert!(
+                bytes <= budget + 500 * threads as usize,
+                "{kbps}, {threads} threads, pass {}: {bytes} of {budget} bytes",
+                n - 2
+            );
+            n += 1;
+            assert!(n < 400, "{kbps}: never done");
+        }
+        assert!(enc.sharpness.qp.iter().all(|&q| q <= 12), "{kbps}");
+        if !without_ffmpeg("x264_no_pass_takes_more_than_it_may") {
+            let (_, pictures, luma) = decode_as(&stream, Codec::H264);
+            assert_eq!(pictures, n);
+            let db = luma_psnr(&luma, W, &page);
+            assert!(db > 52.0, "{kbps}, {threads} threads: ends at {db:.2} dB");
+        }
+    }
+}
+
+/// However little a pass may take, even less than its headers, it takes a block. The ones that are
+/// sharp already don't use it up. No pass makes the picture worse, and it ends sharp.
+#[test]
+#[cfg(x264_held)]
+fn x264_a_pass_always_takes_a_block() {
+    const W: usize = 256;
+    const H: usize = 128;
+    let mut page = Picture::new(W, H);
+    page.texture(0, 0, 0, W, H, 0);
+    for threads in [1, 2] {
+        let mut cfg = capped(200);
+        (cfg.width, cfg.height, cfg.threads) = (W as u32, H as u32, threads);
+        let mut enc = X264::new(&cfg).unwrap();
+        let mut stream = Vec::new();
+        coded(&mut enc, &page, 0, None, &mut stream);
+        let least = Refine {
+            qp: 12,
+            max_bytes: Some(1),
+        };
+        let mut n = 1;
+        while enc.refinable(12) {
+            let before = enc.sharpness.qp.clone();
+            coded(&mut enc, &page, n, Some(least), &mut stream);
+            let closer = enc.sharpness.qp.iter().zip(&before).any(|(a, b)| a < b);
+            assert!(closer, "{threads} threads, pass {n}");
+            n += 1;
+        }
+        assert!(enc.sharpness.qp.iter().all(|&q| q <= 12));
+        if !without_ffmpeg("x264_a_pass_always_takes_a_block") {
+            let mut db = Vec::new();
+            decode_each(&stream, Codec::H264, |y, _| db.push(luma_psnr(y, W, &page)));
+            assert!(db.is_sorted(), "{threads} threads: {db:.2?}");
+            let (first, last) = (db[0], db[n - 1]);
+            assert!(last > 48.0, "{threads} threads: {first:.2} -> {last:.2} dB");
         }
     }
 }
