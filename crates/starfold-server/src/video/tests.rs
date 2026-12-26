@@ -1,5 +1,6 @@
 use super::*;
 use crate::encoder::{AccessUnit, Backend, BitstreamFormat, ColorInfo};
+use crate::hub::{Link, PASS_PROBE};
 use crate::input::InputEvent;
 use crate::negotiate::Implementation;
 use std::collections::HashMap;
@@ -73,6 +74,8 @@ struct Fake {
     empty_keys: bool,
     /// Refining passes this encoder still has something to sharpen with (None: none).
     refinable: Option<Arc<AtomicUsize>>,
+    /// Its picture is too coarse to read, if it knows that.
+    coarse: Option<Arc<AtomicBool>>,
     /// A refining pass spends this much of its budget (None: a few bytes).
     fill: Option<f64>,
     /// The frame rate of every rate change.
@@ -214,6 +217,10 @@ impl VideoEncoder for Fake {
             .is_some_and(|n| n.load(Ordering::Relaxed) > finer(qp))
     }
 
+    fn coarse(&self, _qp: u8) -> Option<bool> {
+        self.coarse.as_ref().map(|c| c.load(Ordering::Relaxed))
+    }
+
     fn holds_cap(&self) -> bool {
         self.holds
     }
@@ -255,6 +262,8 @@ struct Opts {
     h264_empty_keys: bool,
     /// Refining passes the first H.264 stripe's encoder has something to sharpen with.
     h264_refinable: Option<Arc<AtomicUsize>>,
+    /// The first H.264 stripe's picture is too coarse to read.
+    h264_coarse: Option<Arc<AtomicBool>>,
     /// H.264 refining passes spend this much of their budget.
     refine_fill: Option<f64>,
     /// The frame rate of every rate change of the first H.264 stripe's encoder.
@@ -307,6 +316,7 @@ fn fakes(o: Opts) -> Open {
                 refines: o.refines.clone(),
                 empty_keys: false,
                 refinable: None,
+                coarse: None,
                 fill: None,
                 rates: None,
                 delay: o.h264_hw_delay,
@@ -357,6 +367,7 @@ fn fakes(o: Opts) -> Open {
             refines: o.refines.clone().filter(|_| !hevc),
             empty_keys: o.h264_empty_keys && !hevc && h264 > 0,
             refinable: o.h264_refinable.clone().filter(|_| !hevc && h264 == 1),
+            coarse: o.h264_coarse.clone().filter(|_| !hevc && h264 == 1),
             fill: o.refine_fill.filter(|_| !hevc),
             rates: o.h264_rates.clone().filter(|_| !hevc && h264 == 1),
             delay: None,
@@ -491,6 +502,8 @@ fn whole(w: u32, h: u32) -> Frame {
         paintover: false,
         paintover_final: false,
         refine_tail: false,
+        refine_rough: false,
+        refine_most: 0,
         held: false,
         run: None,
         refine_qp: None,
@@ -1317,7 +1330,7 @@ fn a_viewer_whose_quic_went_quiet_is_not_dropped_for_what_it_did_not_acknowledge
     let mut closed = |frames: usize| {
         for _ in 0..frames {
             id += 1;
-            deliver(&hub, cohort, id, false, 1, &[]);
+            deliver(&hub, cohort, id, false, 1, false, &[]);
         }
         drain(&mut rx)
             .iter()
@@ -1377,7 +1390,7 @@ fn an_early_viewer_starts_over_after_another_was_ready_first() {
     assert!(b.codec_ready(1));
     // A picture that was already being encoded.
     let delta = [Bytes::from(vec![0; 24])];
-    deliver(&hub, cohort_of(&b).unwrap(), 99, false, 24, &delta);
+    deliver(&hub, cohort_of(&b).unwrap(), 99, false, 24, false, &delta);
     assert!(videos(&drain(&mut rb)).is_empty());
     push(&mut eng);
     assert!(key(videos(&drain(&mut rb))));
@@ -2132,6 +2145,7 @@ fn a_degraded_cohorts_keyframes_wait_for_flow_control() {
             sent: Instant::now(),
             bytes: 1,
             held: false,
+            pass: false,
         });
     }
     let views = eng.views();
@@ -2379,6 +2393,8 @@ fn skipped_damage_is_caught_up() {
         paintover: false,
         paintover_final: false,
         refine_tail: false,
+        refine_rough: false,
+        refine_most: 0,
         held: false,
         run: None,
         refine_qp: None,
@@ -2598,7 +2614,7 @@ fn a_viewer_that_stopped_answering_holds_back_no_pass() {
         .iter()
         .position(|c| c.refine.burst.by_qp)
         .unwrap();
-    assert!(p.eng.cohorts[i].drained(&views[i]));
+    assert!(p.eng.cohorts[i].drained(&views[i], Instant::now()));
 }
 
 /// Flow control has it, and it's old enough for the drain gate to let it by: no capture for it.
@@ -2655,9 +2671,12 @@ fn a_pass_waits_for_the_encoder_too() {
         .position(|c| c.refine.burst.by_qp)
         .unwrap();
     let c = &p.eng.cohorts[i];
-    assert!(c.drained(&views[i]));
+    assert!(c.drained(&views[i], Instant::now()));
     c.shared.busy.fetch_add(1, Ordering::AcqRel);
-    assert!(!c.drained(&views[i]), "a pass is still being encoded");
+    assert!(
+        !c.drained(&views[i], Instant::now()),
+        "a pass is still being encoded"
+    );
     c.shared.busy.fetch_sub(1, Ordering::AcqRel);
 }
 
@@ -3606,6 +3625,586 @@ fn refining(
     (hub, eng, c, rx, t)
 }
 
+/// A reader who turned page after page has made the burst wait for long. The new page is made
+/// readable all the same, at no cost to the burst. What is finer than that waits.
+#[test]
+fn a_page_too_coarse_to_read_does_not_wait_for_the_burst() {
+    let (seen, coarse) = (Refines::default(), Arc::new(AtomicBool::new(false)));
+    let hub = Hub::new();
+    let opts = Opts {
+        refines: Some(seen.clone()),
+        h264_refinable: Some(Arc::new(AtomicUsize::new(100))),
+        h264_coarse: Some(coarse.clone()),
+        ..Default::default()
+    };
+    let mut eng = Engine::new(config(), hub.clone(), W, H, &[H264], fakes(opts)).unwrap();
+    let (c, mut rx) = client(&hub);
+    join_legacy(&hub, &c);
+    push(&mut eng);
+    acked(&c, &mut rx);
+    let turned = Instant::now() + Duration::from_secs(60);
+    let mut passes = |eng: &mut Engine, at: Duration, band| -> Vec<(u8, usize)> {
+        seen.lock().unwrap().clear();
+        knows(&c, turned + at, 9000, 5.0);
+        capture(eng, W, H, band, turned + at);
+        let free = c.inflight.lock().back().is_some_and(|f| f.pass);
+        acked(&c, &mut rx);
+        let seen = seen.lock().unwrap();
+        let passes = seen.iter().filter_map(|r| r.0);
+        let passes: Vec<_> = passes.map(|r| (r.qp, r.max_bytes.unwrap())).collect();
+        let rough = passes.first().is_some_and(|p| p.0 == REFINE_READABLE);
+        assert_eq!(free, rough, "only those leave the bitrate target alone");
+        passes
+    };
+    let waits = |eng: &mut Engine| {
+        let b = &mut eng.cohorts[0].refine.burst;
+        (b.backoff, b.last_burst) = (REFINE_MAX_BACKOFF, Some(turned));
+        b.tokens = -1e9;
+    };
+    let ms = Duration::from_millis;
+    let none: [(u8, usize); 0] = [];
+    let rough = [(REFINE_READABLE, 9000)];
+    waits(&mut eng);
+    coarse.store(true, Ordering::Relaxed);
+    let page = Some(Band { y0: 0, y1: H });
+    assert_eq!(passes(&mut eng, Duration::ZERO, page), none);
+    assert_eq!(passes(&mut eng, ms(49), None), none);
+    assert_eq!(passes(&mut eng, ms(50), None), rough);
+    let typed = |at| {
+        let key = |down| crate::input::InputEvent::Key { keysym: 0x61, down };
+        hub.note_input_at(&key(true), turned + at);
+    };
+    typed(Duration::ZERO);
+    typed(ms(1));
+    assert_eq!(passes(&mut eng, ms(149), None), none, "while keys go on");
+    assert_eq!(passes(&mut eng, ms(150), None), rough);
+    *hub.input_at.lock() = None;
+    coarse.store(false, Ordering::Relaxed);
+    assert_eq!(passes(&mut eng, ms(160), None), rough);
+    assert_eq!(passes(&mut eng, ms(200), None), none, "it can be read");
+    let c = &eng.cohorts[0];
+    let (b, charged) = (&c.refine.burst, &c.shared.paintover_bytes);
+    assert_eq!((b.left, b.backoff), (3, REFINE_MAX_BACKOFF));
+    assert_eq!(charged.load(Ordering::Acquire), 0);
+    assert_eq!(passes(&mut eng, ms(2399), None), none);
+    eng.cohorts[0].refine.burst.tokens = 1e9;
+    let whole = (REFINE_FINEST, 9000);
+    assert_eq!(passes(&mut eng, ms(2400), None), [whole]);
+    coarse.store(true, Ordering::Relaxed);
+    let b = &mut eng.cohorts[0].refine.burst;
+    assert_eq!(b.left, 0, "the others came early");
+    (b.backoff, b.last_burst) = (0, None);
+    let next = ms(10_000);
+    assert_eq!(passes(&mut eng, next, page), none);
+    assert_eq!(passes(&mut eng, next + ms(150), None), [whole], "it is due");
+    assert_eq!(eng.cohorts[0].refine.burst.left, 2);
+}
+
+/// No pass takes more than the link carries in [`PASS_MS`], if the encoder can keep to that. For any
+/// other the target alone counts.
+#[test]
+fn a_pass_takes_no_more_than_the_link_carries() {
+    let planned = pass_bytes(8000, 1, false);
+    let first = |coarse: Option<bool>, fits: usize| {
+        let seen = Refines::default();
+        let hub = Hub::new();
+        let opts = Opts {
+            refines: Some(seen.clone()),
+            h264_refinable: Some(Arc::new(AtomicUsize::new(100))),
+            h264_coarse: coarse.map(|c| Arc::new(AtomicBool::new(c))),
+            ..Default::default()
+        };
+        let mut eng = Engine::new(config(), hub.clone(), W, H, &[H264], fakes(opts)).unwrap();
+        let (c, mut rx) = client(&hub);
+        join_legacy(&hub, &c);
+        push(&mut eng);
+        acked(&c, &mut rx);
+        seen.lock().unwrap().clear();
+        let later = Instant::now() + Duration::from_secs(1);
+        *c.link.lock() = Link::default();
+        if fits > 0 {
+            knows(&c, later, fits, 5.0);
+        }
+        capture(&mut eng, W, H, None, later);
+        acked(&c, &mut rx);
+        let seen = seen.lock().unwrap();
+        seen.iter().find_map(|r| r.0).unwrap().max_bytes.unwrap()
+    };
+    assert_eq!(first(Some(false), 9000), 9000);
+    assert_eq!(first(Some(false), 2 * planned), planned);
+    assert_eq!(first(Some(false), 1000), PASS_LEAST);
+    assert_eq!(first(Some(false), 0), PASS_PROBE, "nothing known yet");
+    assert_eq!(first(None, 9000), planned);
+}
+
+/// The first pass on an unknown link is tiny. Even one that brings nothing is a frame that comes back,
+/// so the next one isn't.
+#[test]
+fn one_small_pass_is_enough() {
+    let seen = Refines::default();
+    let hub = Hub::new();
+    let opts = Opts {
+        refines: Some(seen.clone()),
+        h264_refinable: Some(Arc::new(AtomicUsize::new(100))),
+        h264_coarse: Some(Arc::new(AtomicBool::new(false))),
+        ..Default::default()
+    };
+    let mut eng = Engine::new(config(), hub.clone(), W, H, &[H264], fakes(opts)).unwrap();
+    let (c, mut rx) = client(&hub);
+    join_legacy(&hub, &c);
+    push(&mut eng);
+    acked(&c, &mut rx);
+    seen.lock().unwrap().clear();
+    *c.link.lock() = Link::default();
+    let later = Instant::now() + Duration::from_secs(1);
+    for n in 0..3 {
+        capture(&mut eng, W, H, None, later + Duration::from_millis(400) * n);
+        acked(&c, &mut rx);
+    }
+    let sizes: Vec<_> = (seen.lock().unwrap().iter())
+        .filter_map(|r| r.0.and_then(|r| r.max_bytes))
+        .collect();
+    assert_eq!(sizes, [PASS_PROBE, PASS_LEAST, PASS_LEAST]);
+}
+
+/// Tells the server that `fits` bytes take the client's link [`PASS_MS`], and that it is `away` ms away.
+fn knows(c: &Client, now: Instant, fits: usize, away: f64) {
+    let mut link = c.link.lock();
+    *link = Link::default();
+    link.acked(now, 100, away, true);
+    link.acked(now, 2 * fits + 100, away + 2.0 * PASS_MS, true);
+}
+
+/// Where passes are sized by the link the next one goes out when the last should be through, not a
+/// round trip later. Never behind two, and never on a guess without a cap or for other encoders.
+#[test]
+fn a_pass_follows_once_the_link_should_be_free() {
+    for (coarse, max_kbps) in [(Some(false), 8000), (None, 8000), (Some(false), 0)] {
+        let hub = Hub::new();
+        let opts = Opts {
+            h264_refinable: Some(Arc::new(AtomicUsize::new(100))),
+            h264_coarse: coarse.map(|c| Arc::new(AtomicBool::new(c))),
+            ..Default::default()
+        };
+        let cfg = VideoConfig {
+            max_kbps,
+            ..config()
+        };
+        let mut eng = Engine::new(cfg, hub.clone(), W, H, &[H264], fakes(opts)).unwrap();
+        let (c, mut rx) = client(&hub);
+        join_legacy(&hub, &c);
+        push(&mut eng);
+        acked(&c, &mut rx);
+        let views = eng.views();
+        let free = |fits: usize, sent: &[u64]| {
+            let now = Instant::now();
+            *c.link.lock() = Link::default();
+            if fits > 0 {
+                knows(&c, now, fits, 5.0);
+            }
+            *c.inflight.lock() = (sent.iter())
+                .map(|&ms| Inflight {
+                    id: 9,
+                    sent: now - Duration::from_millis(ms),
+                    bytes: 10_000,
+                    held: false,
+                    pass: false,
+                })
+                .collect();
+            *c.acked_at.lock() = now - Duration::from_millis(500);
+            let co = &eng.cohorts[0];
+            (
+                co.drained(&views[0], now),
+                co.drains_ms(&views[0], now) < 100,
+            )
+        };
+        let sized = coarse.is_some() && max_kbps > 0;
+        assert_eq!(free(10_000, &[]), (true, false));
+        assert_eq!(free(10_000, &[80]), (sized, false));
+        assert_eq!(free(10_000, &[20]), (false, sized), "still on the link");
+        assert_eq!(free(10_000, &[80, 70]), (false, false), "two");
+        assert_eq!(free(0, &[80]), (false, false), "nothing known yet");
+    }
+}
+
+/// A frame sent behind another starts when that one is through, which its ack tells.
+#[test]
+fn a_frame_behind_another_is_through_later() {
+    let hub = Hub::new();
+    let (c, _rx) = client(&hub);
+    let now = Instant::now();
+    knows(&c, now, 10_000, 20.0);
+    c.inflight.lock().push_back(Inflight {
+        id: 1,
+        sent: now - Duration::from_millis(100),
+        bytes: 10_000,
+        held: false,
+        pass: false,
+    });
+    for (acked, begun) in [(500, 100.0), (50, 70.0)] {
+        *c.acked_at.lock() = now - Duration::from_millis(acked);
+        let at = c.through(now).unwrap();
+        let late = (now - at).as_secs_f64() * 1000.0;
+        assert!((late + PASS_MS - begun).abs() < 0.1, "{acked}: {late}");
+    }
+    let later = now + Duration::from_secs(6);
+    assert_eq!(c.link.lock().pass(later), PASS_PROBE);
+    assert!(c.through(later).is_none(), "a small one goes alone");
+    *c.link.lock() = Link::default();
+    c.link.lock().acked(now, 0, 20.0, true);
+    assert!(c.through(now).is_none(), "a frame of no bytes says nothing");
+}
+
+/// A link and the passes on it, one after the other: `kbps`, and `away` ms to the viewer. Each pass is
+/// planned by [`Link::pass`] and ends somewhere below that, as x264's do.
+struct Passes {
+    link: Link,
+    now: Instant,
+    sent: usize,
+    /// Bytes of the picture that answers a key, one each second. 0: nobody types.
+    answer: usize,
+    typed: Instant,
+}
+
+impl Passes {
+    fn new(answer: usize) -> Self {
+        let now = Instant::now();
+        Passes {
+            link: Link::default(),
+            now,
+            sent: 0,
+            answer,
+            typed: now,
+        }
+    }
+
+    /// 0 to 10 ms, the same in every run.
+    fn jitter(&self) -> f64 {
+        [0.0, 4.0, 1.0, 10.0, 2.0, 0.0, 5.0, 3.0, 1.0, 7.0, 2.0][self.sent % 11]
+    }
+
+    fn send(&mut self, bytes: usize, (kbps, away): (f64, f64)) -> f64 {
+        let own = bytes as f64 * 8.0 / kbps;
+        let ms = away + own + self.jitter();
+        self.now += Duration::from_secs_f64(ms / 1000.0);
+        self.sent += 1;
+        self.link.acked(self.now, bytes, ms, true);
+        own
+    }
+
+    /// For `secs` on this link: the longest pass, and the median plan of the last ones.
+    fn run(&mut self, secs: u64, link: (f64, f64)) -> (f64, usize) {
+        let end = self.now + Duration::from_secs(secs);
+        let (mut longest, mut sizes) = (0.0, Vec::new());
+        while self.now < end {
+            if self.answer > 0 && self.now - self.typed >= Duration::from_secs(1) {
+                self.typed = self.now;
+                self.send(self.answer, link);
+            }
+            let plan = self.link.pass(self.now);
+            let ends = [10, 5, 8, 3, 9, 6, 10][self.sent % 7];
+            longest = f64::max(longest, self.send(plan * ends / 10, link));
+            sizes.push(plan);
+        }
+        let mut last = sizes.split_off(sizes.len().saturating_sub(9));
+        last.sort();
+        (longest, last[last.len() / 2])
+    }
+}
+
+/// Passes one after the other, each alone on the link, whatever the pictures between them weigh. From a
+/// second after the link has changed none takes much longer than planned, and some seconds after it has
+/// forgotten the old one they have the right size again.
+#[test]
+fn passes_fit_the_link_whatever_it_does() {
+    let links = [
+        (500.0, 81.0),
+        (2000.0, 200.0),
+        (5000.0, 40.0),
+        (20_000.0, 40.0),
+        (100_000.0, 200.0),
+    ];
+    for answer in [0, 500, 1000, 1500, 4000] {
+        for before in links {
+            for after in links {
+                let mut p = Passes::new(answer);
+                p.send(58_000, before);
+                let least = |(kbps, _): (f64, f64)| PASS_MS.max(PASS_LEAST as f64 * 8.0 / kbps);
+                let (longest, _) = p.run(5, before);
+                assert!(longest < 1.5 * least(before), "{before:?}: {longest}");
+                p.run(1, after);
+                let (longest, _) = p.run(25, after);
+                assert!(
+                    longest < 1.5 * least(after),
+                    "{answer} {before:?} {after:?}: {longest}"
+                );
+                let (_, bytes) = p.run(2, after);
+                let right = (after.0 * PASS_MS / 8.0).max(PASS_LEAST as f64);
+                assert!(
+                    bytes as f64 > 0.6 * right,
+                    "{answer} {before:?} {after:?}: {bytes}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn the_link_is_known_by_its_last_frames() {
+    let start = Instant::now();
+    let after = |link: &mut Link, secs: u64, bytes, ms, alone| {
+        let now = start + Duration::from_secs(secs);
+        link.acked(now, bytes, ms, alone);
+        link.pass(now)
+    };
+    let mut l = Link::default();
+    assert_eq!(l.pass(start), PASS_PROBE, "nothing known");
+    for (secs, bytes, ms, alone, size, why) in [
+        (0, 100_000, 445.0, true, PASS_PROBE, "distance or speed?"),
+        (0, 500, 47.0, true, 10_000, "that tells"),
+        (1, 20_500, 87.0, true, 20_000, "twice as fast"),
+        (1, 20_500, 207.0, true, 5000, "slower"),
+        (1, 100, 27.0, false, 5000, "it wasn't alone"),
+        (1, 6600, 47.0, true, 8800, "at least that fast"),
+        (1, 3000, 47.0, true, 8800, "it needn't be slower"),
+        (1, 12_000, 45.0, true, 8800, "the small one waited, or this"),
+        (1, 4000, 46.0, true, 8800, "as good as a small one"),
+        (1, 8000, 87.0, true, 7500, "but not beside this"),
+        (6, 9000, 87.0, true, PASS_PROBE, "no small frame lately"),
+    ] {
+        assert_eq!(after(&mut l, secs, bytes, ms, alone), size, "{why}");
+    }
+    let later = start + Duration::from_secs(17);
+    assert_eq!(l.pass(later), PASS_PROBE, "forgotten");
+    let mut l = Link::default();
+    l.acked(start, 900, 47.0, true);
+    let why = "too large beside a pass that ends early";
+    assert_eq!(l.pass(start), PASS_PROBE, "{why}");
+}
+
+/// What the link was before a change never comes back, whichever of the old frames is forgotten first.
+#[test]
+fn a_link_that_changed_is_not_what_it_was() {
+    let start = Instant::now();
+    let at = |secs: u64| start + Duration::from_secs(secs);
+    let mut nearer = Link::default();
+    nearer.acked(at(0), 500, 47.0, true);
+    nearer.acked(at(1), 9000, 20.0, true);
+    assert_eq!(nearer.pass(at(1)), PASS_PROBE);
+    nearer.acked(at(1), 500, 20.0, true);
+    assert_eq!(nearer.pass(at(1)), 12_000);
+
+    let mut slower = Link::default();
+    slower.acked(at(0), 500, 20.0, true);
+    slower.acked(at(1), 400_000, 70.0, true);
+    assert_eq!(slower.pass(at(1)), 319_600);
+    slower.acked(at(2), 20_000, 121.0, true);
+    assert_eq!(slower.pass(at(2)), 7722);
+    slower.acked(at(9), 5500, 62.0, true);
+    assert_eq!(slower.pass(at(10)), PASS_PROBE);
+}
+
+/// Its time counts only if the frame had the link to itself, and a pass says as much as any other.
+#[test]
+fn an_ack_tells_the_link_whether_the_frame_was_alone() {
+    for (frames, behind, pass, size) in [
+        (1, false, false, 10_000),
+        (1, false, true, 10_000),
+        (1, true, false, PASS_PROBE),
+        (2, false, false, PASS_PROBE),
+    ] {
+        let hub = Hub::new();
+        let (c, _rx) = client(&hub);
+        let now = Instant::now();
+        let sent = now - Duration::from_millis(47);
+        c.link.lock().acked(now, 100_000, 445.0, true);
+        *c.acked_at.lock() = match behind {
+            true => now - Duration::from_millis(9),
+            false => now - Duration::from_millis(60),
+        };
+        for id in 1..=frames {
+            c.inflight.lock().push_back(Inflight {
+                id,
+                sent,
+                bytes: 500,
+                held: false,
+                pass,
+            });
+        }
+        c.on_ack_at(frames, now);
+        assert_eq!(c.link.lock().pass(now), size, "{frames} {behind}");
+    }
+}
+
+/// An ack got lost and the next frame's stands for both: that the first one took long still counts, but
+/// not as a queue.
+#[test]
+fn an_ack_tells_about_the_frames_before_it() {
+    for held in [false, true] {
+        let hub = Hub::new();
+        let (c, _rx) = client(&hub);
+        let now = Instant::now();
+        knows(&c, now, 10_000, 5.0);
+        let base = c.delay.lock().base_ms;
+        for (id, bytes, ms) in [(1, 10_000, 205), (2, 300, 190)] {
+            c.inflight.lock().push_back(Inflight {
+                id,
+                sent: now - Duration::from_millis(ms),
+                bytes,
+                held: held && id == 2,
+                pass: false,
+            });
+        }
+        c.on_ack_at(2, now);
+        assert_eq!(c.link.lock().pass(now), PASS_LEAST);
+        let own = if held { base } else { 190.0 };
+        assert_eq!(c.delay.lock().base_ms, own);
+    }
+}
+
+/// To the bitrate control it is as if the passes that make a page readable had never been sent, bit for
+/// bit, while its base expires, its windows close, acks are skipped or come twice and frames wait for
+/// decoders.
+#[test]
+fn the_bitrate_control_never_sees_these_passes() {
+    let judged = |passes: u64| {
+        let hub = Hub::new();
+        let (c, _rx) = client(&hub);
+        let start = Instant::now();
+        let ms = |ms: u64| start + Duration::from_millis(ms);
+        c.delay.lock().base_at = start;
+        c.delivered.lock().window_start = start;
+        let mut id = 0;
+        let mut send = |at: u64, bytes, held, pass| {
+            id += 1;
+            c.inflight.lock().push_back(Inflight {
+                id,
+                sent: ms(at),
+                bytes,
+                held,
+                pass,
+            });
+            id
+        };
+        let mut seen = Vec::new();
+        for n in 0..60 {
+            let (took, bytes) =
+                [(440, 100_000), (52, 3000), (45, 500), (300, 58_000)][n as usize % 4];
+            let at = n * 1000;
+            let mut last = send(at, bytes, n % 5 == 3, false);
+            if n % 3 == 2 {
+                if passes > 0 {
+                    send(at + 5, 4000, false, true);
+                }
+                last = send(at + 10, 800, false, false);
+            }
+            c.on_ack_at(last, ms(at + took));
+            for p in 0..passes {
+                let sent = at + 460 + p * 50;
+                let pass = send(sent, 500 + 900 * p as usize, p % 4 == 1, true);
+                c.on_ack_at(pass, ms(sent + 41 + p % 7));
+                c.on_ack_at(pass, ms(sent + 48));
+                c.on_ack_at(pass - p.min(1) as u32, ms(sent + 49));
+            }
+            let (e, d) = (c.delay.lock(), c.delivered.lock());
+            seen.push((e.base_ms, e.base_at - start, e.queue_ms));
+            seen.push((d.rate_bps, d.window_start - start, d.bytes as f64));
+        }
+        seen
+    };
+    assert_eq!(judged(0), judged(10));
+}
+
+/// A pass that takes long doesn't lower the target, not even while it is on its way. A frame that
+/// takes as long does, also behind a pass.
+#[test]
+fn a_slow_pass_leaves_the_target_alone() {
+    for (passes, falls) in [
+        (&[true][..], false),
+        (&[false], true),
+        (&[true, false], true),
+    ] {
+        let hub = Hub::new();
+        let mut eng = engine(&hub, &[H264], Opts::default());
+        let (c, mut rx) = client(&hub);
+        join_early(&hub, &c, &[Codec::H264]);
+        push(&mut eng);
+        assert!(c.codec_ready(1));
+        acked(&c, &mut rx);
+        for &pass in passes {
+            c.inflight.lock().push_back(Inflight {
+                id: 9,
+                sent: Instant::now() - Duration::from_secs(1),
+                bytes: 5000,
+                held: false,
+                pass,
+            });
+        }
+        let clients = hub.cohort_clients(eng.cohorts[0].shared.id);
+        let rc = &mut eng.cohorts[0].rc;
+        let target = rc.target;
+        rc.last_eval -= Duration::from_secs(1);
+        rc.update(&clients);
+        assert_eq!(rc.target < target, falls, "{passes:?}");
+    }
+}
+
+/// An ack for a pass that also answers for the frame before it: its bytes count, a time nobody knows.
+#[test]
+fn a_pass_answers_for_the_frame_before_it() {
+    let hub = Hub::new();
+    let (c, _rx) = client(&hub);
+    let now = Instant::now();
+    c.delay.lock().base_ms = 5.0;
+    c.delivered.lock().window_start = now;
+    for (id, pass) in [(1, false), (2, true)] {
+        c.inflight.lock().push_back(Inflight {
+            id,
+            sent: now,
+            bytes: 5000,
+            held: false,
+            pass,
+        });
+    }
+    c.on_ack_at(2, now + Duration::from_millis(400));
+    assert_eq!(c.delay.lock().queue_ms, 0.0);
+    assert_eq!(c.delivered.lock().bytes, 5000);
+}
+
+/// The link asks for passes of its size, unless others watch along who answer: then a viewer that
+/// hasn't for a while doesn't count. The smallest wins.
+#[test]
+fn the_slowest_viewer_that_answers_sizes_the_passes() {
+    let hub = Hub::new();
+    let mut eng =
+        Engine::new(config(), hub.clone(), W, H, &[H264], fakes(Opts::default())).unwrap();
+    let viewers: Vec<_> = (0..2).map(|_| client(&hub)).collect();
+    let silent = |c: &Client| {
+        c.inflight.lock().clear();
+        c.inflight.lock().push_back(Inflight {
+            id: 1,
+            sent: Instant::now() - Duration::from_millis(REFINE_DRAIN_MS as u64 + 500),
+            bytes: 5000,
+            held: false,
+            pass: false,
+        });
+    };
+    for (c, _) in &viewers {
+        join_legacy(&hub, c);
+    }
+    eng.replan();
+    let now = Instant::now();
+    let pass = |eng: &Engine| eng.views()[0].pass(now).unwrap();
+    knows(&viewers[0].0, now, 5000, 5.0);
+    assert_eq!(pass(&eng), PASS_PROBE, "nobody knows the other");
+    knows(&viewers[1].0, now, 9000, 5.0);
+    assert_eq!(pass(&eng), 5000);
+    silent(&viewers[0].0);
+    assert_eq!(pass(&eng), 9000);
+    silent(&viewers[1].0);
+    assert_eq!(pass(&eng), 5000);
+}
+
 #[test]
 fn tail_bytes_cost_the_next_burst_nothing() {
     let left = Arc::new(AtomicUsize::new(10));
@@ -3877,8 +4476,8 @@ fn input_without_a_break_holds_passes_back_for_a_second() {
 }
 
 /// While input goes on its answers leave out the blocks due for sharpening as long as passes fit
-/// in between: beside a video none does. An encoder that stops at a first QP leaves them out only
-/// right after input. Input that came after a pass was chosen still holds it back.
+/// in between: beside a video none does. Right after input they are always left out. Input that
+/// came after a pass was chosen still holds it back.
 #[cfg(feature = "libaom")]
 #[test]
 fn an_answer_goes_out_alone() {
@@ -3897,6 +4496,8 @@ fn an_answer_goes_out_alone() {
             paintover: false,
             paintover_final: false,
             refine_tail: false,
+            refine_rough: false,
+            refine_most: 0,
             held,
             run: run.map(|(run, _)| ms(run)),
             refine_qp: None,
@@ -3915,7 +4516,8 @@ fn an_answer_goes_out_alone() {
     let aom = first_qp(encoder::Backend::Libaom);
     assert_eq!(plan(aom, true, true, None), Some((1, None)));
     assert_eq!(plan(aom, true, false, None), Some((all, None)));
-    assert_eq!(plan(0, true, true, None), Some((all, None)));
+    assert_eq!(plan(0, true, true, None), Some((1, None)));
+    assert_eq!(plan(0, true, false, None), Some((all, None)));
     let on = Some((200, 200));
     assert_eq!(plan(0, true, false, Some((200, 9000))), Some((1, None)));
     assert_eq!(plan(0, true, false, Some((9000, 200))), Some((1, None)));
@@ -4233,6 +4835,7 @@ fn a_paint_over_doubles_the_cap_only_where_it_is_a_ceiling() {
         stripes: 2,
         paintover,
         refine: None,
+        readable: REFINE_READABLE,
         answer: false,
         fps: 30,
         max_fps: 30,

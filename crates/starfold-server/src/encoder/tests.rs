@@ -1547,6 +1547,8 @@ struct Refining {
     scrolled: usize,
     /// What each frame tells the encoder didn't change (x264 marks up its copy).
     map: Option<Vec<u8>>,
+    /// Input just changed the frames.
+    answer: bool,
     /// Every byte the encoder sent, in order.
     stream: Vec<u8>,
     /// How many pictures the stream holds, and the last one sent.
@@ -1581,6 +1583,7 @@ impl Refining {
             pts: 0,
             scrolled: 0,
             map: None,
+            answer: false,
             stream: Vec::new(),
             frames: 0,
             shown: Picture::new(w, h),
@@ -1603,7 +1606,7 @@ impl Refining {
                     force_keyframe,
                     static_mbs: map.as_deref_mut(),
                     refine,
-                    ..Default::default()
+                    answer: self.answer,
                 },
             )
             .unwrap();
@@ -1648,6 +1651,24 @@ impl Refining {
 
     fn pass(&mut self, qp: u8, max_bytes: Option<usize>) -> (usize, bool) {
         self.step(false, Some(Refine { qp, max_bytes }))
+    }
+}
+
+/// A pass of 512 bytes, as it goes out to learn the link, is about that small, and never nothing.
+#[cfg(all(feature = "x264", x264_held))]
+#[test]
+fn x264_makes_a_pass_as_small_as_a_probe() {
+    if without_ffmpeg("x264_makes_a_pass_as_small_as_a_probe") {
+        return;
+    }
+    for threads in [1, 4] {
+        let mut s = Refining::on(Backend::X264, threads, 30);
+        s.enc.set_rate(RateConfig::new(24.0, 3000, 30)).unwrap();
+        s.scroll(30);
+        for _ in 0..8 {
+            let (n, key) = s.pass(20, Some(512));
+            assert!((1..1024).contains(&n) && !key, "t{threads}: {n} bytes");
+        }
     }
 }
 

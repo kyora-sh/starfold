@@ -12,7 +12,7 @@ use crate::encoder::{
     StreamConfig, VideoEncoder,
 };
 use crate::hub::wait_any;
-use crate::hub::{Client, Hub, Inflight, Out, Phase, Proto, Stats};
+use crate::hub::{Client, Hub, Inflight, Out, Phase, Proto, Stats, PASS_LEAST, PASS_MS};
 use crate::negotiate::{self, Candidate, Choice, DecodeCap, DecoderConfig, Offer, StripeOffer};
 use bytes::Bytes;
 use parking_lot::Mutex;
@@ -111,6 +111,10 @@ struct Frame {
     refine_qp: Option<u8>,
     /// A pass after the burst's own: its bytes don't count against the refinement share.
     refine_tail: bool,
+    /// A pass that only makes the picture readable.
+    refine_rough: bool,
+    /// The most a pass may cost if the encoder can keep to it.
+    refine_most: usize,
     /// Input came just now: no pass starts.
     held: bool,
     /// How long input has gone on without a break.
@@ -290,6 +294,10 @@ struct Shared {
     paintover_bytes: AtomicU64,
     /// The last refining pass left something another could still sharpen.
     refinable: AtomicBool,
+    /// Part of the picture is still too coarse to read ([`REFINE_READABLE`]).
+    coarse: AtomicBool,
+    /// Its encoders end a pass at the bytes the link carries.
+    sized: AtomicBool,
     /// The QP its refinement settles a still picture at.
     finest: u8,
     /// The most this cohort takes frames at: its cap until encodes can't keep up, then
@@ -554,23 +562,37 @@ impl Cohort {
         }
     }
 
-    /// Whether what was encoded so far has reached this cohort's viewers. One that hasn't
-    /// answered for a while holds back nobody: flow control deals with it.
-    fn drained(&self, v: &View) -> bool {
-        self.shared.busy.load(Ordering::Acquire) == 0
-            && v.clients.iter().all(|c| {
-                let (n, age) = c.backlog();
-                n == 0 || age >= REFINE_DRAIN_MS
-            })
+    /// When the links to this cohort's viewers have carried what was encoded so far: once it is
+    /// acknowledged, or when the last frame should be through if passes are sized by the link. One
+    /// that hasn't answered for a while holds back nobody: flow control deals with it. None: only
+    /// an ack can tell.
+    fn through(&self, v: &View, now: Instant) -> Option<Instant> {
+        let sized = self.shared.sized.load(Ordering::Acquire);
+        v.clients.iter().try_fold(now, |at, c| match c.backlog() {
+            (0, _) | (_, REFINE_DRAIN_MS..) => Some(at),
+            (1, _) if sized => c.through(now).map(|t| t.max(at)),
+            _ => None,
+        })
     }
 
-    /// One pass in flight at most: what a viewer types next never waits behind two. Nor does
+    fn drained(&self, v: &View, now: Instant) -> bool {
+        self.shared.busy.load(Ordering::Acquire) == 0
+            && self.through(v, now).is_some_and(|t| t <= now)
+    }
+
+    /// How long until a pass that is due may follow the last frame, in ms.
+    fn drains_ms(&self, v: &View, now: Instant) -> i32 {
+        let at = self.through(v, now).filter(|&t| t > now);
+        at.map_or(100, |t| (t - now).as_millis().min(99) as i32 + 1)
+    }
+
+    /// One pass on the link at most: what a viewer types next never waits behind two. Nor does
     /// one go ahead of a keyframe that landed since the last look, which starts the burst over.
     fn pass_due(&self, v: &View, now: Instant) -> bool {
         let r = &self.refine;
         r.burst.due(now)
             && (!r.burst.by_qp
-                || (self.drained(v)
+                || (self.drained(v, now)
                     && r.keyframes == self.shared.keyframes.load(Ordering::Acquire)))
     }
 }
@@ -599,6 +621,16 @@ impl View {
     /// Whether anyone takes this cohort's frames: its viewers or a recording.
     fn watched(&self) -> bool {
         !self.clients.is_empty() || self.recorded
+    }
+
+    /// The size of the next pass: the smallest that any of its viewers' links asks for. One that
+    /// hasn't answered for a while counts only if none has.
+    fn pass(&self, now: Instant) -> Option<usize> {
+        let sizes = self.clients.iter().map(|c| {
+            let silent = c.backlog().1 >= REFINE_DRAIN_MS;
+            (silent, c.link.lock().pass(now))
+        });
+        sizes.min().map(|(_, bytes)| bytes)
     }
 }
 
@@ -1146,6 +1178,8 @@ impl Engine {
             keyframes: AtomicU64::new(0),
             paintover_bytes: AtomicU64::new(0),
             refinable: AtomicBool::new(true),
+            coarse: AtomicBool::new(false),
+            sized: AtomicBool::new(false),
             finest: finest_qp(&self.cfg, cand.backend),
             fps: AtomicU32::new(fps),
             base_fps: base_fps(&self.cfg),
@@ -1614,12 +1648,14 @@ impl Engine {
     /// Brings each watched cohort's refinement up to date with what its encoder did.
     fn update_refinement(&mut self, views: &[View], now: Instant) {
         let capped = self.cfg.max_kbps != 0;
-        let busy = self.busy(now);
+        let (busy, run) = (self.busy(now), self.run(now).is_some());
         for (c, v) in self.cohorts.iter_mut().zip(views) {
             if v.watched() {
                 // --max-kbps 0: the controller's floor applies after congestion, the budget doesn't.
                 let kbps = if capped { c.rc.target as u32 } else { 0 };
-                c.refine.update(&c.shared, kbps, now, busy);
+                c.refine.update(&c.shared, kbps, now, busy, run);
+                let planned = || (kbps as usize * PASS_MS as usize / 8).max(PASS_LEAST);
+                c.refine.fits = v.pass(now).unwrap_or_else(planned);
             }
         }
     }
@@ -1669,9 +1705,9 @@ impl Engine {
             .iter()
             .zip(views)
             .filter(|(_, v)| v.watched())
-            .map(|(c, _)| match c.refine.burst.due(now) {
+            .map(|(c, v)| match c.refine.burst.due(now) {
                 true if hold > 0 => hold,
-                true => 100,
+                true => c.drains_ms(v, now),
                 false => c.refine.burst.wait_ms(now).max(hold),
             })
             .min()
@@ -2016,7 +2052,7 @@ impl RateCtl {
                 continue;
             }
             let q = c.delay.lock().queue_ms;
-            let (_, age) = c.backlog();
+            let age = c.overdue_ms();
             let rtt = match c.min_rtt_ms.load(Ordering::Relaxed) {
                 0 => 40,
                 r => r,
@@ -2137,10 +2173,23 @@ struct Burst {
     /// The QP its passes aim for, and the one they stop at while someone types, clicks or scrolls.
     finest: u8,
     first: u8,
+    /// The picture is too coarse to read, and the burst has to wait. Until it may start, passes
+    /// make the picture readable, no more, as soon as it has been still for this long.
+    rough: Option<Duration>,
+    /// How many of those there were. They are the burst's first passes, so it has fewer left once
+    /// it starts, but their bytes don't count for it.
+    early: u32,
 }
 
 /// The QP a still picture is sharpened to.
 pub(crate) const REFINE_FINEST: u8 = 12;
+
+/// Text coded by x264 is readable up to here: 35 dB on a screen packed with small text, 38 dB on
+/// an ordinary page. From 44 on words lose letters, and at 51 most are gone.
+const REFINE_READABLE: u8 = 32;
+/// How long a picture nobody can read has to stay still before passes begin. While input goes on
+/// they wait as long as a burst does, or they would be in the way of the next key.
+const REFINE_ROUGH_STILL: Duration = Duration::from_millis(50);
 
 /// Whether a cohort refines by QP. x264 can't undo a pass's rate-control change on a capped
 /// stream at CRF 0, so one that may run at it keeps its plain paint-over.
@@ -2221,6 +2270,8 @@ impl Burst {
             tail: false,
             finest: REFINE_FINEST,
             first: REFINE_FINEST,
+            rough: None,
+            early: 0,
         }
     }
     fn moved(&mut self, now: Instant) {
@@ -2230,6 +2281,7 @@ impl Burst {
     /// All passes again, without the picture having moved.
     fn restart(&mut self) {
         self.left = self.len;
+        self.early = 0;
         self.tail = false;
     }
     /// Brings the byte budget up to date with what has been sent and the current cap.
@@ -2262,18 +2314,24 @@ impl Burst {
     fn funded(&self) -> bool {
         !self.by_qp || self.left < self.len || self.tail || self.target == 0 || self.tokens > 0.0
     }
+    fn ready(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.last_motion) >= self.gap(now) && self.funded()
+    }
     fn due(&self, now: Instant) -> bool {
         self.left > 0
-            && now.saturating_duration_since(self.last_motion) >= self.gap(now)
-            && self.funded()
+            && match self.rough {
+                Some(gap) => now.saturating_duration_since(self.last_motion) >= gap,
+                None => self.ready(now),
+            }
     }
     /// How long until `due` can change, in ms.
     fn wait_ms(&self, now: Instant) -> i32 {
-        if self.left == 0 || !self.funded() {
+        let gap = self.rough.unwrap_or_else(|| self.gap(now));
+        if self.left == 0 || !(self.rough.is_some() || self.funded()) {
             return 100;
         }
         let still = now.saturating_duration_since(self.last_motion).as_millis();
-        (self.gap(now).as_millis().saturating_sub(still)) as i32 + 1
+        (gap.as_millis().saturating_sub(still)) as i32 + 1
     }
     fn stop(&mut self) {
         self.left = 0;
@@ -2281,16 +2339,24 @@ impl Burst {
     }
     /// The QP the next pass aims for.
     fn qp(&self, busy: bool) -> Option<u8> {
-        self.by_qp
-            .then_some(if busy { self.first } else { self.finest })
+        let settled = if busy { self.first } else { self.finest };
+        self.by_qp.then_some(match self.rough {
+            Some(_) => settled.max(REFINE_READABLE),
+            None => settled,
+        })
     }
     /// Takes a pass.
     fn pass(&mut self, now: Instant) {
+        if self.rough.is_some() {
+            self.early = (self.early + 1).min(self.len - 1);
+            return;
+        }
         if self.by_qp && self.left == self.len && !self.tail {
             let costly = self.spent - self.spent_at_start >= REFINE_CHEAP_BYTES;
             self.backoff = (self.level(now) + costly as u32).min(REFINE_MAX_BACKOFF);
             self.last_burst = Some(now);
             self.spent_at_start = self.spent;
+            self.left -= self.early;
         }
         self.left -= 1;
     }
@@ -2316,6 +2382,8 @@ struct Refinement {
     waiting: bool,
     /// When the last pass went out.
     passed: Instant,
+    /// The most a pass may cost if the encoder can keep to it.
+    fits: usize,
 }
 
 /// What a job does to the refinement once it is queued.
@@ -2347,6 +2415,7 @@ impl Refinement {
             first: false,
             waiting: false,
             passed: Instant::now(),
+            fits: 0,
         }
     }
 
@@ -2382,7 +2451,7 @@ impl Refinement {
     /// A keyframe that went out is squeezed into the rate cap, so it starts a burst: at once if
     /// the screen has been still for long enough. One only asked for says nothing: an encoder that
     /// drops them is asked again and again.
-    fn update(&mut self, sh: &Shared, kbps: u32, now: Instant, busy: bool) {
+    fn update(&mut self, sh: &Shared, kbps: u32, now: Instant, busy: bool, run: bool) {
         if self.burst.by_qp {
             self.burst
                 .account(now, kbps, sh.paintover_bytes.load(Ordering::Acquire));
@@ -2393,6 +2462,16 @@ impl Refinement {
                 self.refiner.mark_all();
             }
         }
+        let rough = self.burst.by_qp
+            && sh.coarse.load(Ordering::Acquire)
+            && self.burst.left == self.burst.len
+            && !self.burst.tail
+            && !self.burst.ready(now);
+        let soon = match run {
+            true => self.burst.delay,
+            false => self.burst.delay.min(REFINE_ROUGH_STILL),
+        };
+        self.burst.rough = rough.then_some(soon);
         // Nothing pending, nothing to send.
         if self.burst.due(now) && !self.refiner.any_pending() {
             self.burst.stop();
@@ -2442,10 +2521,10 @@ impl Refinement {
             // Piggyback sharpening of blocks that have gone still on this frame: it encodes
             // what moved plus what is due, and everything else stays skipped.
             // While input goes on that is left to the passes in between, unless none has fitted for
-            // a while. An encoder that stops at a first QP answers any input without.
+            // a while. Right after input nothing is taken along: that answer has to be quick.
             let passes =
                 (out.run).is_some_and(|run| run.min(self.passed.elapsed()) < REFINE_HOLD_MAX);
-            let alone = passes || (f.held && self.burst.first > self.burst.finest);
+            let alone = passes || (f.held && self.burst.by_qp);
             let Some((due, band)) = self.refiner.due().filter(|_| !alone) else {
                 return Some((out, Step::Plain));
             };
@@ -2471,7 +2550,9 @@ impl Refinement {
         out.paintover_final = self.burst.left == 1;
         out.refine_qp = self.burst.qp(busy);
         let first = out.refine_qp > Some(self.burst.finest);
-        out.refine_tail = self.burst.tail;
+        out.refine_tail = self.burst.tail || self.burst.rough.is_some();
+        out.refine_rough = self.burst.rough.is_some();
+        out.refine_most = self.fits;
         Some((out, Step::Pass { first }))
     }
 
@@ -2857,6 +2938,8 @@ fn capture_loop(
                 paintover: false,
                 paintover_final: false,
                 refine_tail: false,
+                refine_rough: false,
+                refine_most: 0,
                 held: false,
                 run: None,
                 refine_qp: None,
@@ -2955,6 +3038,8 @@ struct StripeJob {
     stripes: usize,
     paintover: bool,
     refine: Option<Refine>,
+    /// The QP the picture can be read from.
+    readable: u8,
     answer: bool,
     fps: u32,
     /// The cohort's cap: the encoder's opening rate and the governor's frame budget.
@@ -2988,6 +3073,8 @@ struct StripeResult {
     error: Option<String>,
     /// A refining pass left something another could still sharpen.
     refinable: bool,
+    /// Part of the stripe is still too coarse to read, if the encoder knows that.
+    coarse: Option<bool>,
 }
 
 /// x264's sliced threads run the same instructions as one thread but take more CPU time: on
@@ -3242,14 +3329,17 @@ fn stripe_worker(
             Ok((key, out)) if out.len() > HDR => Some((key, out)),
             _ => None,
         };
+        let readable = job.readable;
         // Done with the picture before saying so: the capture thread reuses it then.
         drop(job);
         let refinable = refine.is_some_and(|r| s.enc.refinable(r.qp));
+        let coarse = s.enc.coarse(readable);
         let r = StripeResult {
             i,
             out: res,
             config,
             refinable,
+            coarse,
             failed,
             error,
         };
@@ -3278,6 +3368,7 @@ fn encode_loop(
         stripes_in.iter().map(|s| (s.y, s.h, false)).collect();
     // Consecutive failed encodes per stripe; a stripe not asked to encode hasn't recovered.
     let mut fails = vec![0u32; n];
+    let mut coarse = vec![None; n];
     let mut slow = SlowWatch::default();
     // This thread's copy of the recordings' taps: it never waits on their lock.
     let mut taps = crate::record::tap::Seen::default();
@@ -3334,7 +3425,14 @@ fn encode_loop(
         let ts = job.captured_at.duration_since(start).as_millis() as i64;
         let refine = job.refine_qp.map(|qp| Refine {
             qp,
-            max_bytes: (!uncapped).then(|| pass_bytes(target, n, job.run.is_some())),
+            max_bytes: (!uncapped).then(|| {
+                let planned = pass_bytes(target, n, job.run.is_some());
+                match (job.refine_rough, coarse.contains(&None)) {
+                    (true, _) => job.refine_most / n,
+                    (_, true) => planned,
+                    _ => planned.min(job.refine_most / n),
+                }
+            }),
         });
         // Persistent per-stripe workers keep each encoder's state warm in one core's cache.
         let mut pending = 0;
@@ -3350,6 +3448,7 @@ fn encode_loop(
                     stripes: n,
                     paintover: job.paintover,
                     refine,
+                    readable: sh.finest.max(REFINE_READABLE),
                     answer: job.held,
                     fps,
                     max_fps: sh.cap(),
@@ -3370,6 +3469,7 @@ fn encode_loop(
                     *sh.last_error.lock() = Some(e);
                 }
                 refinable[r.i] = r.refinable;
+                coarse[r.i] = r.coarse;
                 fails[r.i] = if r.failed { fails[r.i] + 1 } else { 0 };
                 results[r.i] = r.out;
                 configs[r.i] = r.config;
@@ -3379,6 +3479,10 @@ fn encode_loop(
             sh.refinable
                 .store(refinable.contains(&true), Ordering::Release);
         }
+        sh.coarse
+            .store(coarse.contains(&Some(true)), Ordering::Release);
+        let sized = !uncapped && !coarse.contains(&None);
+        sh.sized.store(sized, Ordering::Release);
         let worst = fails.iter().copied().max().unwrap_or(0);
         sh.failures.store(worst, Ordering::Release);
         if failed {
@@ -3401,6 +3505,7 @@ fn encode_loop(
             paintover_final,
             refine_qp,
             refine_tail,
+            refine_rough,
             band,
             captured_at,
             marker_ms,
@@ -3489,7 +3594,7 @@ fn encode_loop(
                 Bytes::from(out)
             })
             .collect();
-        deliver(&hub, sh.id, frame_id, all_key, total, &msgs);
+        deliver(&hub, sh.id, frame_id, all_key, total, refine_rough, &msgs);
         let from = crate::record::tap::Source {
             cohort: sh.id,
             codec: sh.cand.codec,
@@ -3519,7 +3624,15 @@ const HOPELESS: usize = 600;
 /// clients as is, protocol 2 clients in the epoch they confirmed, or were told of when they
 /// get early pictures. A viewer that has started over sees nothing until a frame that is a
 /// keyframe on every stripe, and an early viewer that has to miss one starts over.
-fn deliver(hub: &Hub, cohort: u64, frame_id: u32, all_key: bool, bytes: usize, msgs: &[Bytes]) {
+fn deliver(
+    hub: &Hub,
+    cohort: u64,
+    frame_id: u32,
+    all_key: bool,
+    bytes: usize,
+    pass: bool,
+    msgs: &[Bytes],
+) {
     let now = Instant::now();
     let mut v2: Vec<(u32, Vec<Bytes>)> = Vec::new();
     let early = hub.cohort_clients(cohort).iter().any(|c| c.sets_up());
@@ -3561,6 +3674,7 @@ fn deliver(hub: &Hub, cohort: u64, frame_id: u32, all_key: bool, bytes: usize, m
                 sent: now,
                 bytes,
                 held: false,
+                pass,
             });
         }
         let Some(e) = epoch else {
