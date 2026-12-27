@@ -8,12 +8,12 @@ const fast =
 	(f: () => void, ms = 0) =>
 		set(f, ms >= 1000 ? ms / 100 : ms);
 
-/** A video stream: a keyframe and the count of its stripe's messages before it. */
-const oneKeyframe = (parts: number) =>
+/** A video stream: a picture and the count of its stripe's messages before it. */
+const only = (picture: Uint8Array, count = 0) =>
 	new ReadableStream({
 		start(c) {
-			c.enqueue(keyframe(1, 30, parts));
-			c.enqueue(new Uint8Array(4));
+			c.enqueue(picture);
+			c.enqueue(new Uint8Array([0, 0, 0, count]));
 			c.close();
 		},
 	});
@@ -45,9 +45,13 @@ class FakeTransport {
 			close: () => {
 				if (this.port === QUIC_PORT.refused) this.end();
 				if ([QUIC_PORT.brings, QUIC_PORT.dies].includes(this.port))
-					this.streams.enqueue(oneKeyframe(1));
+					this.streams.enqueue(only(keyframe(1, 30)));
 				if (this.port === QUIC_PORT.dies) setTimeout(() => this.end(), 100);
-				if (this.port === QUIC_PORT.half) this.streams.enqueue(oneKeyframe(2));
+				if ([QUIC_PORT.half, QUIC_PORT.replaced].includes(this.port))
+					this.streams.enqueue(only(keyframe(1, 30, 2)));
+				if (this.port === QUIC_PORT.replaced)
+					for (const stripe of [0, 1])
+						this.streams.enqueue(only(keyframe(1, 31, 2, stripe), 1));
 			},
 		});
 	}

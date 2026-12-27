@@ -63,13 +63,17 @@ function start(
 	return { s, page, seen, worker };
 }
 
-function video(codec: string) {
-	const config = { codec, codedWidth: 640, codedHeight: 360 };
-	return { codec: 'h264', stripes: [{ y: 0, h: 360, config }] };
+function video(codec: string, n = 1) {
+	const config = { codec, codedWidth: 640, codedHeight: 360 / n };
+	const stripes = Array.from({ length: n }, (_, i) => i * (360 / n));
+	return {
+		codec: 'h264',
+		stripes: stripes.map((y) => ({ y, h: 360 / n, config })),
+	};
 }
 
 /** A worker that has answered an H.264 offer: what it sent, and an epoch's `codec` and keyframe. */
-async function agreed(...preload: string[]) {
+async function agreed(stripes: number, ...preload: string[]) {
 	const { s, page, seen, worker } = start(
 		{ preamble: () => 'ticket' },
 		undefined,
@@ -81,9 +85,11 @@ async function agreed(...preload: string[]) {
 	const json = () => got.filter((m) => m[0] === '{').map((m) => JSON.parse(m));
 	const size = { w: 640, h: 360 };
 	const codec = (epoch: number, name = 'avc1.640028') =>
-		ws.send(JSON.stringify({ t: 'codec', epoch, ...size, ...video(name) }));
+		ws.send(
+			JSON.stringify({ t: 'codec', epoch, ...size, ...video(name, stripes) })
+		);
 	const key = (epoch: number, frame = 9) => ws.send(keyframe(epoch, frame));
-	const videoOffers = [video('avc1.640028')];
+	const videoOffers = [video('avc1.640028', stripes)];
 	ws.send(JSON.stringify({ t: 'hello', protocol: 2, ...size, videoOffers }));
 	await until(() => json().some((m) => m.t === 'hello'), 5000);
 	return { json, codec, key, ws, got, worker };
@@ -125,6 +131,7 @@ async function asking() {
 /** A worker that takes pictures and has asked for its media on QUIC once. */
 async function viewing() {
 	const { json, codec, key, ws, got, worker } = await agreed(
+		2,
 		LATE_DECODER,
 		QUIC
 	);
@@ -234,7 +241,15 @@ describe('media on QUIC', () => {
 		expect(acks()).toEqual([9, 31]);
 	});
 
-	test('nor does one that came before its decoders were set up', async () => {
+	test('nor one whose missing stripe a newer keyframe replaced', async () => {
+		const { acks, offer, on } = await showing();
+		offer(QUIC_PORT.replaced);
+		await on('quic');
+		await until(() => acks().includes(31), 5000);
+		expect(acks()).toEqual([9, 30, 31]);
+	});
+
+	test('nor one that came before its decoders were set up', async () => {
 		const { acks, codec, key, offer, moved, on } = await viewing();
 		offer(QUIC_PORT.half);
 		moved('quic');
@@ -411,7 +426,7 @@ describe('the production worker', () => {
 	});
 
 	test('shows a keyframe that comes before its decoders are set up', async () => {
-		const { json, codec, key } = await agreed(LATE_DECODER);
+		const { json, codec, key } = await agreed(1, LATE_DECODER);
 		codec(1);
 		key(1);
 		expect(json()[0].early).toBe(true);
@@ -423,7 +438,7 @@ describe('the production worker', () => {
 	});
 
 	test('drops such a keyframe when the decoders cannot be set up', async () => {
-		const { json, codec, key } = await agreed(SLOW_DECODER);
+		const { json, codec, key } = await agreed(1, SLOW_DECODER);
 		codec(1);
 		key(1);
 		await until(() => json().length > 1, 5000);
@@ -434,7 +449,7 @@ describe('the production worker', () => {
 	});
 
 	test('keeps a keyframe that comes before the `codec` messages of its epoch and of the one before', async () => {
-		const { json, codec, key } = await agreed(LATE_DECODER);
+		const { json, codec, key } = await agreed(1, LATE_DECODER);
 		key(2);
 		codec(1);
 		codec(2);
@@ -446,7 +461,7 @@ describe('the production worker', () => {
 	});
 
 	test("keeps the next epoch's keyframe when this one's decoders cannot be set up", async () => {
-		const { json, codec, key } = await agreed(LATE_DECODER);
+		const { json, codec, key } = await agreed(1, LATE_DECODER);
 		codec(1, 'avc1.f40028');
 		key(2);
 		await until(() => json().some((m) => m.t === 'codec-error'), 5000);

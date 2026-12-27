@@ -52,7 +52,8 @@ export function fakeServer() {
 
 /** What worker-quic.ts makes of a session to each port; `brings` sends a keyframe of epoch 1,
  * frame 30, once it has the token, `half` one of the two stripes of such a frame, and `dies`
- * ends 100 ms after bringing it. */
+ * ends 100 ms after bringing it. `replaced` brings half of one too, and then a
+ * whole one that the lost half was given up for. */
 export const QUIC_PORT = {
 	neverReady: 1,
 	ready: 2,
@@ -60,16 +61,19 @@ export const QUIC_PORT = {
 	brings: 4,
 	half: 5,
 	dies: 6,
+	replaced: 7,
 };
 
-/** A protocol 2 keyframe's first stripe of `parts`, without a picture in it. */
+/** One stripe of `parts` of a protocol 2 keyframe, without a picture in it. */
 export function keyframe(
 	epoch: number,
 	frame: number,
-	parts = 1
+	parts = 1,
+	stripe = 0
 ): Uint8Array<ArrayBuffer> {
 	const b = new Uint8Array(24);
 	b.set([5, 1, 0, 0, 0, frame]);
+	b[10] = stripe;
 	b[12] = parts;
 	b[19] = epoch;
 	return b;

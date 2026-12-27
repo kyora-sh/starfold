@@ -139,6 +139,50 @@ describe('frame assembly', () => {
 		expect(q.size).toBe(0);
 	});
 
+	test('a frame no longer waits for a stripe that a newer keyframe replaced', () => {
+		const { q, shown, flush } = queue();
+		const come = (id: number, i: number, key = false) => {
+			q.open(id, 2, 0);
+			q.came(id, i, key, 2);
+			q.add(id, { i, y: 0, pic: new Pic(`${id} stripe ${i}`) });
+			flush();
+		};
+		come(5, 0);
+		come(6, 0, true);
+		expect(shown).toEqual([]);
+		come(6, 1, true);
+		const [five, six] = [
+			[5, ['5 stripe 0']],
+			[6, ['6 stripe 0', '6 stripe 1']],
+		];
+		expect(shown).toEqual([five, six] as typeof shown);
+		// the other way round: the keyframe of the lost stripe comes first
+		come(8, 1, true);
+		come(7, 0);
+		come(8, 0, true);
+		expect(shown.map(([id]) => id)).toEqual([5, 6, 8, 7]);
+	});
+
+	test('a frame still waits for a stripe that is only late', () => {
+		const { q, shown, flush } = queue();
+		// two of three stripes, and the keyframe may be of the one it goes without
+		q.open(5, 2, 0);
+		q.came(5, 0, false, 3);
+		q.add(5, { i: 0, y: 0, pic: new Pic('5 top') });
+		q.open(6, 1, 0);
+		q.came(6, 1, true, 3);
+		q.add(6, { i: 1, y: 360, pic: new Pic('6 middle') });
+		flush();
+		expect(shown).toEqual([]);
+		q.came(5, 2, false, 3);
+		q.add(5, { i: 2, y: 720, pic: new Pic('5 bottom') });
+		flush();
+		expect(shown).toEqual([
+			[5, ['5 top', '5 bottom']],
+			[6, ['6 middle']],
+		]);
+	});
+
 	test('a skipped stripe completes its frame with the others', () => {
 		const { q, shown, flush } = queue();
 		q.open(5, 2, 0);

@@ -12,6 +12,10 @@ export interface Part<P extends Closable> {
 }
 
 interface Pending<P extends Closable> {
+	parts: number;
+	/** The stripes that came, decoded or not, and how many of the others never will. */
+	came: Set<number>;
+	lost: number;
 	need: number;
 	got: Part<P>[];
 	t0: number;
@@ -24,6 +28,8 @@ export class FrameQueue<P extends Closable> {
 	private cutoff: number | null = null;
 	/** The frame each stripe's picture on screen is from. */
 	private shown = new Map<number, number>();
+	/** The frame each stripe's last keyframe is from. */
+	private keys = new Map<number, number>();
 
 	constructor(private readonly max: number) {}
 
@@ -53,9 +59,33 @@ export class FrameQueue<P extends Closable> {
 	open(id: number, parts: number, now: number): boolean {
 		if (this.frames.has(id)) return true;
 		if (this.order.length >= this.max) return false;
-		this.frames.set(id, { need: parts, got: [], t0: now });
+		this.frames.set(id, {
+			parts,
+			came: new Set(),
+			lost: 0,
+			need: parts,
+			got: [],
+			t0: now,
+		});
 		this.order.push(id);
 		return true;
+	}
+
+	/** Stripe `i` of frame `id` came, on a screen of `stripes`. A keyframe replaces what its
+	 * stripe still had under way, so an older frame no longer waits for that and is presented
+	 * with the stripes it has. */
+	came(id: number, i: number, key: boolean, stripes: number) {
+		this.frames.get(id)?.came.add(i);
+		if (key) this.keys.set(i, id);
+		for (const [n, f] of this.frames) {
+			let coming = 0;
+			for (let s = 0; s < stripes; s++) {
+				const k = this.keys.get(s);
+				const replaced = k !== undefined && ((n - k) | 0) < 0;
+				if (!f.came.has(s) && !replaced) coming++;
+			}
+			f.lost = Math.max(0, f.parts - f.came.size - coming);
+		}
 	}
 
 	/** One of the frame's stripes will not come (dropped, or nothing decoded). */
@@ -79,7 +109,7 @@ export class FrameQueue<P extends Closable> {
 		while (this.order.length) {
 			const id = this.order[0];
 			const f = this.frames.get(id)!;
-			if (f.got.length < f.need) return;
+			if (f.got.length < f.need - f.lost) return;
 			this.order.shift();
 			this.frames.delete(id);
 			const parts = f.got.filter((g) => {
@@ -105,6 +135,7 @@ export class FrameQueue<P extends Closable> {
 	reset() {
 		this.clear();
 		this.shown.clear();
+		this.keys.clear();
 		this.newest = null;
 		this.cutoff = null;
 	}
