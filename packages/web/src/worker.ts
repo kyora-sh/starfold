@@ -758,6 +758,7 @@ function onVideo(b: Uint8Array) {
 		dropAll();
 		return;
 	}
+	frames.came(h.frame, h.stripe, h.key, layout.length);
 	if (first) {
 		st.pipeMs += h.pipe / 10;
 		rate.note(performance.now());
