@@ -3072,6 +3072,7 @@ fn a_picture_that_can_t_be_read_is_news_for_a_waiting_connection() {
 /// Whoever holds the route sees the last picture sent and the answer for that one.
 #[test]
 fn a_picture_and_whether_it_can_be_read_are_seen_together() {
+    const LOOKS: usize = 20_000;
     let hub = Hub::new();
     let mut eng = engine(&hub, &[H264], Opts::default());
     let (c, mut rx) = client(&hub);
@@ -3084,16 +3085,17 @@ fn a_picture_and_whether_it_can_be_read_are_seen_together() {
     let (mut seen, mut wrong) = (Vec::new(), Vec::new());
     std::thread::scope(|s| {
         let sending = s.spawn(|| {
-            for id in (1000..500_000).take_while(|_| !done.load(Ordering::Relaxed)) {
+            for id in (1000..).take_while(|_| !done.load(Ordering::Relaxed)) {
                 let picture = Sent {
                     legible: even(id),
                     ..sent(1)
                 };
                 deliver(&hub, cohort, id, false, picture, &[]);
                 c.on_ack(id - 1);
+                std::thread::yield_now();
             }
         });
-        while seen.len() < 1000 && !sending.is_finished() {
+        while seen.len() < LOOKS && !sending.is_finished() {
             let route = c.route.lock();
             let last = c.inflight.lock().back().map(|f| f.id);
             if let Some(id) = last.filter(|id| *id >= 1000 && seen.last() != Some(id)) {
@@ -3107,7 +3109,7 @@ fn a_picture_and_whether_it_can_be_read_are_seen_together() {
         }
         done.store(true, Ordering::Relaxed);
     });
-    assert_eq!((seen.len(), wrong), (1000, vec![]));
+    assert_eq!((seen.len(), wrong), (LOOKS, vec![]));
 }
 
 /// The governor replaces an encoder right after a picture: whether that one can be read, the
