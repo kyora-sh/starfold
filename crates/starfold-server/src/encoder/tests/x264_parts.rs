@@ -231,6 +231,7 @@ fn x264_says_when_a_page_can_be_read() {
         let mut s = turned(kbps);
         assert_eq!(s.enc.coarse(32), Some(true), "{:.1} dB", s.psnr());
         let (mut bytes, before) = (0, s.psnr());
+        assert!(!s.enc.legible(32));
         while s.enc.coarse(qp) == Some(true) {
             let r = Refine {
                 qp,
@@ -239,6 +240,7 @@ fn x264_says_when_a_page_can_be_read() {
             bytes += s.step(false, Some(r)).0;
             assert!(bytes < 8 << 20, "never readable");
         }
+        assert!(s.enc.legible(qp));
         (s.psnr(), before, bytes)
     };
     for kbps in [2000, 8000] {
@@ -246,6 +248,22 @@ fn x264_says_when_a_page_can_be_read() {
         assert!(rough > before + 8.0, "{kbps}: {before:.1} -> {rough:.1} dB");
         assert!(few * 4 < all * 3, "{kbps}: {few} of {all} bytes");
     }
+}
+
+/// A page that went out sharp can still be read after a picture that doesn't say what moved.
+#[test]
+fn x264_the_next_picture_leaves_a_sharp_page_readable() {
+    if without_ffmpeg("x264_the_next_picture_leaves_a_sharp_page_readable") {
+        return;
+    }
+    let mut cfg = capped(0);
+    (cfg.rate.quality, cfg.best_quality) = (12.0, 12.0);
+    let mut s = Refining::sized(open(&cfg).unwrap(), W, H);
+    s.pic = text();
+    assert!(s.step(true, None).1);
+    assert!(s.enc.legible(32));
+    assert!(!s.step(false, None).1);
+    assert!(s.enc.legible(32));
 }
 
 /// On a page a slow link left coarse a frame sharpens still blocks too. What input changed goes out

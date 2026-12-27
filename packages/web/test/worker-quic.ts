@@ -1,7 +1,7 @@
 // Loaded after worker-preload.ts for the tests of media on QUIC: timers of a second and more
 // run 100 times as fast, and a WebTransport that pins certificates, whose sessions do what the
 // offered port says (server.ts, QUIC_PORT).
-import { keyframe, QUIC_PORT } from './server';
+import { delta, keyframe, QUIC_PORT } from './server';
 
 const fast =
 	(set: (f: () => void, ms: number) => unknown) =>
@@ -52,6 +52,8 @@ class FakeTransport {
 				if (this.port === QUIC_PORT.replaced)
 					for (const stripe of [0, 1])
 						this.streams.enqueue(only(keyframe(1, 31, 2, stripe), 1));
+				if (this.port === QUIC_PORT.goesOn)
+					this.streams.enqueue(only(delta(1, 10)));
 			},
 		});
 	}

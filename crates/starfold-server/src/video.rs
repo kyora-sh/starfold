@@ -121,7 +121,8 @@ struct Frame {
     run: Option<Duration>,
     /// Rows that changed in this capture.
     band: Option<Band>,
-    /// Per-macroblock change map for this capture (None: analyse everything).
+    /// Per-macroblock change map for this capture (None: analyse everything). [`ALONG`] marks
+    /// what didn't change but is due for sharpening.
     mb_dirty: Option<Arc<Vec<u8>>>,
     captured_at: Instant,
     marker_ms: i64,
@@ -156,6 +157,9 @@ fn union_opt(a: Option<Band>, b: Option<Band>) -> Option<Band> {
 fn or_maps(a: &[u8], b: &[u8]) -> Vec<u8> {
     a.iter().zip(b).map(|(x, y)| x | y).collect()
 }
+
+/// A macroblock that a frame only takes along, in its change map.
+const ALONG: u8 = 2;
 
 /// What a cohort skipped while it had no room, encoded with its next frame.
 struct Skipped {
@@ -2533,7 +2537,7 @@ impl Refinement {
                 .as_ref()
                 .map_or_else(|| vec![1; due.len()], |m| m.to_vec());
             for (d, r) in m.iter_mut().zip(&due) {
-                *d |= r;
+                *d |= r * ALONG;
             }
             out.band = Some(union(Some(b), band));
             out.mb_dirty = Some(Arc::new(m));
@@ -3075,6 +3079,8 @@ struct StripeResult {
     refinable: bool,
     /// Part of the stripe is still too coarse to read, if the encoder knows that.
     coarse: Option<bool>,
+    /// The stripe can be read, but for a small part.
+    legible: bool,
 }
 
 /// x264's sliced threads run the same instructions as one thread but take more CPU time: on
@@ -3239,15 +3245,19 @@ fn stripe_worker(
             stride_y: buf.width,
             stride_uv: suv,
         };
+        let marked = |with: u8| {
+            job.mb_dirty.as_ref().map(|d| {
+                let rows = s.h.div_ceil(16);
+                let start = (s.y / 16) * job.mb_cols;
+                d[start..start + rows * job.mb_cols]
+                    .iter()
+                    .map(|&x| (x == with) as u8)
+                    .collect::<Vec<u8>>()
+            })
+        };
         // Nonzero on unchanged macroblocks of this stripe (x264's X264_MBINFO_CONSTANT).
-        let mut info = job.mb_dirty.as_ref().map(|d| {
-            let rows = s.h.div_ceil(16);
-            let start = (s.y / 16) * job.mb_cols;
-            d[start..start + rows * job.mb_cols]
-                .iter()
-                .map(|&x| (x == 0) as u8)
-                .collect::<Vec<u8>>()
-        });
+        let mut info = marked(0);
+        let along = marked(ALONG).filter(|a| a.contains(&1));
         let te = Instant::now();
         let r = s.enc.encode(
             &frame,
@@ -3256,9 +3266,11 @@ fn stripe_worker(
                 force_keyframe: job.force_idr,
                 refine,
                 static_mbs: info.as_deref_mut(),
+                along: along.as_deref(),
                 answer: job.answer,
             },
         );
+        let legible = r.is_ok() && s.enc.legible(REFINE_READABLE);
         let mut config = None;
         let out = r.map(|aus| {
             let mut out = Vec::with_capacity(HDR + aus.iter().map(|a| a.data.len()).sum::<usize>());
@@ -3340,6 +3352,7 @@ fn stripe_worker(
             config,
             refinable,
             coarse,
+            legible,
             failed,
             error,
         };
@@ -3369,6 +3382,7 @@ fn encode_loop(
     // Consecutive failed encodes per stripe; a stripe not asked to encode hasn't recovered.
     let mut fails = vec![0u32; n];
     let mut coarse = vec![None; n];
+    let mut legible = vec![false; n];
     let mut slow = SlowWatch::default();
     // This thread's copy of the recordings' taps: it never waits on their lock.
     let mut taps = crate::record::tap::Seen::default();
@@ -3470,6 +3484,7 @@ fn encode_loop(
                 }
                 refinable[r.i] = r.refinable;
                 coarse[r.i] = r.coarse;
+                legible[r.i] = r.legible;
                 fails[r.i] = if r.failed { fails[r.i] + 1 } else { 0 };
                 results[r.i] = r.out;
                 configs[r.i] = r.config;
@@ -3594,7 +3609,12 @@ fn encode_loop(
                 Bytes::from(out)
             })
             .collect();
-        deliver(&hub, sh.id, frame_id, all_key, total, refine_rough, &msgs);
+        let sent = Sent {
+            bytes: total,
+            pass: refine_rough,
+            legible: !legible.contains(&false),
+        };
+        deliver(&hub, sh.id, frame_id, all_key, sent, &msgs);
         let from = crate::record::tap::Source {
             cohort: sh.id,
             codec: sh.cand.codec,
@@ -3620,19 +3640,21 @@ fn encode_loop(
 /// until it answers again or its media moves.
 const HOPELESS: usize = 600;
 
+/// What the server notes of a frame for each viewer it goes to.
+#[derive(Clone, Copy)]
+struct Sent {
+    bytes: usize,
+    /// A pass that leaves the bitrate target alone.
+    pass: bool,
+    /// The picture can be read with it, but for a small part.
+    legible: bool,
+}
+
 /// Sends one encoded frame to cohort `cohort`'s viewers that get frames: protocol 1
 /// clients as is, protocol 2 clients in the epoch they confirmed, or were told of when they
 /// get early pictures. A viewer that has started over sees nothing until a frame that is a
 /// keyframe on every stripe, and an early viewer that has to miss one starts over.
-fn deliver(
-    hub: &Hub,
-    cohort: u64,
-    frame_id: u32,
-    all_key: bool,
-    bytes: usize,
-    pass: bool,
-    msgs: &[Bytes],
-) {
+fn deliver(hub: &Hub, cohort: u64, frame_id: u32, all_key: bool, frame: Sent, msgs: &[Bytes]) {
     let now = Instant::now();
     let mut v2: Vec<(u32, Vec<Bytes>)> = Vec::new();
     let early = hub.cohort_clients(cohort).iter().any(|c| c.sets_up());
@@ -3672,10 +3694,14 @@ fn deliver(
             q.push_back(Inflight {
                 id: frame_id,
                 sent: now,
-                bytes,
+                bytes: frame.bytes,
                 held: false,
-                pass,
+                pass: frame.pass,
             });
+        }
+        c.legible.store(frame.legible, Ordering::Relaxed);
+        if !frame.legible {
+            c.waiting.notify_one();
         }
         let Some(e) = epoch else {
             for m in msgs {

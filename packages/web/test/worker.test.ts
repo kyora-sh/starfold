@@ -145,6 +145,7 @@ async function viewing() {
 	return {
 		got,
 		acks: () => json().flatMap((m) => (m.t === 'ack' ? m.frame : [])),
+		keyRequests: () => json().filter((m) => m.t === 'keyframe').length,
 		asks,
 		codec,
 		key: (frame: number) => key(1, frame),
@@ -227,6 +228,19 @@ describe('media on QUIC', () => {
 		key(32);
 		await until(() => acks().includes(32), 5000);
 		await until(() => asks() === 3, 5000);
+	});
+
+	test("a picture on QUIC that goes on from the socket's last shows before the server's notice", async () => {
+		const { acks, key, keyRequests, offer, moved, on } = await showing();
+		offer(QUIC_PORT.goesOn);
+		await on('quic');
+		await until(() => acks().includes(10), 5000);
+		key(31);
+		moved('quic');
+		await sleep(200);
+		expect(acks()).toEqual([9, 10]);
+		// a page that couldn't use the picture would have asked for a keyframe
+		expect(keyRequests()).toBe(0);
 	});
 
 	test('a picture QUIC left unfinished does not hold up those on the socket after it', async () => {

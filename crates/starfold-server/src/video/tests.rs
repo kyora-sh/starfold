@@ -119,6 +119,14 @@ fn codec_string(c: Codec, high: bool, level: u32) -> String {
     }
 }
 
+fn sent(bytes: usize) -> Sent {
+    Sent {
+        bytes,
+        pass: false,
+        legible: true,
+    }
+}
+
 impl VideoEncoder for Fake {
     fn set_rate(&mut self, r: RateConfig) -> Result<(), EncodeError> {
         self.kbps = r.max_kbps;
@@ -219,6 +227,10 @@ impl VideoEncoder for Fake {
 
     fn coarse(&self, _qp: u8) -> Option<bool> {
         self.coarse.as_ref().map(|c| c.load(Ordering::Relaxed))
+    }
+
+    fn legible(&self, qp: u8) -> bool {
+        self.coarse(qp) != Some(true)
     }
 
     fn holds_cap(&self) -> bool {
@@ -1330,7 +1342,7 @@ fn a_viewer_whose_quic_went_quiet_is_not_dropped_for_what_it_did_not_acknowledge
     let mut closed = |frames: usize| {
         for _ in 0..frames {
             id += 1;
-            deliver(&hub, cohort, id, false, 1, false, &[]);
+            deliver(&hub, cohort, id, false, sent(1), &[]);
         }
         drain(&mut rx)
             .iter()
@@ -1390,7 +1402,7 @@ fn an_early_viewer_starts_over_after_another_was_ready_first() {
     assert!(b.codec_ready(1));
     // A picture that was already being encoded.
     let delta = [Bytes::from(vec![0; 24])];
-    deliver(&hub, cohort_of(&b).unwrap(), 99, false, 24, false, &delta);
+    deliver(&hub, cohort_of(&b).unwrap(), 99, false, sent(24), &delta);
     assert!(videos(&drain(&mut rb)).is_empty());
     push(&mut eng);
     assert!(key(videos(&drain(&mut rb))));
@@ -2925,6 +2937,304 @@ fn a_cohorts_own_keyframe_starts_its_burst_over_and_only_a_landed_one() {
     eng.turn(&views, 33.0, t);
     let burst = &eng.cohorts[0].refine.burst;
     assert_eq!((burst.left, burst.last_motion), (burst.len, motion));
+}
+
+/// The frames a new QUIC link of `c` gets, and whether each was a keyframe.
+fn on_quic(rx: &mut UnboundedReceiver<bytes::Bytes>) -> Vec<(u32, bool)> {
+    std::iter::from_fn(|| rx.try_recv().ok())
+        .map(|b| (u32::from_be_bytes([b[2], b[3], b[4], b[5]]), b[1] & 1 == 1))
+        .collect()
+}
+
+#[test]
+fn a_page_still_sharpening_moves_to_quic_between_two_passes() {
+    let left = Arc::new(AtomicUsize::new(100));
+    let (hub, mut eng, c, mut rx, mut t) = refining(config(), &left);
+    drain(&mut rx);
+    let mut ws = Vec::new();
+    while ws.is_empty() {
+        still(&mut eng, &mut t);
+        ws = frames_of(&mut rx);
+    }
+    assert!(crate::media::try_next(&hub, &c).is_none());
+    assert!(matches!(*c.media.lock(), crate::media::Slot::Ws));
+    let last = ws.last().unwrap().0;
+    c.on_ack(last);
+    let mut quic = crate::media::try_next(&hub, &c).expect("everything was shown");
+    for _ in 0..3 {
+        still(&mut eng, &mut t);
+    }
+    let after = on_quic(&mut quic);
+    assert!(!after.is_empty());
+    assert_eq!(frames_of(&mut rx), []);
+    assert!(after.iter().all(|f| !f.1), "{after:?}");
+    let ids: Vec<u32> = after.iter().map(|f| f.0).collect();
+    let want: Vec<u32> = (last + 1..).take(ids.len()).collect();
+    assert_eq!(ids, want);
+}
+
+#[test]
+fn a_second_viewer_s_move_to_quic_costs_the_first_nothing() {
+    let (hub, mut eng, a, mut on_ws) = watching(true);
+    let mut first = crate::media::try_next(&hub, &a).expect("everything was shown");
+    push(&mut eng);
+    let seen = on_quic(&mut first);
+    assert!(seen.len() == 1 && !seen[0].1, "{seen:?}");
+    a.on_ack(seen[0].0);
+
+    let (b, mut rx) = client(&hub);
+    join_v2(&hub, &b, &[Codec::H264]);
+    push(&mut eng);
+    ready(&b, &drain(&mut rx));
+    push(&mut eng);
+    let joined = frames_of(&mut rx);
+    assert!(joined.last().is_some_and(|f| f.1), "{joined:?}");
+    assert!(crate::media::try_next(&hub, &b).is_none());
+    let last = joined.last().unwrap().0;
+    a.on_ack(last);
+    b.on_ack(last);
+    on_quic(&mut first);
+
+    let mut second = crate::media::try_next(&hub, &b).expect("everything was shown");
+    push(&mut eng);
+    push(&mut eng);
+    let (one, two) = (on_quic(&mut first), on_quic(&mut second));
+    assert_eq!(one, two);
+    assert!(two.len() == 2 && two.iter().all(|f| !f.1), "{two:?}");
+    assert_eq!(frames_of(&mut on_ws), []);
+}
+
+/// What the server knows of a viewer's picture follows its encoder's last one.
+#[test]
+fn a_viewer_s_picture_can_be_read_when_its_encoder_says_so() {
+    let coarse = Arc::new(AtomicBool::new(true));
+    let hub = Hub::new();
+    let opts = Opts {
+        h264_coarse: Some(coarse.clone()),
+        ..Default::default()
+    };
+    let mut eng = Engine::new(config(), hub.clone(), W, H, &[H264], fakes(opts)).unwrap();
+    let (c, mut rx) = client(&hub);
+    join_legacy(&hub, &c);
+    for now in [true, false, true] {
+        coarse.store(now, Ordering::Relaxed);
+        push(&mut eng);
+        acked(&c, &mut rx);
+        assert_eq!(c.legible.load(Ordering::Relaxed), !now);
+    }
+}
+
+/// Whether a viewer can read its picture comes with the picture: one that gets none keeps the
+/// answer for the one it has.
+#[test]
+fn a_viewer_that_misses_a_picture_keeps_the_answer_for_its_own() {
+    let hub = Hub::new();
+    let mut eng = engine(&hub, &[H264], Opts::default());
+    let (a, mut ra) = client(&hub);
+    let (b, mut rb) = client(&hub);
+    join_early(&hub, &a, &[Codec::H264]);
+    join_early(&hub, &b, &[Codec::H264]);
+    push(&mut eng);
+    assert!(a.codec_ready(1));
+    push(&mut eng);
+    assert!(b.codec_ready(1));
+    drain(&mut ra);
+    drain(&mut rb);
+    let readable = |c: &Client| c.legible.load(Ordering::Relaxed);
+    assert!(readable(&a) && readable(&b));
+    let coarse = Sent {
+        legible: false,
+        ..sent(24)
+    };
+    let delta = [Bytes::from(vec![0; 24])];
+    deliver(&hub, cohort_of(&a).unwrap(), 99, false, coarse, &delta);
+    assert_eq!(videos(&drain(&mut ra)).len(), 1);
+    assert!(videos(&drain(&mut rb)).is_empty());
+    assert!(!readable(&a) && readable(&b));
+}
+
+/// A connection that waits for its viewer to show everything needn't once that can't be read.
+#[test]
+fn a_picture_that_can_t_be_read_is_news_for_a_waiting_connection() {
+    let hub = Hub::new();
+    let mut eng = engine(&hub, &[H264], Opts::default());
+    let (c, _rx) = client(&hub);
+    join_legacy(&hub, &c);
+    push(&mut eng);
+    let told = || std::pin::pin!(c.waiting.notified()).enable();
+    for (id, legible) in [(1000, true), (1001, false), (1002, true)] {
+        let picture = Sent { legible, ..sent(1) };
+        deliver(&hub, cohort_of(&c).unwrap(), id, false, picture, &[]);
+        assert_eq!(told(), !legible);
+    }
+}
+
+/// Whoever holds the route sees the last picture sent and the answer for that one.
+#[test]
+fn a_picture_and_whether_it_can_be_read_are_seen_together() {
+    let hub = Hub::new();
+    let mut eng = engine(&hub, &[H264], Opts::default());
+    let (c, mut rx) = client(&hub);
+    join_legacy(&hub, &c);
+    push(&mut eng);
+    drain(&mut rx);
+    let cohort = cohort_of(&c).unwrap();
+    let even = |id: u32| id.is_multiple_of(2);
+    let done = AtomicBool::new(false);
+    let (mut seen, mut wrong) = (Vec::new(), Vec::new());
+    std::thread::scope(|s| {
+        let sending = s.spawn(|| {
+            for id in (1000..500_000).take_while(|_| !done.load(Ordering::Relaxed)) {
+                let picture = Sent {
+                    legible: even(id),
+                    ..sent(1)
+                };
+                deliver(&hub, cohort, id, false, picture, &[]);
+                c.on_ack(id - 1);
+            }
+        });
+        while seen.len() < 1000 && !sending.is_finished() {
+            let route = c.route.lock();
+            let last = c.inflight.lock().back().map(|f| f.id);
+            if let Some(id) = last.filter(|id| *id >= 1000 && seen.last() != Some(id)) {
+                seen.push(id);
+                if c.legible.load(Ordering::Relaxed) != even(id) {
+                    wrong.push(id);
+                }
+            }
+            drop(route);
+            std::thread::yield_now();
+        }
+        done.store(true, Ordering::Relaxed);
+    });
+    assert_eq!((seen.len(), wrong), (1000, vec![]));
+}
+
+/// The governor replaces an encoder right after a picture: whether that one can be read, the
+/// encoder that made it says.
+#[test]
+fn a_change_of_threads_leaves_the_answer_to_the_encoder_that_made_the_picture() {
+    let open = fakes(Opts {
+        h264_coarse: Some(Arc::new(AtomicBool::new(true))),
+        ..Default::default()
+    });
+    let cfg = encoder_config(&config(), H264, W, H, H, 1);
+    // only the second one opened is coarse
+    drop(open(&cfg).unwrap());
+    let stripe = Stripe {
+        y: 0,
+        h: H as usize,
+        enc: open(&cfg).unwrap(),
+        cfg,
+        max_threads: 4,
+        applied_kbps: None,
+        applied_crf: -1.0,
+        applied_fps: 0,
+        open,
+    };
+    let (jobs, rx) = mpsc::channel();
+    let (done, results) = mpsc::channel();
+    let worker = std::thread::spawn(move || stripe_worker(0, stripe, rx, done, false));
+    let buf = Arc::new(I420::new(W as usize, H as usize));
+    let pictures: Vec<(bool, bool)> = (0..40)
+        .map(|ts| {
+            let job = StripeJob {
+                buf: buf.clone(),
+                ts,
+                force_idr: false,
+                boost: false,
+                crf: 23.0,
+                target: 0,
+                stripes: 1,
+                paintover: false,
+                refine: None,
+                readable: REFINE_READABLE,
+                answer: false,
+                fps: 30,
+                // no encode is quick enough for this, so the governor wants more threads
+                max_fps: u32::MAX,
+                mb_dirty: None,
+                mb_cols: (W as usize).div_ceil(16),
+            };
+            jobs.send(job).unwrap();
+            let r = results.recv().unwrap();
+            (r.out.unwrap().0, r.legible)
+        })
+        .collect();
+    drop(jobs);
+    worker.join().unwrap();
+    // an encoder's first picture is a keyframe
+    let fresh = 1 + pictures[1..].iter().position(|p| p.0).unwrap();
+    assert!(pictures[..fresh].iter().all(|p| !p.1), "{pictures:?}");
+    assert!(pictures[fresh..].iter().all(|p| p.1), "{pictures:?}");
+}
+
+/// A letter's picture that takes the still page along, coarse as it is, leaves it readable. One
+/// that changes the whole page doesn't.
+#[cfg(feature = "libaom")]
+#[test]
+fn a_page_taken_along_with_a_letter_can_still_be_read() {
+    let aom = Candidate {
+        codec: Codec::Av1,
+        backend: Backend::Libaom,
+        hardware: false,
+    };
+    let cfg = encoder_config(&config(), aom, W, H, H, 1);
+    let open: Open = Arc::new(|c: &EncoderConfig| encoder::open(c));
+    let stripe = Stripe {
+        y: 0,
+        h: H as usize,
+        enc: open(&cfg).unwrap(),
+        cfg,
+        max_threads: 1,
+        applied_kbps: None,
+        applied_crf: -1.0,
+        applied_fps: 0,
+        open,
+    };
+    let (jobs, rx) = mpsc::channel();
+    let (done, results) = mpsc::channel();
+    let worker = std::thread::spawn(move || stripe_worker(0, stripe, rx, done, false));
+    let blocks = (W.div_ceil(16) * H.div_ceil(16)) as usize;
+    let mut legible = Vec::new();
+    for (n, rest) in [None, Some(ALONG), Some(1)].into_iter().enumerate() {
+        let mut buf = I420::new(W as usize, H as usize);
+        let seed = if rest == Some(1) { 7 } else { 3 };
+        for (i, y) in buf.y.iter_mut().enumerate() {
+            *y = 40 + (i * seed / 5 % 160) as u8;
+        }
+        if rest.is_some() {
+            buf.y[..8].fill(235);
+        }
+        let job = StripeJob {
+            buf: Arc::new(buf),
+            ts: 100 * n as i64,
+            force_idr: false,
+            boost: false,
+            crf: if rest.is_some() { 50.0 } else { 20.0 },
+            target: 20_000,
+            stripes: 1,
+            paintover: rest == Some(ALONG),
+            refine: None,
+            readable: REFINE_READABLE,
+            answer: false,
+            fps: 30,
+            max_fps: 30,
+            mb_dirty: rest.map(|r| {
+                let mut m = vec![r; blocks];
+                m[0] = 1;
+                Arc::new(m)
+            }),
+            mb_cols: W.div_ceil(16) as usize,
+        };
+        jobs.send(job).unwrap();
+        let r = results.recv().unwrap();
+        assert!(!r.failed && r.out.is_some());
+        legible.push(r.legible);
+    }
+    drop(jobs);
+    worker.join().unwrap();
+    assert_eq!(legible, [true, true, false]);
 }
 
 /// A keyframe is no motion: on a screen that stands still its passes wait only until it has
@@ -4508,6 +4818,8 @@ fn an_answer_goes_out_alone() {
         };
         r.plan(&f, false, false, true, true).map(|(f, _)| {
             let dirty = f.mb_dirty.unwrap();
+            assert!(f.refine_qp.is_some() || dirty[0] != ALONG);
+            assert!(f.refine_qp.is_some() || dirty[1..].iter().all(|d| [0, ALONG].contains(d)));
             assert_eq!(f.run.is_some(), run.is_some() && first == 0);
             (dirty.iter().filter(|&&d| d != 0).count(), f.refine_qp)
         })

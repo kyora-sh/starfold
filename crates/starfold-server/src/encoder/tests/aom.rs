@@ -207,6 +207,81 @@ fn passes_map_onto_libaoms_quantizer() {
     }
 }
 
+/// Typing leaves a page that can be read. Motion that a thin link codes coarsely does not, until
+/// a pass has sharpened the picture.
+#[test]
+fn a_page_can_be_read_until_a_thin_link_codes_it_coarsely() {
+    let mut s = Stream::open(W, H, 20_000, 1);
+    s.pic.texture(0, 0, 0, W, H, 0);
+    s.frame(None);
+    assert!(s.enc.legible(32));
+    for i in 0..5 {
+        s.pic.texture(1 << 29, 16 * i, 0, 16 * (i + 1), 16, 0);
+        let mut still = vec![1; W / 16 * (H / 16)];
+        still[i] = 0;
+        assert!(s.encode(None, false, Some(&mut still)).0 > 0);
+        assert!(s.enc.legible(32), "letter {i}");
+    }
+
+    let mut s = Stream::open(W, H, 8000, 1);
+    s.enc.cap_quantizer(30).unwrap();
+    s.play(5);
+    assert!(s.enc.legible(32), "motion that is never coarse");
+
+    let mut s = Stream::new(300);
+    s.play(30);
+    let q = s.enc.last_quantizer().unwrap();
+    assert!(as_qp(q) > 32 && !s.enc.legible(32), "quantizer {q}");
+    assert!(s.frame(Some(FINE)) > 0);
+    assert!(s.enc.legible(32));
+}
+
+/// However coarse the pictures, what they take along stays sharp: libaom only smooths a few edges
+/// there, on faint text as well.
+#[test]
+fn coarse_pictures_leave_what_they_take_along_readable() {
+    let blocks = W * H / 256;
+    let along: Vec<u8> = (0..blocks).map(|i| (i > 0) as u8).collect();
+    for (told, faint) in [(true, 1), (true, 12), (false, 1)] {
+        let mut s = Stream::open(W, H, 20_000, 1);
+        let page = |s: &mut Stream, letter: u32| {
+            s.pic.texture(0, 0, 0, W, H, 0);
+            s.pic.texture(letter << 29, 0, 0, 16, 16, 0);
+            s.pic
+                .y
+                .iter_mut()
+                .for_each(|y| *y = 220 - (220 - *y) / faint);
+        };
+        page(&mut s, 0);
+        s.frame(None);
+        s.enc.set_rate(RateConfig::new(50.0, 1000, 30)).unwrap();
+        for letter in 1..6 {
+            page(&mut s, letter);
+            s.pts += s.interval_ms;
+            let mut still = vec![0; blocks];
+            let opts = EncodeOptions {
+                pts_ms: s.pts,
+                static_mbs: Some(&mut still),
+                along: told.then_some(&along),
+                ..Default::default()
+            };
+            assert!(!s.enc.encode(&s.pic.view(), opts).unwrap().is_empty());
+            let q = s.enc.last_quantizer().unwrap();
+            assert!(as_qp(q) > 32, "quantizer {q}");
+        }
+        let shown = s.enc.reconstruction().unwrap();
+        let off = |t: usize| {
+            let (x, y) = (t % (W / 64) * 64, t / (W / 64) * 64);
+            let tile = (y..y + 64).flat_map(|y| (x..x + 64).map(move |x| y * W + x));
+            let off = tile.map(|i| (s.pic.y[i] as f64 - shown[i] as f64).powi(2));
+            off.sum::<f64>() / 4096.0
+        };
+        let worst = (1..blocks / 16).map(off).fold(0.0, f64::max);
+        assert!(worst < 6.5, "{worst:.2} is less than 40 dB, faint {faint}");
+        assert_eq!(s.enc.legible(32), told);
+    }
+}
+
 #[test]
 fn a_still_picture_is_sharp_after_one_pass_whose_budget_fits() {
     let mut s = Stream::new(1000);

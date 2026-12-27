@@ -35,6 +35,77 @@ fn budget(max_bytes: usize) -> Refine {
     }
 }
 
+/// A page can be read until much of it goes out too coarse. Letters do no harm, and passes or a
+/// key picture make it readable again.
+#[test]
+fn a_picture_can_be_read_until_much_of_it_goes_out_too_coarse() {
+    let mut s = at(UNKNOWN_QP, BLOCKS);
+    assert!(!s.legible(32));
+    let much = COLS * ROWS / 4;
+    let out = |s: &mut Sharpness, qp, changed: Option<usize>| {
+        s.went_out(qp, changed.is_none());
+        let at = changed.map_or(qp, |_| UNKNOWN_QP);
+        s.moved(at, changed.map(|n| map(0..n)).as_deref());
+        s.legible(32)
+    };
+    assert!(out(&mut s, 28, None));
+    assert!(out(&mut s, 32, Some(COLS * ROWS)));
+    assert!(out(&mut s, 28, None));
+    assert!(out(&mut s, 45, Some(3)));
+    assert!(out(&mut s, 45, Some(much - 1)));
+    assert!(!out(&mut s, 45, Some(much)));
+    assert!(
+        !out(&mut s, 20, Some(much)),
+        "what moved may be a copy of what was too coarse"
+    );
+    s.qp[..much].fill(32);
+    assert!(s.legible(32) && !s.legible(31));
+    assert!(!out(&mut s, 33, None));
+    assert!(out(&mut s, 32, None));
+}
+
+/// What a picture only takes along can be read as before, until it changes. Passes still sharpen
+/// it.
+#[cfg(feature = "libaom")]
+#[test]
+fn what_a_picture_takes_along_is_as_readable_as_it_was() {
+    let all = COLS * ROWS;
+    let letter: Vec<u8> = (0..all).map(|i| (i > 2) as u8).collect();
+    let take = |s: &mut Sharpness| {
+        s.went_out(45, false);
+        s.took(UNKNOWN_QP, Some(&vec![0; all]), Some(&letter));
+    };
+    for parts in [BLOCKS, TILES] {
+        let mut s = at(28, parts);
+        take(&mut s);
+        take(&mut s);
+        assert!(s.legible(32) && !s.legible(27));
+        assert!(s.qp.iter().all(|&q| q as i32 == UNKNOWN_QP));
+        s.took(UNKNOWN_QP, Some(&map(3..5)), None);
+        assert!(s.legible(32));
+        s.took(UNKNOWN_QP, Some(&map(0..all / 4)), None);
+        assert!(!s.legible(32));
+        take(&mut s);
+        assert!(!s.legible(32), "it was coarse when it was taken along");
+
+        let mut s = at(40, parts);
+        take(&mut s);
+        assert!(!s.legible(32));
+
+        let mut s = at(28, parts);
+        take(&mut s);
+        s.back(&vec![40; all]);
+        assert!(!s.legible(32), "another picture is back");
+
+        let mut s = at(28, parts);
+        let dots = |i: usize| (i % COLS % 8, i / COLS % 8) == (0, 0);
+        let along: Vec<u8> = (0..all).map(|i| !dots(i) as u8).collect();
+        s.went_out(45, false);
+        s.took(UNKNOWN_QP, Some(&vec![0; all]), Some(&along));
+        assert!(!s.legible(32), "every coding block has a change in it");
+    }
+}
+
 /// The blocks the pass just planned takes.
 fn taken(s: &Sharpness) -> Vec<usize> {
     let held = s.held().unwrap();

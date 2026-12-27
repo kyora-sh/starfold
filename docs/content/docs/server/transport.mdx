@@ -122,7 +122,10 @@ lack WebTransport, or a wrong token, and the connection is closed with code 1 an
 The streams the server opens in the session start with the WebTransport stream header, and
 each video stream ends with 4 more bytes: a big-endian count of the earlier video messages
 of its stripe on this connection. A browser sees no stream ids, so it takes a stripe's video
-in that order instead, and a keyframe at once.
+in that order instead, and a keyframe at once. Its video may start here without a
+keyframe: once the viewer has acknowledged every picture it was sent on the WebSocket, and what
+they leave on its screen is sharp enough to read, the next one follows on the connection.
+Whatever picture comes first there is the switch.
 
 The server opens unidirectional streams towards the viewer: each video message (a stripe of
 a frame, as on the WebSocket) on a stream of its own that ends with it, and audio on one
@@ -138,8 +141,8 @@ difference on a link without loss (`bench/netem.sh`).
 
 ### Input in datagrams
 
-`"input":1` in the offer says that the server reads datagrams while the media is on this
-connection. They carry copies of input and acknowledgements that the viewer also sends on its
+`"input":1` in the offer says that the server reads datagrams on this connection from the
+token on. They carry copies of input and acknowledgements that the viewer also sends on its
 WebSocket, one message to a line, in WebTransport after the session's quarter stream id. When
 a packet is lost, the WebSocket holds back every key behind it; a copy doesn't wait. The
 server applies whichever comes first, each message once and in order:

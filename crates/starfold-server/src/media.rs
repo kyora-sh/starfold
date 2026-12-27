@@ -25,12 +25,22 @@
 //! finds its connection gone before the server does sends `media,ws`, and the server does
 //! the same at once.
 //!
+//! A browser's switch from the WebSocket to QUIC (quic.rs) needs no keyframe if the viewer has a
+//! picture that can be read and has acknowledged every one it was sent: the next one follows
+//! them there. The server waits [`SHOWN_WITHIN`] for that, but not where QUIC has already lost
+//! packets, and starts from a keyframe otherwise: one that replaces a coarse picture makes it
+//! readable sooner. So whatever comes first there is the switch. Nothing moves to a connection
+//! that closes meanwhile.
+//!
 //! The connection is not encrypted and does not pass through a TLS proxy in front of the
 //! WebSocket: it is for loopback, a LAN or a tunnel.
 
 use crate::hub::{Client, Hub, Out};
 use bytes::Bytes;
+use futures_util::FutureExt;
 use parking_lot::Mutex;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
@@ -198,9 +208,31 @@ impl Tokens {
     }
 }
 
+/// How long a new connection waits for the viewer to show what it was sent before.
+pub(crate) const SHOWN_WITHIN: Duration = Duration::from_millis(150);
+
+/// What a new connection starts from.
+pub enum Start {
+    Keyframe,
+    /// The next picture, if the viewer's can be read and it shows all before it in this time,
+    /// unless the connection is `gone` by then.
+    Next {
+        within: Duration,
+        gone: Pin<Box<dyn Future<Output = ()> + Send>>,
+    },
+}
+
 /// Makes `slot` the viewer's media path, unless its WebSocket has ended or it was offered
-/// another connection since `offer`.
-fn attach(hub: &Hub, c: &Client, offer: u64, slot: Slot) -> std::io::Result<()> {
+/// another connection since `offer`. Gives it back if the viewer's media could go on there with
+/// the next picture, but for one it has yet to show. Only from the WebSocket: QUIC may bring a
+/// picture before an older one, and its acknowledgement then covers both.
+fn attach(
+    hub: &Hub,
+    c: &Client,
+    offer: u64,
+    slot: Slot,
+    next: bool,
+) -> std::io::Result<Option<Slot>> {
     let _route = c.route.lock();
     let mut m = c.media.lock();
     if matches!(*m, Slot::Closed) {
@@ -209,19 +241,66 @@ fn attach(hub: &Hub, c: &Client, offer: u64, slot: Slot) -> std::io::Result<()> 
     if c.media_offer.load(Ordering::Relaxed) != offer {
         return Err(std::io::Error::other("superseded by a newer offer"));
     }
+    let goes_on = next && matches!(*m, Slot::Ws) && c.legible.load(Ordering::Relaxed);
+    if goes_on && c.backlog().0 > 0 {
+        return Ok(Some(slot));
+    }
     let on = slot.name();
     *m = slot;
-    switched(hub, c, on);
-    Ok(())
+    match goes_on {
+        true => moved(c, on),
+        false => switched(hub, c, on),
+    }
+    Ok(None)
 }
 
-/// Sends `c`'s media back to its WebSocket: it says its media connection is gone.
+/// Attaches `slot` as soon as the viewer has shown all it was sent, and from a keyframe if
+/// that takes longer than `within` or its picture can't be read. Not at all once the connection
+/// is `gone`.
+async fn attach_next(
+    hub: &Hub,
+    c: &Client,
+    offer: u64,
+    mut slot: Slot,
+    within: Duration,
+    mut gone: impl Future<Output = ()> + Unpin,
+) -> std::io::Result<()> {
+    let late = tokio::time::sleep(within);
+    tokio::pin!(late);
+    let closed = || std::io::Error::other("it closed before the media moved");
+    let done = loop {
+        if (&mut gone).now_or_never().is_some() {
+            break Err(closed());
+        }
+        slot = match attach(hub, c, offer, slot, true) {
+            Ok(Some(s)) => s,
+            Ok(None) => break Ok(()),
+            Err(e) => break Err(e),
+        };
+        tokio::select! {
+            biased;
+            _ = &mut gone => break Err(closed()),
+            _ = c.waiting.notified() => {}
+            _ = &mut late => break attach(hub, c, offer, slot, false).map(|_| ()),
+        }
+    };
+    if done.is_err() {
+        // a newer connection may wait for the news this one took
+        c.waiting.notify_one();
+    }
+    done
+}
+
+/// Sends `c`'s media back to its WebSocket: it says its media connection is gone, which may
+/// still be waiting to take the media over.
 pub fn back_to_ws(hub: &Hub, c: &Client) {
     let _route = c.route.lock();
     let mut m = c.media.lock();
     if m.link().is_some() {
         *m = Slot::Ws;
         switched(hub, c, "ws");
+    } else {
+        c.media_offer.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -233,17 +312,25 @@ pub async fn carry<F>(
     c: Arc<Client>,
     offer: u64,
     wrap: fn(Link) -> Slot,
+    from: Start,
     pump: impl FnOnce(mpsc::UnboundedReceiver<Bytes>, oneshot::Receiver<()>) -> F,
 ) -> std::io::Result<()>
 where
-    F: std::future::Future<Output = std::io::Result<()>>,
+    F: Future<Output = std::io::Result<()>>,
 {
     let (tx, rx) = mpsc::unbounded_channel::<Bytes>();
     let (stop_tx, stop) = oneshot::channel();
     let ours = tx.downgrade();
     let slot = wrap(Link { tx, _stop: stop_tx });
     let on = slot.name();
-    attach(hub, &c, offer, slot)?;
+    match from {
+        Start::Keyframe => {
+            attach(hub, &c, offer, slot, false)?;
+        }
+        Start::Next { within, gone } => {
+            attach_next(hub, &c, offer, slot, within, gone).await?;
+        }
+    }
     log::info!("client {} media on {on}", c.id);
     let id = c.id;
     let weak = Arc::downgrade(&c);
@@ -290,7 +377,10 @@ async fn connection(mut s: TcpStream, tcp: &Tcp, hub: &Hub) -> std::io::Result<(
         return Err(std::io::Error::other("refused: not a token handed out"));
     };
     s.set_nodelay(true)?;
-    carry(hub, c, offer, Slot::Tcp, |rx, stop| pump(s, rx, stop)).await
+    carry(hub, c, offer, Slot::Tcp, Start::Keyframe, |rx, stop| {
+        pump(s, rx, stop)
+    })
+    .await
 }
 
 /// Writes what the viewer's link queues until the link is dropped (the viewer left, or
@@ -339,9 +429,27 @@ fn switched(hub: &Hub, c: &Client, on: &str) {
     c.inflight.lock().clear();
     c.started.store(false, Ordering::Relaxed);
     c.needs_keyframe.store(true, Ordering::Relaxed);
+    moved(c, on);
+    hub.wake();
+}
+
+/// Tells the viewer that its media comes on `on` from here.
+fn moved(c: &Client, on: &str) {
     c.quiet.store(false, Ordering::Relaxed);
     c.send(Out::Text(format!(r#"{{"t":"media","on":"{on}"}}"#)));
-    hub.wake();
+}
+
+/// Moves `c` to a new QUIC link if it has shown everything, and gives what the link queues.
+#[cfg(test)]
+pub(crate) fn try_next(hub: &Hub, c: &Client) -> Option<mpsc::UnboundedReceiver<Bytes>> {
+    let (tx, rx) = mpsc::unbounded_channel();
+    let slot = Slot::Quic(Link {
+        tx,
+        _stop: oneshot::channel().0,
+    });
+    let offer = c.media_offer.load(Ordering::Relaxed);
+    let refused = attach(hub, c, offer, slot, true).unwrap();
+    refused.is_none().then_some(rx)
 }
 
 #[cfg(test)]
@@ -424,6 +532,209 @@ mod tests {
         (Link { tx, _stop: stop }, keep)
     }
 
+    /// A viewer that plays, with one picture on its way over the WebSocket.
+    fn playing(hub: &Arc<Hub>) -> (Arc<Client>, mpsc::UnboundedReceiver<Out>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let c = hub.add_client(tx);
+        c.started.store(true, Ordering::Relaxed);
+        c.needs_keyframe.store(false, Ordering::Relaxed);
+        c.legible.store(true, Ordering::Relaxed);
+        c.inflight.lock().push_back(crate::hub::Inflight {
+            id: 7,
+            sent: Instant::now(),
+            bytes: 100,
+            held: false,
+            pass: false,
+        });
+        (c, rx)
+    }
+
+    fn asks_for_a_keyframe(c: &Client) -> bool {
+        c.needs_keyframe.load(Ordering::Relaxed) || !c.started.load(Ordering::Relaxed)
+    }
+
+    async fn to_quic(hub: &Hub, c: &Client, offer: u64, within: Duration) -> std::io::Result<()> {
+        let open = std::future::pending();
+        attach_next(hub, c, offer, Slot::Quic(link().0), within, open).await
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn media_moves_without_a_keyframe_once_the_viewer_has_shown_everything() {
+        let hub = Hub::new();
+        let (c, mut ws) = playing(&hub);
+        let t = tokio::time::Instant::now();
+        let (moving, _) = tokio::join!(to_quic(&hub, &c, 0, SHOWN_WITHIN), async {
+            tokio::time::sleep(SHOWN_WITHIN / 2).await;
+            assert!(matches!(*c.media.lock(), Slot::Ws));
+            c.send_media(Bytes::from_static(b"on the socket"));
+            c.on_ack(7);
+        });
+        moving.unwrap();
+        assert!(t.elapsed() < SHOWN_WITHIN);
+        assert!(matches!(*c.media.lock(), Slot::Quic(_)));
+        assert!(!asks_for_a_keyframe(&c));
+        assert!(matches!(ws.try_recv(), Ok(Out::Bin(_))));
+        assert!(matches!(ws.try_recv(), Ok(Out::Text(t)) if t.contains("quic")));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_picture_that_does_not_arrive_in_time_is_replaced_by_a_keyframe() {
+        let hub = Hub::new();
+        let (c, _ws) = playing(&hub);
+        let t = tokio::time::Instant::now();
+        to_quic(&hub, &c, 0, SHOWN_WITHIN).await.unwrap();
+        assert!(t.elapsed() >= SHOWN_WITHIN);
+        assert!(matches!(*c.media.lock(), Slot::Quic(_)));
+        assert!(asks_for_a_keyframe(&c) && c.backlog().0 == 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_coarse_picture_is_replaced_by_a_keyframe_at_once() {
+        for shown in [false, true] {
+            let hub = Hub::new();
+            let (c, _ws) = playing(&hub);
+            c.legible.store(false, Ordering::Relaxed);
+            if shown {
+                c.on_ack(7);
+            }
+            let t = tokio::time::Instant::now();
+            to_quic(&hub, &c, 0, SHOWN_WITHIN).await.unwrap();
+            assert!(t.elapsed().is_zero());
+            assert!(matches!(*c.media.lock(), Slot::Quic(_)));
+            assert!(asks_for_a_keyframe(&c));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn without_a_wait_only_a_viewer_that_has_shown_everything_goes_on() {
+        for shown in [false, true] {
+            let hub = Hub::new();
+            let (c, _ws) = playing(&hub);
+            if shown {
+                c.on_ack(7);
+            }
+            to_quic(&hub, &c, 0, Duration::ZERO).await.unwrap();
+            assert!(matches!(*c.media.lock(), Slot::Quic(_)));
+            assert_eq!(asks_for_a_keyframe(&c), !shown);
+        }
+    }
+
+    /// Its last acknowledgement may cover a picture that is still on its way there.
+    #[tokio::test(start_paused = true)]
+    async fn a_connection_that_replaces_one_on_quic_starts_from_a_keyframe() {
+        let hub = Hub::new();
+        let (c, _ws) = playing(&hub);
+        let (older, _open) = link();
+        *c.media.lock() = Slot::Quic(older);
+        c.on_ack(7);
+        to_quic(&hub, &c, 0, SHOWN_WITHIN).await.unwrap();
+        assert!(asks_for_a_keyframe(&c));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_viewer_that_leaves_or_gives_the_connection_up_while_it_waits_is_not_moved() {
+        let leaves: fn(&Hub, &Client) = |_, c| *c.media.lock() = Slot::Closed;
+        for (gone, ends) in [(true, leaves), (false, back_to_ws)] {
+            let hub = Hub::new();
+            let (c, _ws) = playing(&hub);
+            let (moving, _) = tokio::join!(to_quic(&hub, &c, 0, SHOWN_WITHIN), async {
+                tokio::time::sleep(SHOWN_WITHIN / 2).await;
+                ends(&hub, &c);
+                c.on_ack(7);
+            });
+            assert!(moving.is_err());
+            assert_eq!(matches!(*c.media.lock(), Slot::Closed), gone);
+            assert!(c.media.lock().link().is_none() && !asks_for_a_keyframe(&c));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_picture_that_turns_out_coarse_ends_the_wait_with_a_keyframe() {
+        let hub = Hub::new();
+        let (c, _ws) = playing(&hub);
+        let t = tokio::time::Instant::now();
+        let (moving, _) = tokio::join!(to_quic(&hub, &c, 0, SHOWN_WITHIN), async {
+            tokio::time::sleep(SHOWN_WITHIN / 2).await;
+            c.legible.store(false, Ordering::Relaxed);
+            c.waiting.notify_one();
+        });
+        moving.unwrap();
+        assert_eq!(t.elapsed(), SHOWN_WITHIN / 2);
+        assert!(matches!(*c.media.lock(), Slot::Quic(_)) && asks_for_a_keyframe(&c));
+    }
+
+    /// Closes before the first try, while it waits, and together with what it waits for.
+    #[tokio::test(start_paused = true)]
+    async fn a_connection_that_closes_first_leaves_the_media_where_it_is() {
+        for (closes, shown) in [(0, true), (1, false), (1, true)] {
+            let hub = Hub::new();
+            let (c, _ws) = playing(&hub);
+            let t = tokio::time::Instant::now();
+            let at = closes * SHOWN_WITHIN / 2;
+            let ack = async {
+                tokio::time::sleep(at).await;
+                if shown {
+                    c.on_ack(7);
+                }
+            };
+            let gone = Box::pin(tokio::time::sleep(at));
+            let slot = Slot::Quic(link().0);
+            let moving = attach_next(&hub, &c, 0, slot, SHOWN_WITHIN, gone);
+            let (_, moving) = tokio::join!(ack, moving);
+            assert!(moving.is_err());
+            assert_eq!(t.elapsed(), at);
+            assert!(matches!(*c.media.lock(), Slot::Ws) && !asks_for_a_keyframe(&c));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_connection_that_closes_passes_the_news_on_to_a_newer_one() {
+        let hub = Hub::new();
+        let (c, _ws) = playing(&hub);
+        let t = tokio::time::Instant::now();
+        let half = SHOWN_WITHIN / 2;
+        let gone = Box::pin(tokio::time::sleep(half));
+        let slot = Slot::Quic(link().0);
+        let older = attach_next(&hub, &c, 0, slot, SHOWN_WITHIN, gone);
+        let (_, older, newer) = tokio::join!(
+            async {
+                tokio::time::sleep(half).await;
+                c.on_ack(7);
+            },
+            older,
+            async {
+                tokio::time::sleep(half / 2).await;
+                c.media_offer.store(1, Ordering::Relaxed);
+                to_quic(&hub, &c, 1, SHOWN_WITHIN).await
+            }
+        );
+        assert!(older.is_err() && newer.is_ok());
+        assert_eq!(t.elapsed(), half);
+        assert!(!asks_for_a_keyframe(&c));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_newer_connection_hears_of_what_an_older_one_waited_for() {
+        let hub = Hub::new();
+        let (c, _ws) = playing(&hub);
+        let t = tokio::time::Instant::now();
+        let (older, newer, _) = tokio::join!(
+            to_quic(&hub, &c, 0, SHOWN_WITHIN),
+            async {
+                tokio::time::sleep(SHOWN_WITHIN / 4).await;
+                c.media_offer.store(1, Ordering::Relaxed);
+                to_quic(&hub, &c, 1, SHOWN_WITHIN).await
+            },
+            async {
+                tokio::time::sleep(SHOWN_WITHIN / 2).await;
+                c.on_ack(7);
+            }
+        );
+        assert!(older.is_err() && newer.is_ok());
+        assert_eq!(t.elapsed(), SHOWN_WITHIN / 2);
+        assert!(!asks_for_a_keyframe(&c));
+    }
+
     #[test]
     fn a_connection_from_an_older_offer_does_not_replace_a_newer_one() {
         let hub = Hub::new();
@@ -433,9 +744,9 @@ mod tests {
         let (_, older) = tcp.tokens.redeem(&token(&tcp.offer(&c))).unwrap();
         let (_, newer) = tcp.tokens.redeem(&token(&tcp.offer(&c))).unwrap();
         let (l2, tx2) = link();
-        attach(&hub, &c, newer, Slot::Tcp(l2)).unwrap();
+        attach(&hub, &c, newer, Slot::Tcp(l2), false).unwrap();
         let (l1, _) = link();
-        assert!(attach(&hub, &c, older, Slot::Quic(l1)).is_err());
+        assert!(attach(&hub, &c, older, Slot::Quic(l1), false).is_err());
         assert!(matches!(&*c.media.lock(), Slot::Tcp(l) if l.tx.same_channel(&tx2)));
     }
 
