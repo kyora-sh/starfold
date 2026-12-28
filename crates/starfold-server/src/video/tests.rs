@@ -123,6 +123,7 @@ fn sent(bytes: usize) -> Sent {
     Sent {
         bytes,
         pass: false,
+        sharpens: false,
         legible: true,
     }
 }
@@ -512,6 +513,7 @@ fn whole(w: u32, h: u32) -> Frame {
     Frame {
         buf: Arc::new(I420::new(w as usize, h as usize)),
         paintover: false,
+        sharpens: false,
         paintover_final: false,
         refine_tail: false,
         refine_rough: false,
@@ -1319,7 +1321,7 @@ fn a_viewer_whose_quic_went_quiet_costs_the_others_no_pictures_and_no_bitrate() 
         rc.last_dec -= second;
         rc.last_inc = Instant::now();
         let was = rc.target;
-        rc.update(clients);
+        rc.update(clients, Instant::now());
         rc.target / was
     };
     assert_eq!(after(&[a.clone(), b.clone()]), 1.0);
@@ -1434,6 +1436,380 @@ fn an_early_viewer_does_not_hold_a_recording_up() {
     assert!(v.len() == 1 && !v[0].1, "{v:?}");
 }
 
+/// However low the target falls, sharpening keeps the share it has at 2 Mbit/s, or at the cap if that
+/// is lower.
+#[test]
+fn a_low_target_leaves_sharpening_its_share() {
+    for (cap, share) in [(30_000, 250_000.0), (1000, 125_000.0)] {
+        let hub = Hub::new();
+        let cfg = VideoConfig {
+            max_kbps: cap,
+            ..config()
+        };
+        let offers = fakes(Opts::default());
+        let mut eng = Engine::new(cfg, hub.clone(), W, H, &[H264], offers).unwrap();
+        let (c, _rx) = client(&hub);
+        join_legacy(&hub, &c);
+        push(&mut eng);
+        eng.cohorts[0].rc.target = 300.0;
+        let views = eng.views();
+        let later = Instant::now() + Duration::from_secs(60);
+        eng.update_refinement(&views, later);
+        assert_eq!(eng.cohorts[0].refine.burst.tokens, share);
+    }
+}
+
+#[test]
+fn a_floor_above_the_cap_warns_and_the_cap_holds() {
+    let w = "--min-kbps 2000 is above --max-kbps, using 1000";
+    assert_eq!(floor_warning(2000, 1000).as_deref(), Some(w));
+    assert_eq!(floor_warning(1000, 1000), None);
+    assert_eq!(floor_warning(2000, 0), None, "no cap");
+    assert_eq!(RateCtl::new(1000.0, 2000.0).min, 1000.0);
+    assert_eq!(RateCtl::new(0.0, 2000.0).min, 2000.0);
+}
+
+const SHARPENING: [f64; 12] = [
+    42.0, 585.0, 1301.0, 2845.0, 2842.0, 4136.0, 1912.0, 903.0, 1767.0, 2107.0, 4156.0, 4175.0,
+];
+
+/// A minute of pictures on a link that changes: from second, kbit/s, ms away. Each picture alone may be
+/// 14 ms late. `pages`: someone who turns one every 1.2 s, and what makes it sharp, as it was once
+/// recorded, else a moving picture at 60 pictures/s that takes the target. Per picture when it was sent
+/// (s), the target, and how long it took beyond the distance (ms).
+fn driven(links: &[(f64, f64, f64)], pages: bool, floor: f64) -> Vec<(f64, f64, f64)> {
+    let hub = Hub::new();
+    let (c, _rx) = client(&hub);
+    join_legacy(&hub, &c);
+    c.started.store(true, Ordering::Relaxed);
+    let start = Instant::now();
+    let at = |s: f64| start + Duration::from_secs_f64(s);
+    *c.acked_at.lock() = start;
+    c.delay.lock().base_at = start;
+    c.delivered.lock().window_start = start;
+    let mut rc = RateCtl::new(30_000.0, floor);
+    let (mut free, mut acks, mut seen) = (0.0f64, std::collections::VecDeque::new(), Vec::new());
+    for n in 0..60 * 60 {
+        let t = n as f64 / 60.0;
+        while let Some(&(id, back)) = acks.front().filter(|a: &&(u32, f64)| a.1 <= t) {
+            c.on_ack_at(id, at(back));
+            acks.pop_front();
+        }
+        // The server knows the shortest way there and back of the last 10 s.
+        let lately = links
+            .iter()
+            .enumerate()
+            .filter(|&(n, l)| l.0 <= t && links.get(n + 1).is_none_or(|next| next.0 > t - 10.0));
+        let rtt = lately.map(|(_, l)| l.2).fold(f64::MAX, f64::min);
+        c.min_rtt_ms.store(rtt as u32, Ordering::Relaxed);
+        rc.update(std::slice::from_ref(&c), at(t));
+        // As `flow_ok` does.
+        let q = c.inflight.lock();
+        let age = q
+            .front()
+            .map_or(0.0, |f| (t - (f.sent - start).as_secs_f64()) * 1000.0);
+        let full = q.len() >= ((rtt + 40.0) * 0.06).ceil() as usize + 2 || age > rtt + 120.0;
+        drop(q);
+        if full {
+            continue;
+        }
+        let bytes = match (pages, n % 72) {
+            (false, _) => rc.target / 60.0 * 125.0 * [0.7, 1.0, 0.8, 1.2][n % 4],
+            (true, 0) => rc.target * 125.0 * 0.15,
+            (true, k) if k % 3 == 0 => SHARPENING[n / 3 % SHARPENING.len()],
+            _ => continue,
+        };
+        // Bit by bit over the pieces of the link.
+        free = free.max(t);
+        let mut left = bytes * 0.008;
+        for (n, l) in links.iter().enumerate() {
+            let end = links.get(n + 1).map_or(f64::MAX, |l| l.0);
+            if left > 1e-9 && end > free {
+                let took = (left / l.1).min(end - free);
+                left -= took * l.1;
+                free += took;
+            }
+        }
+        let back = free + links.iter().rfind(|l| l.0 <= t).unwrap().2 / 1000.0;
+        let back = back + 0.014 * (n as f64 * 0.382).fract();
+        let back = back.max(acks.back().map_or(0.0, |a: &(u32, f64)| a.1));
+        let id = n as u32 + 1;
+        c.inflight.lock().push_back(Inflight {
+            id,
+            sent: at(t),
+            bytes: bytes as usize,
+            held: false,
+            pass: false,
+            sharpens: pages && n % 72 != 0,
+        });
+        acks.push_back((id, back));
+        seen.push((t, rc.target, (free - t) * 1000.0));
+    }
+    seen
+}
+
+/// On a slow link a moving picture goes to the floor: more of it comes, and it waits less.
+#[test]
+fn a_moving_picture_on_a_slow_link_waits_less_at_the_floor() {
+    for (kbps, away) in [
+        (300.0, 30.0),
+        (500.0, 100.0),
+        (1000.0, 30.0),
+        (1000.0, 100.0),
+    ] {
+        for links in [
+            vec![(0.0, kbps, away)],
+            vec![(0.0, 8000.0, away), (15.0, kbps, away)],
+        ] {
+            let seen = |floor| {
+                let mut seen = driven(&links, false, floor);
+                seen.retain(|s| s.0 > 30.0);
+                let highest = seen.iter().map(|s| s.1).fold(0.0, f64::max);
+                let waited = seen.iter().map(|s| s.2).sum::<f64>() / seen.len() as f64;
+                (seen.len() as f64, waited, highest)
+            };
+            let (before, now) = (seen(SLOW_KBPS as f64), seen(FLOOR_KBPS as f64));
+            let how = (kbps, away, links.len(), before, now);
+            assert!(
+                now.0 > before.0 * 1.15 && now.1 < before.1 * 0.95,
+                "{how:?}"
+            );
+            assert_eq!(now.2, 1500.0, "{how:?}");
+        }
+    }
+}
+
+/// Someone who reads gets the same as ever, to the last picture: a page they turn is late once.
+#[test]
+fn a_reader_stays_at_what_they_had() {
+    for kbps in [1000.0, 1500.0, 2000.0, 3000.0, 8000.0, 30_000.0] {
+        for away in [10.0, 30.0, 100.0] {
+            let [now, before] = [FLOOR_KBPS, SLOW_KBPS]
+                .map(|floor| driven(&[(0.0, kbps, away)], true, floor as f64));
+            let first = now.iter().zip(&before).position(|(a, b)| a != b);
+            assert_eq!(first.map(|n| (now[n], before[n])), None, "{kbps} {away}");
+        }
+    }
+}
+
+/// A viewer whose pictures are answered one after another, and what the target becomes, looked at
+/// every 100 ms. Times in ms.
+struct Answers {
+    c: Arc<Client>,
+    _rx: UnboundedReceiver<Out>,
+    rc: RateCtl,
+    start: Instant,
+    now: u64,
+    looked: u64,
+    id: u32,
+}
+
+impl Answers {
+    /// One late answer, and then a still screen: the target is where it was before for any of those.
+    fn new() -> Answers {
+        let hub = Hub::new();
+        let (c, _rx) = client(&hub);
+        join_legacy(&hub, &c);
+        c.started.store(true, Ordering::Relaxed);
+        let start = Instant::now();
+        c.delivered.lock().window_start = start;
+        let rc = RateCtl::new(30_000.0, FLOOR_KBPS as f64);
+        let (now, looked, id) = (0, 0, 0);
+        let mut a = Answers {
+            c,
+            _rx,
+            rc,
+            start,
+            now,
+            looked,
+            id,
+        };
+        a.picture(20, 100);
+        a.picture(400, 100);
+        a.still(9000);
+        assert_eq!(a.rc.target, 2000.0, "a still screen");
+        a.picture(20, 100);
+        a
+    }
+    fn still(&mut self, ms: u64) {
+        self.now += ms;
+        while self.looked + 100 <= self.now {
+            self.looked += 100;
+            let now = self.start + Duration::from_millis(self.looked);
+            self.rc.update(std::slice::from_ref(&self.c), now);
+        }
+    }
+    fn send(&mut self, took: u64, bytes: usize, sharpens: bool) {
+        self.id += 1;
+        let ms = |ms: u64| self.start + Duration::from_millis(ms);
+        let (id, sent) = (self.id, ms(self.now));
+        self.c.inflight.lock().push_back(Inflight {
+            id,
+            sent,
+            bytes,
+            held: false,
+            pass: false,
+            sharpens,
+        });
+        self.still(took);
+        let now = self.start + Duration::from_millis(self.now);
+        self.c.on_ack_at(self.id, now);
+    }
+    fn picture(&mut self, took: u64, bytes: usize) {
+        self.send(took, bytes, false);
+    }
+    fn late(&mut self, ms: u64) {
+        (0..ms / 180).for_each(|_| self.picture(180, 30_000));
+    }
+}
+
+/// Large pages, however late, with quick answers to small changes behind them, and passes that make
+/// them sharp, one behind the other.
+#[test]
+fn someone_who_reads_is_not_on_a_slow_link() {
+    let mut a = Answers::new();
+    for page in 0..40 {
+        a.picture(500, 125_000);
+        for _ in 0..4 {
+            a.still(190);
+            a.picture(20, 100);
+        }
+        assert_eq!(a.rc.target, 2000.0, "page {page}");
+        (0..20).for_each(|_| a.send(180, 20_000, true));
+        assert_eq!(a.rc.target, 2000.0, "passes over page {page}");
+        a.picture(20, 100);
+    }
+    a.send(1500, 20_000, true);
+    assert_eq!(a.rc.target, 2000.0, "one that takes long");
+}
+
+/// Pictures are late from 120 ms on, and that is looked at every 100 ms.
+#[test]
+fn only_a_second_of_late_pictures_is_a_slow_link() {
+    let mut a = Answers::new();
+    a.late(1080);
+    assert_eq!(a.rc.target, 2000.0, "not yet a second");
+    a.still(400);
+    a.late(1080);
+    assert_eq!(a.rc.target, 2000.0, "a pause");
+    (a.now, a.looked) = (a.now + 5000, a.looked + 5000);
+    a.late(1080);
+    assert_eq!(a.rc.target, 2000.0, "no video in between");
+    a.picture(20, 100);
+    a.late(540);
+    assert_eq!(a.rc.target, 1500.0, "one that was in time");
+    for behind in [31, 79] {
+        let mut a = Answers::new();
+        a.still(1000);
+        a.picture(20, 100);
+        (0..40).for_each(|_| a.picture(20 + behind, 12_000));
+        assert_eq!(a.rc.target, 2000.0, "{behind} ms behind the fastest");
+    }
+}
+
+#[test]
+fn after_the_late_pictures_the_target_comes_back() {
+    let slow = || {
+        let mut a = Answers::new();
+        a.late(2520);
+        assert_eq!(a.rc.target, 1500.0);
+        a.picture(20, 100);
+        a
+    };
+    let mut a = slow();
+    a.still(1800);
+    assert!(a.rc.target < 2000.0, "not yet two seconds");
+    a.still(400);
+    assert_eq!(a.rc.target, 2000.0, "a still screen");
+    (0..40).for_each(|_| a.picture(80, 12_000));
+    assert_eq!(
+        a.rc.target, 2000.0,
+        "slower pictures long after the late ones"
+    );
+    let mut a = slow();
+    a.late(180);
+    (a.now, a.looked) = (a.now + 2200, a.looked + 2200);
+    a.still(100);
+    assert_eq!(a.rc.target, 2000.0, "the last one was late, a single look");
+    let mut a = slow();
+    a.c.started.store(false, Ordering::Relaxed);
+    a.still(500);
+    assert!(a.rc.target < 2000.0, "a viewer who starts over");
+    let mut a = Answers::new();
+    (0..10).for_each(|_| a.picture(20, 100));
+    a.rc = RateCtl::new(30_000.0, 10_000.0);
+    a.still(2500);
+    assert_eq!(a.rc.target, START_KBPS, "a higher floor");
+    let mut a = slow();
+    for _ in 0..6 {
+        a.still(480);
+        a.picture(20, 100);
+    }
+    assert_eq!(a.rc.target, 2000.0, "a cursor that blinks");
+    let mut a = slow();
+    for _ in 0..200 {
+        a.picture(16, 3000);
+        assert!(a.rc.target < 2000.0, "a picture that moves and uses it");
+    }
+}
+
+/// Under 2000 one late picture is enough to go to the floor again.
+#[test]
+fn a_target_that_rises_too_early_falls_at_once() {
+    let mut a = Answers::new();
+    a.late(2520);
+    a.rc.target = 1900.0;
+    a.still(400);
+    a.late(720);
+    assert_eq!(a.rc.target, 1500.0);
+}
+
+/// A device that is slow answers as late as a slow link does. The floor holds whatever comes, and so
+/// does the cap, also where that is lower.
+#[test]
+fn late_answers_keep_the_target_between_the_floor_and_the_cap() {
+    for (seed, max) in (0..20u64).flat_map(|s| [30_000.0, 1750.0, 1000.0].map(|max| (s, max))) {
+        let floor = 1500f64.min(max);
+        let hub = Hub::new();
+        let (c, _rx) = client(&hub);
+        join_legacy(&hub, &c);
+        c.started.store(true, Ordering::Relaxed);
+        let start = Instant::now();
+        let ms = |ms: u64| start + Duration::from_millis(ms);
+        c.delivered.lock().window_start = start;
+        let mut rc = RateCtl::new(max, FLOOR_KBPS as f64);
+        let mut x = seed * 7919 + 1;
+        let mut any = |most: u64| {
+            x = x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            (x >> 33) % most
+        };
+        let longest = 200 + any(1300);
+        let (mut wakes, mut answered, mut reached) = (0, 1, 0);
+        for id in 1..2000u32 {
+            let now = id as u64 * 16;
+            c.inflight.lock().push_back(Inflight {
+                id,
+                sent: ms(now),
+                bytes: 200 + any(9000) as usize,
+                held: false,
+                pass: false,
+                sharpens: false,
+            });
+            if now >= wakes {
+                let to = (answered + any(12) as u32).min(id);
+                (answered..=to).for_each(|id| c.on_ack_at(id, ms(now)));
+                answered = to + 1;
+                wakes = now + any(longest);
+            }
+            rc.update(std::slice::from_ref(&c), ms(now));
+            let how = (seed, max, rc.target);
+            assert!(rc.target >= floor && rc.target <= max, "{how:?}");
+            reached += (rc.target == floor) as u32;
+        }
+        assert!(reached > 100, "{seed} {max}: the floor was hardly reached");
+    }
+}
+
 #[test]
 fn a_slow_decoder_setup_is_not_a_slow_link() {
     let hub = Hub::new();
@@ -1451,7 +1827,7 @@ fn a_slow_decoder_setup_is_not_a_slow_link() {
     let target = eng.cohorts[0].rc.target;
     for step in ["setting up", "ready"] {
         eng.cohorts[0].rc.last_eval -= second;
-        eng.cohorts[0].rc.update(&clients);
+        eng.cohorts[0].rc.update(&clients, Instant::now());
         assert_eq!(eng.cohorts[0].rc.target, target, "{step}");
         c.codec_ready(1);
     }
@@ -2158,6 +2534,7 @@ fn a_degraded_cohorts_keyframes_wait_for_flow_control() {
             bytes: 1,
             held: false,
             pass: false,
+            sharpens: false,
         });
     }
     let views = eng.views();
@@ -2403,6 +2780,7 @@ fn skipped_damage_is_caught_up() {
     let f = |band: Option<Band>, mb: Option<Vec<u8>>| Frame {
         buf: Arc::new(I420::new(32, 32)),
         paintover: false,
+        sharpens: false,
         paintover_final: false,
         refine_tail: false,
         refine_rough: false,
@@ -2850,6 +3228,8 @@ fn a_cohort_piggybacks_only_its_own_blocks() {
     p.eng.dispatch(&f, &views, &turn, Instant::now());
     settle(&p.eng);
     assert_eq!(p.hub.stats.refines.load(Ordering::Relaxed), 1);
+    let last = p.h264.inflight.lock().back().map(|f| f.sharpens);
+    assert_eq!(last, Some(false), "it is a picture all the same");
     assert!(!p.cohort(Codec::H264).refine.refiner.any_pending());
     assert!(p.cohort(Codec::Hevc).refine.refiner.any_pending());
 }
@@ -4121,6 +4501,7 @@ fn a_pass_follows_once_the_link_should_be_free() {
                     bytes: 10_000,
                     held: false,
                     pass: false,
+                    sharpens: false,
                 })
                 .collect();
             *c.acked_at.lock() = now - Duration::from_millis(500);
@@ -4152,6 +4533,7 @@ fn a_frame_behind_another_is_through_later() {
         bytes: 10_000,
         held: false,
         pass: false,
+        sharpens: false,
     });
     for (acked, begun) in [(500, 100.0), (50, 70.0)] {
         *c.acked_at.lock() = now - Duration::from_millis(acked);
@@ -4341,6 +4723,7 @@ fn an_ack_tells_the_link_whether_the_frame_was_alone() {
                 bytes: 500,
                 held: false,
                 pass,
+                sharpens: false,
             });
         }
         c.on_ack_at(frames, now);
@@ -4365,6 +4748,7 @@ fn an_ack_tells_about_the_frames_before_it() {
                 bytes,
                 held: held && id == 2,
                 pass: false,
+                sharpens: false,
             });
         }
         c.on_ack_at(2, now);
@@ -4395,6 +4779,7 @@ fn the_bitrate_control_never_sees_these_passes() {
                 bytes,
                 held,
                 pass,
+                sharpens: false,
             });
             id
         };
@@ -4450,13 +4835,14 @@ fn a_slow_pass_leaves_the_target_alone() {
                 bytes: 5000,
                 held: false,
                 pass,
+                sharpens: false,
             });
         }
         let clients = hub.cohort_clients(eng.cohorts[0].shared.id);
         let rc = &mut eng.cohorts[0].rc;
         let target = rc.target;
         rc.last_eval -= Duration::from_secs(1);
-        rc.update(&clients);
+        rc.update(&clients, Instant::now());
         assert_eq!(rc.target < target, falls, "{passes:?}");
     }
 }
@@ -4476,6 +4862,7 @@ fn a_pass_answers_for_the_frame_before_it() {
             bytes: 5000,
             held: false,
             pass,
+            sharpens: false,
         });
     }
     c.on_ack_at(2, now + Duration::from_millis(400));
@@ -4499,6 +4886,7 @@ fn the_slowest_viewer_that_answers_sizes_the_passes() {
             bytes: 5000,
             held: false,
             pass: false,
+            sharpens: false,
         });
     };
     for (c, _) in &viewers {
@@ -4806,6 +5194,7 @@ fn an_answer_goes_out_alone() {
         let f = Frame {
             buf: Arc::new(I420::new(W as usize, H as usize)),
             paintover: false,
+            sharpens: false,
             paintover_final: false,
             refine_tail: false,
             refine_rough: false,
@@ -5115,6 +5504,28 @@ fn typing_keeps_the_full_rate_budget_and_the_wheel_does_not() {
     }
     motion(&mut eng, &mut t, 3);
     assert_eq!(last(&rates), 10, "the wheel: the rate frames are taken at");
+}
+
+/// A slow link is known by late pictures, and a still page gets passes back to back.
+#[test]
+fn every_pass_is_known_as_one() {
+    for cand in [H264, H264_HW] {
+        let hub = Hub::new();
+        let opts = Opts {
+            h264_refinable: (cand == H264).then(|| Arc::new(AtomicUsize::new(100))),
+            ..Default::default()
+        };
+        let mut eng = engine(&hub, &[cand], opts);
+        let (c, mut rx) = client(&hub);
+        join_legacy(&hub, &c);
+        push(&mut eng);
+        let last = || c.inflight.lock().back().map(|f| f.sharpens);
+        assert_eq!(last(), Some(false), "a picture");
+        acked(&c, &mut rx);
+        let later = Instant::now() + Duration::from_secs(1);
+        capture(&mut eng, W, H, None, later);
+        assert_eq!(last(), Some(true), "a pass");
+    }
 }
 
 #[test]
@@ -6569,6 +6980,7 @@ fn on_its_way(c: &Client, id: u32, sent: Instant) {
         bytes: 5000,
         held: false,
         pass: false,
+        sharpens: false,
     });
 }
 
