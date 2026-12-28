@@ -545,6 +545,7 @@ mod tests {
             bytes: 100,
             held: false,
             pass: false,
+            sharpens: false,
         });
         (c, rx)
     }

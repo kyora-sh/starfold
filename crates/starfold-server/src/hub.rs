@@ -38,6 +38,8 @@ pub struct Inflight {
     /// A pass that makes a page readable. It fills the link by design and brings nothing new, so
     /// the bitrate control doesn't see it. Later passes count for it.
     pub pass: bool,
+    /// Any pass that sharpens a screen that stands still.
+    pub sharpens: bool,
 }
 
 /// The protocol a client speaks: unknown until it sends `v,0|1` (protocol 1) or a
@@ -162,6 +164,18 @@ pub struct DelayEst {
     pub slow_since: Option<Instant>,
     /// Since when the queue runs empty.
     pub empties: Option<Instant>,
+    pub late: Option<Late>,
+}
+
+/// Pictures that were late, one after the other with no more than [`LATE_GAP`] in between. Passes that
+/// sharpen a still screen don't count.
+#[derive(Clone, Copy)]
+pub struct Late {
+    /// When the first and the newest of them were sent.
+    pub first: Instant,
+    pub newest: Instant,
+    /// When one was last seen to be late.
+    pub seen: Instant,
 }
 
 /// A picture that takes no longer than this on top of the least (ms) shows that the way is about the
@@ -171,6 +185,7 @@ const ABOUT_MS: f64 = 60.0;
 const WAY_HOLDS: Duration = Duration::from_secs(10);
 /// The queue gets no longer than this to run empty (ms).
 const EMPTIES_MS: u128 = 1000;
+pub(crate) const LATE_GAP: Duration = Duration::from_millis(300);
 
 impl DelayEst {
     /// While the link is never idle, a longer way and a longer queue look the same. To tell, the queue
@@ -223,6 +238,19 @@ impl DelayEst {
         let about = self.alone_ms <= self.least_ms + ABOUT_MS;
         let way = if about { self.alone_ms } else { 0.0 };
         Some(rtt.min(way.max(self.least_ms) as u32))
+    }
+
+    /// A picture sent at `sent` is late, or came late just now.
+    pub(crate) fn late(&mut self, sent: Instant, now: Instant) {
+        let row = (self.late).filter(|l| now.saturating_duration_since(l.seen) <= LATE_GAP);
+        let mut row = row.unwrap_or(Late {
+            first: sent,
+            newest: sent,
+            seen: now,
+        });
+        row.newest = row.newest.max(sent);
+        row.seen = row.seen.max(now);
+        self.late = Some(row);
     }
 }
 
@@ -399,7 +427,7 @@ impl Client {
                     let own = f.id == id;
                     let alone = own && retired == 1 && last <= f.sent;
                     self.link.lock().acked(now, f.bytes, ms, alone);
-                    sample = (own && !f.pass).then_some((ms, alone));
+                    sample = (own && !f.pass).then_some((ms, alone, f.sent, f.sharpens));
                 }
                 q.pop_front();
             } else {
@@ -419,7 +447,7 @@ impl Client {
         if copy || (passes > 0 && passes == retired) {
             return;
         }
-        if let Some((ms, alone)) = sample {
+        if let Some((ms, alone, sent, sharpens)) = sample {
             let rtt = self.min_rtt_ms.load(Ordering::Relaxed);
             let mut e = self.delay.lock();
             e.took(ms, alone, shown, rtt, now);
@@ -429,6 +457,9 @@ impl Client {
             }
             let qd = ms - e.base_ms;
             e.queue_ms = e.queue_ms * 0.7 + qd * 0.3;
+            if !sharpens && ms > self.overdue_after() {
+                e.late(sent, now);
+            }
         }
         let mut d = self.delivered.lock();
         d.bytes += acked;
@@ -573,11 +604,20 @@ impl Client {
         )
     }
 
-    /// How long the oldest frame in flight has been on its way that the bitrate control follows.
-    pub(crate) fn overdue_ms(&self) -> u128 {
+    /// So long (ms) after it was sent a picture should have been answered.
+    pub(crate) fn overdue_after(&self) -> f64 {
+        let rtt = match self.min_rtt_ms.load(Ordering::Relaxed) {
+            0 => 40,
+            r => r,
+        };
+        rtt as f64 + 80.0
+    }
+
+    /// When the oldest frame in flight was sent that the bitrate control follows.
+    pub(crate) fn oldest(&self, sharpens: bool) -> Option<Instant> {
         let q = self.inflight.lock();
-        let f = q.iter().find(|f| !f.pass);
-        f.map_or(0, |f| f.sent.elapsed().as_millis())
+        let f = q.iter().find(|f| !f.pass && (sharpens || !f.sharpens));
+        f.map(|f| f.sent)
     }
 
     /// When the one frame in flight should have left the link. None: only its ack can tell.
@@ -900,6 +940,7 @@ impl Hub {
                 empties: None,
                 base_at: Instant::now(),
                 queue_ms: 0.0,
+                late: None,
             }),
             link: Default::default(),
             route: Mutex::new(Route::default()),

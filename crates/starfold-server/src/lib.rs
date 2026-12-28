@@ -511,7 +511,7 @@ async fn serve(
         }),
         paintover_burst: range_max(a.get("paintover-burst"), 3.0) as u32,
         paintover_delay_ms: range_max(a.get("paintover-delay-ms"), 150.0) as u64,
-        min_kbps: range_max(a.get("min-kbps"), 2000.0) as u32,
+        min_kbps: range_max(a.get("min-kbps"), video::FLOOR_KBPS as f64) as u32,
         stripes: range_max(a.get("stripes"), 1.0) as u32,
         // Opt-in: one thread unless a frame would miss the frame budget. It saves the CPU time
         // sliced threads add (see `ThreadGovernor`), but pictures encode slower on one thread.
@@ -520,6 +520,11 @@ async fn serve(
         high_fps: truthy(a.get("high-fps"), false),
         source_fps: 0,
     };
+    if let Some(w) =
+        video::floor_warning(vcfg.min_kbps, vcfg.max_kbps).filter(|_| a.contains_key("min-kbps"))
+    {
+        log::warn!("{w}");
+    }
     if let Some(w) = video::fps_warning(vcfg.fps, vcfg.high_fps, encoder.name()) {
         log::warn!("{w}");
     }
