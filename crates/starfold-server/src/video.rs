@@ -2073,21 +2073,23 @@ impl RateCtl {
         let mut calm = followed(clients).any(|c| ready(&c));
         let mut delivered = 0f64;
         for c in followed(clients).filter(ready) {
-            let [overdue, waits] =
-                [true, false].map(|passes| c.overdue_ms(now, passes) as f64 > c.overdue_after());
+            let [overdue, waits] = [true, false].map(|passes| {
+                (c.oldest(passes)).filter(|&t| since(t).as_millis() as f64 > c.overdue_after())
+            });
             let mut d = c.delay.lock();
             let q = d.queue_ms;
-            if waits {
-                d.late(now);
+            if let Some(sent) = waits {
+                d.late(sent, now);
             }
-            if let Some((first, last)) = d.late {
-                calm &= since(last) >= A_WHILE * 2;
-                if since(last) <= LATE_GAP && last.saturating_duration_since(first) >= A_WHILE {
+            if let Some(l) = d.late {
+                calm &= since(l.seen) >= A_WHILE * 2;
+                let sent_over = l.newest.saturating_duration_since(l.first);
+                if since(l.seen) <= LATE_GAP && sent_over >= A_WHILE {
                     floor = self.min;
                 }
             }
             drop(d);
-            if q > 30.0 || overdue {
+            if q > 30.0 || overdue.is_some() {
                 congested = true;
                 let r = c.delivered.lock().rate_bps / 1000.0;
                 if r > 0.0 {
@@ -2288,10 +2290,11 @@ const REFINE_SHARE: f64 = 0.10;
 const REFINE_WINDOW_S: f64 = 10.0;
 /// The default of --min-kbps.
 pub const FLOOR_KBPS: u32 = 1500;
-/// The target only falls below this (kbit/s) once pictures have been late for [`A_WHILE`], as a moving
-/// picture is on a slow link or a slow device. A page that someone turns is late once. It is back here
-/// when none was late for twice as long, unless what moves uses it. Sharpening has its share of this at
-/// least: a still page would otherwise wait longer for its last steps, with the link free.
+/// The target only falls below this (kbit/s) once pictures sent over [`A_WHILE`] were late, as those of
+/// a moving picture are on a slow link or a slow device. A page that someone turns is sent at once,
+/// however long it takes. It is back here when none was late for twice as long, unless what moves uses
+/// it. Sharpening has its share of this at least: a still page would otherwise wait longer for its last
+/// steps, with the link free.
 const SLOW_KBPS: u32 = 2000;
 const A_WHILE: Duration = Duration::from_secs(1);
 /// The longest a pass waits for the last one to arrive.

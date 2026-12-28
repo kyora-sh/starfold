@@ -1639,10 +1639,9 @@ impl Answers {
             self.rc.update(std::slice::from_ref(&self.c), now);
         }
     }
-    fn send(&mut self, took: u64, bytes: usize, sharpens: bool) {
+    fn push(&mut self, bytes: usize, sharpens: bool) {
         self.id += 1;
-        let ms = |ms: u64| self.start + Duration::from_millis(ms);
-        let (id, sent) = (self.id, ms(self.now));
+        let (id, sent) = (self.id, self.start + Duration::from_millis(self.now));
         self.c.inflight.lock().push_back(Inflight {
             id,
             sent,
@@ -1651,6 +1650,9 @@ impl Answers {
             pass: false,
             sharpens,
         });
+    }
+    fn send(&mut self, took: u64, bytes: usize, sharpens: bool) {
+        self.push(bytes, sharpens);
         self.still(took);
         let now = self.start + Duration::from_millis(self.now);
         self.c.on_ack_at(self.id, now);
@@ -1681,9 +1683,18 @@ fn someone_who_reads_is_not_on_a_slow_link() {
     }
     a.send(1500, 20_000, true);
     assert_eq!(a.rc.target, 2000.0, "one that takes long");
+    a.picture(20, 100);
+    a.picture(5000, 300_000);
+    assert_eq!(a.rc.target, 2000.0, "a page that takes long");
+    a.still(400);
+    a.push(300_000, false);
+    a.still(100);
+    a.picture(4900, 5000);
+    assert_eq!(a.rc.target, 2000.0, "a page in two pictures");
 }
 
-/// Pictures are late from 120 ms on, and that is looked at every 100 ms.
+/// Pictures are late from 120 ms on, and that is looked at every 100 ms. The last of these is sent
+/// 900 ms after the first.
 #[test]
 fn only_a_second_of_late_pictures_is_a_slow_link() {
     let mut a = Answers::new();
@@ -1698,6 +1709,9 @@ fn only_a_second_of_late_pictures_is_a_slow_link() {
     a.picture(20, 100);
     a.late(540);
     assert_eq!(a.rc.target, 1500.0, "one that was in time");
+    let mut a = Answers::new();
+    a.late(1260);
+    assert!(a.rc.target < 2000.0, "the last is sent after a second");
     for behind in [31, 79] {
         let mut a = Answers::new();
         a.still(1000);

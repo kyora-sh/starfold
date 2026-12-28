@@ -164,9 +164,18 @@ pub struct DelayEst {
     pub slow_since: Option<Instant>,
     /// Since when the queue runs empty.
     pub empties: Option<Instant>,
-    /// The first and the last time that a picture was late, with no more than [`LATE_GAP`] between
-    /// one and the next. Passes that sharpen a still screen don't count.
-    pub late: Option<(Instant, Instant)>,
+    pub late: Option<Late>,
+}
+
+/// Pictures that were late, one after the other with no more than [`LATE_GAP`] in between. Passes that
+/// sharpen a still screen don't count.
+#[derive(Clone, Copy)]
+pub struct Late {
+    /// When the first and the newest of them were sent.
+    pub first: Instant,
+    pub newest: Instant,
+    /// When one was last seen to be late.
+    pub seen: Instant,
 }
 
 /// A picture that takes no longer than this on top of the least (ms) shows that the way is about the
@@ -231,9 +240,17 @@ impl DelayEst {
         Some(rtt.min(way.max(self.least_ms) as u32))
     }
 
-    pub(crate) fn late(&mut self, now: Instant) {
-        let row = (self.late).filter(|row| now.saturating_duration_since(row.1) <= LATE_GAP);
-        self.late = Some(row.map_or((now, now), |(first, last)| (first, last.max(now))));
+    /// A picture sent at `sent` is late, or came late just now.
+    pub(crate) fn late(&mut self, sent: Instant, now: Instant) {
+        let row = (self.late).filter(|l| now.saturating_duration_since(l.seen) <= LATE_GAP);
+        let mut row = row.unwrap_or(Late {
+            first: sent,
+            newest: sent,
+            seen: now,
+        });
+        row.newest = row.newest.max(sent);
+        row.seen = row.seen.max(now);
+        self.late = Some(row);
     }
 }
 
@@ -410,7 +427,7 @@ impl Client {
                     let own = f.id == id;
                     let alone = own && retired == 1 && last <= f.sent;
                     self.link.lock().acked(now, f.bytes, ms, alone);
-                    sample = (own && !f.pass).then_some((ms, alone, f.sharpens));
+                    sample = (own && !f.pass).then_some((ms, alone, f.sent, f.sharpens));
                 }
                 q.pop_front();
             } else {
@@ -430,7 +447,7 @@ impl Client {
         if copy || (passes > 0 && passes == retired) {
             return;
         }
-        if let Some((ms, alone, sharpens)) = sample {
+        if let Some((ms, alone, sent, sharpens)) = sample {
             let rtt = self.min_rtt_ms.load(Ordering::Relaxed);
             let mut e = self.delay.lock();
             e.took(ms, alone, shown, rtt, now);
@@ -441,7 +458,7 @@ impl Client {
             let qd = ms - e.base_ms;
             e.queue_ms = e.queue_ms * 0.7 + qd * 0.3;
             if !sharpens && ms > self.overdue_after() {
-                e.late(now);
+                e.late(sent, now);
             }
         }
         let mut d = self.delivered.lock();
@@ -596,11 +613,11 @@ impl Client {
         rtt as f64 + 80.0
     }
 
-    /// How long the oldest frame in flight has been on its way that the bitrate control follows.
-    pub(crate) fn overdue_ms(&self, now: Instant, sharpens: bool) -> u128 {
+    /// When the oldest frame in flight was sent that the bitrate control follows.
+    pub(crate) fn oldest(&self, sharpens: bool) -> Option<Instant> {
         let q = self.inflight.lock();
         let f = q.iter().find(|f| !f.pass && (sharpens || !f.sharpens));
-        f.map_or(0, |f| now.saturating_duration_since(f.sent).as_millis())
+        f.map(|f| f.sent)
     }
 
     /// When the one frame in flight should have left the link. None: only its ack can tell.
