@@ -9,11 +9,11 @@ mkdir -p "$work"
 work=$(cd "$work" && pwd)
 cd "$work"
 
-DAV1D=1.5.5
-DAV1D_COMMIT=6c7bee685677fd997a431302be4fea8ea4017606
-DAV1D_SHA256=725d0ebe5bd19316aaaeee84a170b0f6f3930fc7cf53fa0c5bbe3c86ba1c2b15
-WASI_SDK=34
-WASI_SDK_SHA256=b761e3a0721dbae9c09a0059e5fdb2bf917d1b4a8a7b430fb3b5aafb0984b2c4
+DAV1D=1.6.0
+DAV1D_COMMIT=fea5342874fecce9020b0580073962b1e4999b15
+DAV1D_SHA256=534a7875035178307e76eecd462bb5a0c3fb8799316fb33c8714db3dd10a0f55
+WASI_SDK=35
+WASI_SDK_SHA256=92848e3c1e3ba924d88489232ab916af7e7ff143ae9dd5f0e437ee0ba4e88d72
 
 fetch() {
 	[ -f "$1" ] || curl -fsSL --retry 5 --retry-all-errors -o "$1" "$2"
