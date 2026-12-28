@@ -6561,3 +6561,221 @@ fn a_whole_picture_stays_whole_with_late_damage() {
     let (band, map, grabs) = late(None, None, a_minute(), &pieces, false);
     assert_eq!((band, map, grabs), (Some((16, 32)), None, 2));
 }
+
+fn on_its_way(c: &Client, id: u32, sent: Instant) {
+    c.inflight.lock().push_back(Inflight {
+        id,
+        sent,
+        bytes: 5000,
+        held: false,
+        pass: false,
+    });
+}
+
+/// Pings that wait behind the pictures must not make room for more of them.
+#[test]
+fn the_queue_is_no_part_of_the_way() {
+    let hub = Hub::new();
+    let sent = Instant::now()
+        .checked_sub(Duration::from_millis(500))
+        .unwrap();
+    let flows = |pings: u32, took: Option<u64>| {
+        let (c, _rx) = client(&hub);
+        c.started.store(true, Ordering::Relaxed);
+        c.min_rtt_ms.store(pings, Ordering::Relaxed);
+        if let Some(ms) = took {
+            on_its_way(&c, 1, sent);
+            c.on_ack_at(1, sent + Duration::from_millis(ms));
+        }
+        on_its_way(&c, 2, sent);
+        flow_ok(&[c], 16.0)
+    };
+    assert!(flows(100_000, None), "nothing else is known");
+    assert!(flows(100_000, Some(90_000)));
+    assert!(!flows(100_000, Some(40)));
+    assert!(!flows(20, Some(90_000)), "never more than by the pings");
+}
+
+/// A viewer whose pictures are sent every 50 ms, so that one is always on its way.
+struct NeverIdle {
+    c: Arc<Client>,
+    start: Instant,
+    id: u32,
+}
+
+impl NeverIdle {
+    fn new(hub: &Hub, pings: u32) -> Self {
+        let (c, _rx) = client(hub);
+        c.started.store(true, Ordering::Relaxed);
+        c.min_rtt_ms.store(pings, Ordering::Relaxed);
+        let start = Instant::now();
+        let b = NeverIdle { c, start, id: 1 };
+        on_its_way(&b.c, 1, b.at(0));
+        b
+    }
+
+    fn at(&self, ms: u64) -> Instant {
+        self.start + Duration::from_millis(ms)
+    }
+
+    /// The next picture takes `ms`. Returns when it was acknowledged.
+    fn took(&mut self, ms: u64) -> u64 {
+        let sent = (self.id as u64 - 1) * 50;
+        self.id += 1;
+        on_its_way(&self.c, self.id, self.at(sent + 50));
+        self.c.on_ack_at(self.id - 1, self.at(sent + ms));
+        sent + ms
+    }
+
+    /// With a picture on its way for `age` ms.
+    fn way(&self, age: u128, at: u64) -> Option<u32> {
+        let rtt = self.c.min_rtt_ms.load(Ordering::Relaxed);
+        self.c.delay.lock().way_ms(rtt, age, self.at(at))
+    }
+}
+
+/// After ten seconds without a picture that was about as fast, the queue runs empty once.
+#[test]
+fn the_way_is_measured_anew_when_no_picture_is_as_fast_any_more() {
+    let hub = Hub::new();
+    let mut b = NeverIdle::new(&hub, 1000);
+    b.took(60);
+    b.took(120);
+    for _ in 0..100 {
+        b.took(121);
+    }
+    let now = b.took(120);
+    assert_eq!(b.way(500, now), Some(60), "about as fast");
+    let first = b.took(121);
+    let mut now = first;
+    while now < first + 9_950 {
+        now = b.took(121);
+        assert_eq!(b.way(500, now), Some(60));
+    }
+    let since = b.took(121);
+    assert_eq!(since, first + 10_000);
+    assert_eq!(b.way(71, since), None);
+    assert_eq!(b.way(171, since + 100), None, "sent before");
+    assert_eq!(b.way(1070, since + 999), None);
+    b.took(121);
+    assert_eq!(b.way(99, since + 100), Some(1000), "sent since");
+    b.took(140);
+    assert_eq!(b.way(500, since + 200), Some(140));
+}
+
+#[test]
+fn the_queue_gets_a_second_to_run_empty() {
+    let hub = Hub::new();
+    let mut b = NeverIdle::new(&hub, 1000);
+    b.took(60);
+    let first = b.took(300);
+    let mut now = first;
+    while now < first + 10_000 {
+        now = b.took(300);
+    }
+    assert_eq!(b.way(1200, now + 999), None);
+    assert_eq!(b.way(1200, now + 1000), Some(1000));
+    b.took(20);
+    assert_eq!(
+        b.way(500, now + 1000),
+        Some(20),
+        "nothing from before counts"
+    );
+
+    // not at all if the pings say that the way is no longer
+    let mut b = NeverIdle::new(&hub, 60);
+    b.took(60);
+    for _ in 0..400 {
+        let now = b.took(300);
+        assert_eq!(b.way(500, now), Some(60));
+    }
+    b.c.min_rtt_ms.store(61, Ordering::Relaxed);
+    let now = b.took(300);
+    assert_eq!(b.way(500, now), None);
+
+    // and it is over as soon as nothing is on its way
+    b.c.inflight.lock().clear();
+    assert!(flow_ok(std::slice::from_ref(&b.c), 16.0));
+    assert_eq!(b.way(20_000, now), Some(61));
+}
+
+/// The others wait for a viewer that stopped answering until it counts as stalled, [`STALL_MS`]
+/// after its last answer, and not a millisecond longer because its queue was running empty.
+#[test]
+fn a_queue_that_never_runs_empty_holds_the_others_no_longer() {
+    let hub = Hub::new();
+    for silent in [1_500, STALL_MS as u64 - 1_000, STALL_MS as u64 + 1] {
+        for empties in [false, true] {
+            let (a, _rx) = client(&hub);
+            let (b, _rx) = client(&hub);
+            let since = Instant::now()
+                .checked_sub(Duration::from_millis(silent))
+                .unwrap();
+            for c in [&a, &b] {
+                c.started.store(true, Ordering::Relaxed);
+                *c.acked_at.lock() = since;
+            }
+            on_its_way(&b, 1, since);
+            b.delay.lock().empties = empties.then_some(since);
+            let flows = flow_ok(&[a, b.clone()], 16.0);
+            let stalled = silent > STALL_MS as u64;
+            let in_time = since.elapsed().as_millis() <= STALL_MS;
+            assert!(flows || !stalled, "{silent} ms, {empties}");
+            assert!(!flows || stalled || !in_time, "{silent} ms, {empties}");
+            assert_eq!(b.backlog().0 == 0, flows);
+        }
+    }
+}
+
+/// All viewers of an encoder wait while the queue to one of them runs empty, and go on with its answer.
+#[test]
+fn the_others_wait_while_a_queue_runs_empty() {
+    let hub = Hub::new();
+    let (a, _rx) = client(&hub);
+    let (b, _rx) = client(&hub);
+    let both = [a, b.clone()];
+    both.iter()
+        .for_each(|c| c.started.store(true, Ordering::Relaxed));
+    on_its_way(&b, 1, Instant::now());
+    assert!(flow_ok(&both, 16.0));
+    b.delay.lock().empties = Some(Instant::now());
+    b.inflight.lock()[0].sent -= Duration::from_millis(50);
+    assert!(!flow_ok(&both, 16.0), "sent before");
+    b.on_ack(1);
+    assert!(flow_ok(&both, 16.0));
+    on_its_way(&b, 2, Instant::now());
+    assert!(flow_ok(&both, 16.0), "once");
+}
+
+/// Only a picture sent on its own can tell that the way is a little longer.
+#[test]
+fn a_little_longer_way_is_seen_when_a_picture_is_sent_on_its_own() {
+    let hub = Hub::new();
+    let mut b = NeverIdle::new(&hub, 1000);
+    b.took(60);
+    let now = b.took(110);
+    assert_eq!(b.way(500, now), Some(60));
+    b.c.inflight.lock().clear();
+    assert!(flow_ok(std::slice::from_ref(&b.c), 16.0));
+    assert_eq!(
+        b.way(500, now),
+        Some(60),
+        "an idle link is no reason to forget it"
+    );
+    let mut alone = |at: u64, ms: u64| {
+        b.id += 1;
+        on_its_way(&b.c, b.id, b.at(at));
+        b.c.on_ack_at(b.id, b.at(at + ms));
+        b.way(500, at + ms)
+    };
+    assert_eq!(alone(1_000, 120), Some(120));
+    assert_eq!(alone(1_500, 110), Some(110));
+    assert_eq!(alone(2_000, 121), Some(60), "much longer");
+    assert_eq!(alone(11_999, 121), Some(60));
+    assert_eq!(
+        alone(12_000, 121),
+        Some(1000),
+        "for ten seconds, and nothing is on its way"
+    );
+    assert_eq!(alone(13_000, 121), Some(121));
+}

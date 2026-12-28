@@ -4,6 +4,7 @@
 
 ### Fixes
 
+- On a link that is full all the time, such as with a video next to the page someone reads, pictures no longer wait longer and longer. The server measured the way to the viewer with pings that stood in the same queue, and allowed a longer queue the longer they took
 - Downloading a folder with files over 4 GiB gives a zip that unzip, 7-Zip and Python can read. Before, they refused it
 - With `--enable-resize`, two browser windows of different sizes no longer resize the desktop back and forth. A resize sent just before a disconnect can no longer reach the next connection
 - With `--enable-resize`, the server no longer drops a request for the size the desktop had when a restart of the capture began
