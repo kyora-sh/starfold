@@ -154,6 +154,76 @@ pub struct DelayEst {
     pub base_ms: f64,
     pub base_at: Instant,
     pub queue_ms: f64,
+    /// The least a picture took since the way was last measured, and what the last one took that was
+    /// sent on its own.
+    pub least_ms: f64,
+    pub alone_ms: f64,
+    /// Since when no picture has taken about as little.
+    pub slow_since: Option<Instant>,
+    /// Since when the queue runs empty.
+    pub empties: Option<Instant>,
+}
+
+/// A picture that takes no longer than this on top of the least (ms) shows that the way is about the
+/// same.
+const ABOUT_MS: f64 = 60.0;
+/// After so long without one the way is measured anew.
+const WAY_HOLDS: Duration = Duration::from_secs(10);
+/// The queue gets no longer than this to run empty (ms).
+const EMPTIES_MS: u128 = 1000;
+
+impl DelayEst {
+    /// While the link is never idle, a longer way and a longer queue look the same. To tell, the queue
+    /// has to run empty once. It needn't if the pings (`rtt`) say that the way is no longer than this.
+    fn took(&mut self, ms: f64, alone: bool, empty: bool, rtt: u32, now: Instant) {
+        let about = ms <= self.least_ms + ABOUT_MS;
+        self.least_ms = self.least_ms.min(ms);
+        if alone {
+            self.alone_ms = ms;
+        }
+        if about {
+            self.slow_since = None;
+            return;
+        }
+        let since = *self.slow_since.get_or_insert(now);
+        if now.saturating_duration_since(since) < WAY_HOLDS || rtt as f64 <= self.least_ms {
+            return;
+        }
+        if empty {
+            self.forget();
+        } else {
+            self.empties.get_or_insert(now);
+        }
+    }
+
+    fn forget(&mut self) {
+        self.least_ms = f64::MAX;
+        self.alone_ms = 0.0;
+        self.empties = None;
+    }
+
+    /// No picture is on its way.
+    pub(crate) fn emptied(&mut self) {
+        if self.empties.is_some() {
+            self.forget();
+        }
+    }
+
+    /// The round trip (ms) without the queue. `rtt` is the least of the last pings, which wait behind
+    /// the pictures over a WebSocket. None while the queue runs empty: until the oldest picture on
+    /// its way (`age` in ms) is one that was sent since.
+    pub(crate) fn way_ms(&mut self, rtt: u32, age: u128, now: Instant) -> Option<u32> {
+        if let Some(since) = self.empties {
+            let ms = now.saturating_duration_since(since).as_millis();
+            if age >= ms && ms < EMPTIES_MS {
+                return None;
+            }
+            self.forget();
+        }
+        let about = self.alone_ms <= self.least_ms + ABOUT_MS;
+        let way = if about { self.alone_ms } else { 0.0 };
+        Some(rtt.min(way.max(self.least_ms) as u32))
+    }
 }
 
 /// How long a pass may keep the link busy. Whatever is typed meanwhile waits for it.
@@ -329,7 +399,7 @@ impl Client {
                     let own = f.id == id;
                     let alone = own && retired == 1 && last <= f.sent;
                     self.link.lock().acked(now, f.bytes, ms, alone);
-                    sample = (own && !f.pass).then_some(ms);
+                    sample = (own && !f.pass).then_some((ms, alone));
                 }
                 q.pop_front();
             } else {
@@ -349,8 +419,10 @@ impl Client {
         if copy || (passes > 0 && passes == retired) {
             return;
         }
-        if let Some(ms) = sample {
+        if let Some((ms, alone)) = sample {
+            let rtt = self.min_rtt_ms.load(Ordering::Relaxed);
             let mut e = self.delay.lock();
+            e.took(ms, alone, shown, rtt, now);
             if ms < e.base_ms || now.saturating_duration_since(e.base_at).as_secs() >= 10 {
                 e.base_ms = ms;
                 e.base_at = now;
@@ -822,6 +894,10 @@ impl Hub {
             started: AtomicBool::new(false),
             delay: Mutex::new(DelayEst {
                 base_ms: f64::MAX,
+                least_ms: f64::MAX,
+                alone_ms: 0.0,
+                slow_since: None,
+                empties: None,
                 base_at: Instant::now(),
                 queue_ms: 0.0,
             }),

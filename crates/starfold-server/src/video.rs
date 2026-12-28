@@ -1967,18 +1967,20 @@ fn flow_ok(clients: &[Arc<Client>], interval_ms: f64) -> bool {
     for c in followed(clients) {
         let (n, age) = c.backlog();
         if n == 0 {
+            c.delay.lock().emptied();
             crate::trace::gate(c, false, "", n, age);
             continue;
         }
         let rtt = match c.min_rtt_ms.load(Ordering::Relaxed) {
             0 => 40,
             r => r,
-        } as f64;
-        // Enough frames in flight to cover one RTT plus decode, but never more than ~rtt+120ms of queue.
+        };
+        // Enough frames in flight to cover one RTT plus decode, but never more than ~120 ms of queue.
         let early = c.sets_up();
         let most = if early { MAX_EARLY } else { 40 };
-        let max_n = (((rtt + 40.0) / interval_ms).ceil() as usize + 2).clamp(3, most);
-        let max_age = rtt as u128 + 120;
+        let max_n = (((rtt as f64 + 40.0) / interval_ms).ceil() as usize + 2).clamp(3, most);
+        let way = c.delay.lock().way_ms(rtt, age, Instant::now());
+        let late = way.is_none_or(|ms| age > ms as u128 + 120);
         let silence = c.ack_silence_ms();
         if silence > STALL_MS && !early {
             // Stalled client (hidden tab, dead socket): stop letting it gate everyone.
@@ -1996,7 +1998,7 @@ fn flow_ok(clients: &[Arc<Client>], interval_ms: f64) -> bool {
             c.started.store(false, Ordering::Relaxed);
             continue;
         }
-        let refused = n >= max_n || age > max_age;
+        let refused = n >= max_n || late;
         let cause = if n >= max_n { "count" } else { "age" };
         crate::trace::gate(c, refused, cause, n, age);
         if refused {
