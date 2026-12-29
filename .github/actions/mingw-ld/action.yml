@@ -1,0 +1,14 @@
+name: GNU ld for MinGW
+description: Puts the pinned GNU ld in place of the package's for x86_64-w64-mingw32-gcc; run it after installing mingw-w64
+runs:
+  using: composite
+  steps:
+    - id: pin
+      shell: bash
+      run: sed -n 's/^BINUTILS_SHA256=/sha256=/p' .github/pins.env >> "$GITHUB_OUTPUT"
+    - uses: actions/cache@v6
+      with:
+        path: ~/binutils-cache
+        key: binutils-${{ steps.pin.outputs.sha256 }}
+    - shell: bash
+      run: .github/release/mingw-ld.sh ~/binutils-cache/binutils.tar.xz

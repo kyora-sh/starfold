@@ -803,8 +803,7 @@ function onVideo(b: Uint8Array) {
 	try {
 		dec.decode(data, h.key, ts);
 	} catch (e) {
-		post({ t: 'log', s: 'decode threw ' + e });
-		restart();
+		onDecodeError(h.stripe, sd, epoch, new Error(`decode threw: ${e}`));
 	}
 }
 

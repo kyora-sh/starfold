@@ -12,7 +12,7 @@ use crate::encoder::{
     StreamConfig, VideoEncoder,
 };
 use crate::hub::wait_any;
-use crate::hub::{Client, Hub, Inflight, Out, Phase, Proto, Stats, PASS_LEAST, PASS_MS};
+use crate::hub::{Client, Hub, Inflight, Out, Phase, Proto, Stats, LATE_GAP, PASS_LEAST, PASS_MS};
 use crate::negotiate::{self, Candidate, Choice, DecodeCap, DecoderConfig, Offer, StripeOffer};
 use bytes::Bytes;
 use parking_lot::Mutex;
@@ -89,6 +89,12 @@ pub fn source_fps(cfg: &VideoConfig, cands: &[Candidate]) -> u32 {
         .unwrap_or(cfg.fps)
 }
 
+/// The startup warning for a --min-kbps above the cap, which wins.
+pub fn floor_warning(min_kbps: u32, max_kbps: u32) -> Option<String> {
+    (max_kbps > 0 && min_kbps > max_kbps)
+        .then(|| format!("--min-kbps {min_kbps} is above --max-kbps, using {max_kbps}"))
+}
+
 /// The startup warning for a --framerate nobody measured.
 pub fn fps_warning(fps: u32, high_fps: bool, encoder: &str) -> Option<String> {
     (fps > BASE_FPS && !high_fps).then(|| {
@@ -105,6 +111,8 @@ pub type Open =
 struct Frame {
     buf: Arc<I420>,
     paintover: bool,
+    /// Nothing but a pass that sharpens a screen that stands still.
+    sharpens: bool,
     /// Last pass of a paint-over burst.
     paintover_final: bool,
     /// The QP a backend that refines by QP aims for: only once motion has stopped.
@@ -754,15 +762,8 @@ fn sample(
     n: usize,
 ) -> Result<StreamConfig, String> {
     let mut enc = open(ecfg)?;
-    let target = if cfg.max_kbps == 0 {
-        0
-    } else {
-        stripe_share(
-            START_KBPS.min(cfg.max_kbps as f64) as u32,
-            n,
-            enc.holds_cap(),
-        )
-    };
+    let start = RateCtl::new(cfg.max_kbps as f64, cfg.min_kbps as f64).target;
+    let target = stripe_share(start as u32, n, enc.holds_cap());
     enc.set_rate(keyframe_rate(cfg.crf, target, ecfg.fps))?;
     let (w, h) = (ecfg.width as usize, ecfg.height as usize);
     let (y, uv) = (
@@ -1537,7 +1538,7 @@ impl Engine {
                 c.refine.baseline(&c.shared);
             } else {
                 c.active = true;
-                c.rc.update(&v.clients);
+                c.rc.update(&v.clients, Instant::now());
             }
             if joined {
                 c.refine.baseline(&c.shared);
@@ -1657,7 +1658,8 @@ impl Engine {
             if v.watched() {
                 // --max-kbps 0: the controller's floor applies after congestion, the budget doesn't.
                 let kbps = if capped { c.rc.target as u32 } else { 0 };
-                c.refine.update(&c.shared, kbps, now, busy, run);
+                let share = kbps.max(SLOW_KBPS.min(self.cfg.max_kbps));
+                c.refine.update(&c.shared, share, now, busy, run);
                 let planned = || (kbps as usize * PASS_MS as usize / 8).max(PASS_LEAST);
                 c.refine.fits = v.pass(now).unwrap_or_else(planned);
             }
@@ -2029,10 +2031,16 @@ struct RateCtl {
 const START_KBPS: f64 = 8000.0;
 
 impl RateCtl {
+    /// With a cap the target is never under 1: encoders take 0 for no cap.
     fn new(max: f64, min: f64) -> Self {
+        let min = if max > 0.0 {
+            min.max(1.0).min(max)
+        } else {
+            min
+        };
         let past = Instant::now() - Duration::from_secs(10);
         RateCtl {
-            target: START_KBPS.min(max),
+            target: START_KBPS.max(min).min(max),
             max,
             min,
             last_eval: past,
@@ -2044,26 +2052,42 @@ impl RateCtl {
         }
     }
 
-    fn update(&mut self, clients: &[Arc<Client>]) {
-        if self.last_eval.elapsed() < Duration::from_millis(100) {
+    fn update(&mut self, clients: &[Arc<Client>], now: Instant) {
+        let since = |t: Instant| now.saturating_duration_since(t);
+        if since(self.last_eval) < Duration::from_millis(100) {
             return;
         }
-        self.last_eval = Instant::now();
+        self.last_eval = now;
         let mut congested = false;
         let mut clear = true;
         let mut rate = f64::MAX;
+        let slow = self.max.min(SLOW_KBPS as f64);
+        let mut floor = if self.target < slow {
+            self.min
+        } else {
+            self.min.max(slow)
+        };
+        let ready = |c: &&Arc<Client>| c.started.load(Ordering::Relaxed) && !c.sets_up();
+        let mut calm = followed(clients).any(|c| ready(&c));
         let mut delivered = 0f64;
-        for c in followed(clients) {
-            if !c.started.load(Ordering::Relaxed) || c.sets_up() {
-                continue;
+        for c in followed(clients).filter(ready) {
+            let [overdue, waits] = [true, false].map(|passes| {
+                (c.oldest(passes)).filter(|&t| since(t).as_millis() as f64 > c.overdue_after())
+            });
+            let mut d = c.delay.lock();
+            let q = d.queue_ms;
+            if let Some(sent) = waits {
+                d.late(sent, now);
             }
-            let q = c.delay.lock().queue_ms;
-            let age = c.overdue_ms();
-            let rtt = match c.min_rtt_ms.load(Ordering::Relaxed) {
-                0 => 40,
-                r => r,
-            } as f64;
-            if q > 30.0 || age as f64 > rtt + 80.0 {
+            if let Some(l) = d.late {
+                calm &= since(l.seen) >= A_WHILE * 2;
+                let sent_over = l.newest.saturating_duration_since(l.first);
+                if since(l.seen) <= LATE_GAP && sent_over >= A_WHILE {
+                    floor = self.min;
+                }
+            }
+            drop(d);
+            if q > 30.0 || overdue.is_some() {
                 congested = true;
                 let r = c.delivered.lock().rate_bps / 1000.0;
                 if r > 0.0 {
@@ -2073,10 +2097,16 @@ impl RateCtl {
             if q > 15.0 {
                 clear = false;
             }
-            delivered = delivered.max(c.delivered.lock().rate_bps / 1000.0);
+            let d = c.delivered.lock();
+            let kbps = d.rate_bps / 1000.0;
+            delivered = delivered.max(kbps);
+            calm &= since(d.window_start) >= A_WHILE * 2 || kbps < self.target * 0.5;
         }
-        let now = Instant::now();
-        if congested && self.last_dec.elapsed() >= Duration::from_millis(300) {
+        if calm && self.target < slow {
+            self.target = slow;
+            floor = self.min.max(slow);
+        }
+        if congested && since(self.last_dec) >= Duration::from_millis(300) {
             let mut t = self.target * 0.85;
             // Delivery rate only says something about capacity when we were actually
             // pushing near the target; congestion from one big frame on an idle screen
@@ -2086,7 +2116,7 @@ impl RateCtl {
                 self.ceiling_at = now;
                 t = t.min(rate * 0.85);
             }
-            self.target = t.max(self.min);
+            self.target = t.max(floor);
             self.last_dec = now;
             self.slow_start = false;
             log::debug!(
@@ -2097,7 +2127,7 @@ impl RateCtl {
         } else if self.slow_start
             && !congested
             && clear
-            && self.last_inc.elapsed() >= Duration::from_millis(250)
+            && since(self.last_inc) >= Duration::from_millis(250)
         {
             // Only probe upward once the content actually presses against the cap.
             if delivered >= self.target * 0.5 {
@@ -2111,26 +2141,26 @@ impl RateCtl {
             }
         } else if !congested
             && clear
-            && self.last_dec.elapsed() >= Duration::from_secs(1)
+            && since(self.last_dec) >= Duration::from_secs(1)
             && delivered >= self.target * 0.5
         {
             // Only raise the cap while the content actually uses it: an idle screen says
             // nothing about the path, and an inflated cap overshoots the next burst.
             // Paths change; forget a capacity estimate that hasn't been confirmed lately.
-            if self.ceiling_at.elapsed() >= Duration::from_secs(15) {
+            if since(self.ceiling_at) >= Duration::from_secs(15) {
                 self.ceiling = f64::MAX;
             }
             // Recover quickly to just under the known capacity, then probe past it gently
             // so a busy link isn't driven into the queue every couple of seconds.
             if self.target < self.ceiling * 0.9
-                && self.last_inc.elapsed() >= Duration::from_millis(200)
+                && since(self.last_inc) >= Duration::from_millis(200)
             {
                 self.target = (self.target * 1.06 + 100.0)
                     .min(self.ceiling * 0.9)
                     .min(self.max);
                 self.last_inc = now;
             } else if self.target >= self.ceiling * 0.9
-                && self.last_inc.elapsed() >= Duration::from_millis(1000)
+                && since(self.last_inc) >= Duration::from_millis(1000)
             {
                 self.target = (self.target * 1.02).min(self.max);
                 self.last_inc = now;
@@ -2256,6 +2286,15 @@ const REFINE_QUIET: Duration = Duration::from_secs(5);
 /// burst after a single stop, even on a thin link.
 const REFINE_SHARE: f64 = 0.10;
 const REFINE_WINDOW_S: f64 = 10.0;
+/// The default of --min-kbps.
+pub const FLOOR_KBPS: u32 = 1500;
+/// The target only falls below this (kbit/s) once pictures sent over [`A_WHILE`] were late, as those of
+/// a moving picture are on a slow link or a slow device. A page that someone turns is sent at once,
+/// however long it takes. It is back here when none was late for twice as long, unless what moves uses
+/// it. Sharpening has its share of this at least: a still page would otherwise wait longer for its last
+/// steps, with the link free.
+const SLOW_KBPS: u32 = 2000;
+const A_WHILE: Duration = Duration::from_secs(1);
 /// The longest a pass waits for the last one to arrive.
 const REFINE_DRAIN_MS: u128 = 1000;
 impl Burst {
@@ -2553,6 +2592,7 @@ impl Refinement {
         out.band = Some(band);
         out.mb_dirty = Some(Arc::new(m));
         out.paintover = true;
+        out.sharpens = true;
         out.paintover_final = self.burst.left == 1;
         out.refine_qp = self.burst.qp(busy);
         let first = out.refine_qp > Some(self.burst.finest);
@@ -2942,6 +2982,7 @@ fn capture_loop(
             &Frame {
                 buf,
                 paintover: false,
+                sharpens: false,
                 paintover_final: false,
                 refine_tail: false,
                 refine_rough: false,
@@ -3519,6 +3560,7 @@ fn encode_loop(
         let Frame {
             buf,
             paintover,
+            sharpens,
             paintover_final,
             refine_qp,
             refine_tail,
@@ -3614,6 +3656,7 @@ fn encode_loop(
         let sent = Sent {
             bytes: total,
             pass: refine_rough,
+            sharpens,
             legible: !legible.contains(&false),
         };
         deliver(&hub, sh.id, frame_id, all_key, sent, &msgs);
@@ -3646,8 +3689,9 @@ const HOPELESS: usize = 600;
 #[derive(Clone, Copy)]
 struct Sent {
     bytes: usize,
-    /// A pass that leaves the bitrate target alone.
+    /// As in [`Inflight`].
     pass: bool,
+    sharpens: bool,
     /// The picture can be read with it, but for a small part.
     legible: bool,
 }
@@ -3699,6 +3743,7 @@ fn deliver(hub: &Hub, cohort: u64, frame_id: u32, all_key: bool, frame: Sent, ms
                 bytes: frame.bytes,
                 held: false,
                 pass: frame.pass,
+                sharpens: frame.sharpens,
             });
         }
         c.legible.store(frame.legible, Ordering::Relaxed);

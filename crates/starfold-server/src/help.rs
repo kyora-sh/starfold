@@ -87,7 +87,7 @@ Video:
                                 (default false)
 CRF_ENTRY
   --max-kbps, --min-kbps        adaptive bitrate ceiling and floor
-                                (default 30000, 2000); --video-bitrate is
+                                (default 30000, 1500); --video-bitrate is
                                 the same as --max-kbps
 ENCODER_ENTRY
   --encoder-probe               probe the hardware encoders at startup

@@ -2271,6 +2271,7 @@ mod tests {
                 bytes: 1,
                 held: false,
                 pass: false,
+                sharpens: false,
             });
         }
         let ack = r#"{"t":"ack","epoch":3,"frame":1}"#;
@@ -2398,6 +2399,7 @@ mod tests {
             bytes: 1,
             held: false,
             pass: false,
+            sharpens: false,
         });
         handle_text(&s, &old, r#"{"t":"ack","epoch":0,"frame":1}"#, &mut rtts);
         assert_eq!(old.inflight.lock().len(), 1);
@@ -2409,6 +2411,7 @@ mod tests {
             bytes: 1,
             held: false,
             pass: false,
+            sharpens: false,
         });
         handle_text(&s, &new, "a,1", &mut rtts);
         assert_eq!(new.inflight.lock().len(), 1);
@@ -2945,6 +2948,7 @@ mod tests {
                 bytes: 10,
                 held: false,
                 pass: false,
+                sharpens: false,
             });
         }
 

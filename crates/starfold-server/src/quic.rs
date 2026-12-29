@@ -2096,6 +2096,7 @@ mod tests {
             bytes: 100,
             held: false,
             pass: false,
+            sharpens: false,
         });
         let q = Quic::bind("127.0.0.1:0".parse().unwrap()).unwrap();
         let serving = tokio::spawn(serve(q.clone(), hub.clone()));
