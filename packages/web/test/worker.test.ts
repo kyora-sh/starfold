@@ -14,6 +14,8 @@ const FLAGGED = new URL('./worker-flagged.ts', import.meta.url).href;
 const NO_TIMERS = new URL('./worker-no-timers.ts', import.meta.url).href;
 const SLOW_DECODER = new URL('./worker-slow-decoder.ts', import.meta.url).href;
 const LATE_DECODER = new URL('./worker-late-decoder.ts', import.meta.url).href;
+const FAILING_DECODER = new URL('./worker-failing-decoder.ts', import.meta.url)
+	.href;
 const QUIC = new URL('./worker-quic.ts', import.meta.url).href;
 
 let cleanup: (() => void)[] = [];
@@ -487,6 +489,25 @@ describe('the production worker', () => {
 			{ t: 'ack', epoch: 2, frame: 9 },
 		]);
 	});
+
+	for (const [fails, name] of [
+		['throws', 'avc1.640028'],
+		['reports an error', 'avc1.640029'],
+	])
+		test(`gives up on a codec whose decoder ${fails} three times`, async () => {
+			const { json, codec, key } = await agreed(1, FAILING_DECODER);
+			codec(1, name);
+			await until(() => json().some((m) => m.t === 'codec-ready'), 5000);
+			for (const frame of [9, 10, 11, 12, 13]) key(1, frame);
+			await sleep(300);
+			expect(json().filter((m) => m.t === 'codec-error')).toEqual([
+				{ t: 'codec-error', epoch: 1, reason: 'decode-error' },
+			]);
+			expect(json().filter((m) => m.t === 'ack')).toEqual([
+				{ t: 'ack', epoch: 1, frame: 9 },
+				{ t: 'ack', epoch: 1, frame: 10 },
+			]);
+		});
 
 	test('the hello does not wait for the display rate, which follows once', async () => {
 		const { s, page, seen, worker } = start(
