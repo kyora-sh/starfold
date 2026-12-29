@@ -48,6 +48,7 @@ mod video;
 mod wait;
 #[cfg(windows)]
 mod win;
+mod window;
 #[cfg(any(windows, test))]
 mod winlib;
 #[cfg(target_os = "linux")]

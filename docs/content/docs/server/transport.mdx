@@ -135,9 +135,13 @@ Streams complete in any order, and the server opens them in the order it sends, 
 takes a stripe's video in the order of its stream ids. When a stripe's keyframe is sent, the
 server resets that stripe's earlier
 streams that the viewer has not yet acknowledged, and those of an older epoch: the keyframe
-replaces them. The server paces these connections with BBR, which on a lossy link keeps the
-frame rate and lowers frame latency compared with a loss-based controller, and makes no
-difference on a link without loss (`bench/netem.sh`).
+replaces them. The server paces these connections with BBR, which on a lossy link keeps the frame
+rate and lowers frame latency compared with a loss-based controller, and makes no difference on a
+link without loss (`bench/netem.sh`). When packets seem to get lost behind a full queue of its
+own, the server keeps less on its way for some seconds, which reduces such losses. This is a
+heuristic: it can miss them, for example beside somebody else's download, and where the round trip
+varies it can take other losses for them. Of the video waiting to be sent, older pictures go
+before newer ones, and keyframes before both.
 
 ### Input in datagrams
 

@@ -1776,6 +1776,7 @@ dependencies = [
  "pkg-config",
  "png",
  "quinn",
+ "quinn-proto",
  "rcgen",
  "ring",
  "rustls",

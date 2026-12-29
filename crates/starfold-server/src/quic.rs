@@ -64,7 +64,8 @@
 //!
 //! The server paces these connections with BBR rather than quinn's default, loss-based
 //! controller: on a lossy link a loss-based window shrinks at every lost packet and holds
-//! the frame rate down, where BBR follows the measured bandwidth and round-trip time.
+//! the frame rate down, where BBR follows the measured bandwidth and round-trip time. Its
+//! window has a bound, see `window.rs`.
 //!
 //! A connection can die without a word: a firewall forgets it, a network changes. When what
 //! the server sent on it stays unanswered for 2 s and three round trips while the viewer's
@@ -137,8 +138,8 @@ pub struct Quic {
     cert: Mutex<Cert>,
 }
 
-struct Cert {
-    sha256: String,
+pub(crate) struct Cert {
+    pub(crate) sha256: String,
     made: SystemTime,
 }
 
@@ -157,7 +158,7 @@ fn civil(days: i64) -> (i32, u8, u8) {
 }
 
 /// A new self-signed certificate made at `now`, as the server config that presents it.
-fn make(now: SystemTime) -> io::Result<(quinn::ServerConfig, Cert)> {
+pub(crate) fn make(now: SystemTime) -> io::Result<(quinn::ServerConfig, Cert)> {
     let day = now
         .duration_since(UNIX_EPOCH)
         .map_err(io::Error::other)?
@@ -199,7 +200,7 @@ fn make(now: SystemTime) -> io::Result<(quinn::ServerConfig, Cert)> {
         .datagram_receive_buffer_size(Some(DATAGRAM_ROOM))
         .keep_alive_interval(Some(Duration::from_secs(5)))
         .initial_rtt(FIRST_RTT)
-        .congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
+        .congestion_controller_factory(Arc::new(crate::window::Windows));
     config.transport_config(Arc::new(transport));
     Ok((config, Cert { sha256, made: now }))
 }
@@ -791,12 +792,16 @@ async fn pump(
 
 /// Opens a stream for each video message in the order they were sent, so the viewer's
 /// stream ids keep that order, and skips those reset while they waited for the viewer's
-/// stream credit.
+/// stream credit. Of the data waiting on open streams, that of the oldest goes first: with one
+/// priority they would share the link, and a picture would come as late as the newer one beside
+/// it. A keyframe goes before them all.
 async fn open_in_order(
     conn: quinn::Connection,
     mut opening: mpsc::UnboundedReceiver<([Bytes; 3], Option<Bytes>, oneshot::Receiver<()>)>,
 ) {
+    let mut priority = 0;
     while let Some((m, copy, gone)) = opening.recv().await {
+        let key = m[1].first() == Some(&VIDEO_V2) && m[1].get(1).is_some_and(|f| f & 1 != 0);
         let mut gone = Some(gone);
         let s = tokio::select! {
             biased;
@@ -806,8 +811,15 @@ async fn open_in_order(
         let Ok(s) = s else {
             return;
         };
+        let _ = s.set_priority(if key { 0 } else { next(&mut priority) });
         tokio::spawn(send(conn.clone(), s, m, copy, gone));
     }
+}
+
+/// One below the last priority, and from the top again after the lowest.
+fn next(priority: &mut i32) -> i32 {
+    *priority = priority.checked_sub(1).unwrap_or(-1);
+    *priority
 }
 
 /// Completes when `gone` fires; never if its sender is dropped without firing.
@@ -982,6 +994,21 @@ pub mod receiver {
         alpn: &[u8],
         streams: u32,
     ) -> io::Result<(quinn::Endpoint, quinn::Connection)> {
+        let config = config(cert, alpn, streams)?;
+        let mut endpoint = quinn::Endpoint::client(match at {
+            SocketAddr::V4(_) => v4(0),
+            SocketAddr::V6(_) => v6(0),
+        })?;
+        endpoint.set_default_client_config(config);
+        let conn = endpoint
+            .connect(at, "localhost")
+            .map_err(io::Error::other)?
+            .await
+            .map_err(io::Error::other)?;
+        Ok((endpoint, conn))
+    }
+
+    pub fn config(cert: &str, alpn: &[u8], streams: u32) -> io::Result<quinn::ClientConfig> {
         // keep ring as the provider despite its lack of post-quantum support
         #[allow(deprecated)]
         let provider = Arc::new(rustls::crypto::ring::default_provider());
@@ -1000,17 +1027,7 @@ pub mod receiver {
             .max_concurrent_uni_streams(VarInt::from_u32(streams))
             .stream_receive_window(VarInt::from_u32(1 << 20));
         config.transport_config(Arc::new(transport));
-        let mut endpoint = quinn::Endpoint::client(match at {
-            SocketAddr::V4(_) => v4(0),
-            SocketAddr::V6(_) => v6(0),
-        })?;
-        endpoint.set_default_client_config(config);
-        let conn = endpoint
-            .connect(at, "localhost")
-            .map_err(io::Error::other)?
-            .await
-            .map_err(io::Error::other)?;
-        Ok((endpoint, conn))
+        Ok(config)
     }
 
     /// `connect_at` for `port` on 127.0.0.1.
@@ -1366,7 +1383,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn media_connections_use_bbr() {
+    async fn media_connections_use_bbr_with_a_bound() {
         let q = Quic::bind("127.0.0.1:0".parse().unwrap()).unwrap();
         let accepting = {
             let q = q.clone();
@@ -1380,7 +1397,7 @@ mod tests {
         assert!(conn
             .congestion_state()
             .into_any()
-            .downcast::<quinn::congestion::Bbr>()
+            .downcast::<crate::window::Window>()
             .is_ok());
     }
 
@@ -1923,6 +1940,43 @@ mod tests {
         );
         assert_eq!(got[1].as_ref().unwrap(), &video(1, 2, 0, 8 << 20));
         serving.abort();
+    }
+
+    #[tokio::test]
+    async fn a_large_picture_is_through_before_a_smaller_one_sent_after_it() {
+        let (c, mut r, serving) = attached(100).await;
+        for n in 0..5 {
+            let large = video(0, 2 * n, 0, 1_000_000);
+            let small = video(1, 2 * n + 1, 0, 500_000);
+            c.send_media(large.clone());
+            c.send_media(small.clone());
+            let first = r.next().await.unwrap();
+            assert_eq!(first.len(), large.len(), "the newer picture came first");
+            assert_eq!(r.next().await.unwrap(), small);
+        }
+        serving.abort();
+    }
+
+    #[tokio::test]
+    async fn a_keyframe_passes_the_pictures_of_other_stripes() {
+        let (c, mut r, serving) = attached(100).await;
+        for n in 0..5 {
+            let large = video(0, 2 * n, 0, 8 << 20);
+            let key = video(1, 2 * n + 1, 1, 100_000);
+            c.send_media(large.clone());
+            c.send_media(key.clone());
+            assert_eq!(r.next().await.unwrap().len(), key.len());
+            assert_eq!(r.next().await.unwrap().len(), large.len());
+        }
+        serving.abort();
+    }
+
+    #[test]
+    fn priorities_go_down_and_start_again_after_the_lowest() {
+        let mut p = 0;
+        assert_eq!((next(&mut p), next(&mut p)), (-1, -2));
+        p = i32::MIN + 1;
+        assert_eq!((next(&mut p), next(&mut p)), (i32::MIN, -1));
     }
 
     #[tokio::test]
