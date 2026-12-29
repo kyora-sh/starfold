@@ -92,7 +92,14 @@ class Dav1dDecoder implements StripeDecoder {
 		const buf = x.sf_alloc(data.length);
 		if (!buf) return this.fail('out of memory');
 		new Uint8Array(x.memory.buffer, buf, data.length).set(data);
-		const pic = x.sf_decode(this.ctx, buf, data.length, this.err);
+		let pic = 0;
+		try {
+			pic = x.sf_decode(this.ctx, buf, data.length, this.err);
+		} catch (e) {
+			// it stopped halfway: nothing may touch this context again, not even to close it
+			this.ctx = 0;
+			throw e;
+		}
 		const code = new Int32Array(x.memory.buffer, this.err, 1)[0];
 		if (pic) this.sink.output(new YuvPicture(x, this.r, pic, timestamp));
 		else if (code) this.fail(`decode error ${code}`);
@@ -109,16 +116,11 @@ class Dav1dDecoder implements StripeDecoder {
 }
 
 async function load(wasmUrl: string): Promise<Dav1d> {
-	let memory: WebAssembly.Memory | null = null;
+	// wasi-libc's thread waits import it; with one thread nothing could end a wait
 	const imports = {
 		wasi_snapshot_preview1: {
-			clock_time_get: (_id: number, _precision: bigint, out: number) => {
-				new DataView(memory!.buffer).setBigUint64(
-					out,
-					BigInt(Math.round(performance.now() * 1e6)),
-					true
-				);
-				return 0;
+			poll_oneoff: () => {
+				throw new Error('dav1d: waited on a thread');
 			},
 		},
 	};
@@ -127,7 +129,6 @@ async function load(wasmUrl: string): Promise<Dav1d> {
 		imports
 	);
 	const x = instance.exports as unknown as Exports;
-	memory = x.memory;
 	x['_initialize']();
 	const err = x.sf_alloc(4);
 	const probe = x.sf_open();
