@@ -1548,6 +1548,33 @@ fn driven(links: &[(f64, f64, f64)], pages: bool, floor: f64) -> Vec<(f64, f64, 
     seen
 }
 
+/// Encoders take a target of 0 for no cap.
+#[test]
+fn a_floor_of_nothing_still_leaves_a_target() {
+    let mut a = Answers::new();
+    a.rc = RateCtl::new(30_000.0, 0.0);
+    a.late(30_000);
+    assert_eq!(a.rc.target, 1.0);
+    assert_eq!(RateCtl::new(0.0, 0.0).target, 0.0, "no cap");
+}
+
+#[test]
+fn the_target_starts_within_its_bounds() {
+    for (max, min, start) in [
+        (30_000.0, 1500.0, 8000.0),
+        (30_000.0, 10_000.0, 10_000.0),
+        (1000.0, 1500.0, 1000.0),
+        (9000.0, 10_000.0, 9000.0),
+    ] {
+        assert_eq!(RateCtl::new(max, min).target, start, "{max} {min}");
+    }
+    let seen = driven(&[(0.0, 1000.0, 30.0)], false, 10_000.0);
+    assert!(
+        seen.iter().all(|s| s.1 == 10_000.0),
+        "late pictures raise it"
+    );
+}
+
 /// On a slow link a moving picture goes to the floor: more of it comes, and it waits less.
 #[test]
 fn a_moving_picture_on_a_slow_link_waits_less_at_the_floor() {
@@ -1753,7 +1780,7 @@ fn after_the_late_pictures_the_target_comes_back() {
     (0..10).for_each(|_| a.picture(20, 100));
     a.rc = RateCtl::new(30_000.0, 10_000.0);
     a.still(2500);
-    assert_eq!(a.rc.target, START_KBPS, "a higher floor");
+    assert_eq!(a.rc.target, 10_000.0, "a higher floor");
     let mut a = slow();
     for _ in 0..6 {
         a.still(480);
