@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 import { readFileSync } from 'node:fs';
-import type { Dav1dBundle, DecoderSink } from '../src/decoders';
+import type { Dav1dBundle, DecoderSink, Picture } from '../src/decoders';
 import '../src/dav1d/index';
 
 const wasm = readFileSync(new URL('../dav1d/dav1d.wasm', import.meta.url));
@@ -8,8 +8,10 @@ const ivf = readFileSync(
 	new URL('../../../bench/tests/fixtures/av1-640x360.ivf', import.meta.url)
 );
 
-/** The page's own loader on the committed file, `change` applied to what the wasm exports. */
-async function loaded(change: Record<string, Function> = {}) {
+type Exports = Record<string, (...a: number[]) => number>;
+
+/** The page's own loader on the committed file, with some of the first instance's exports changed. */
+async function loaded(change: (x: Exports) => Exports = () => ({})) {
 	const { fetch } = globalThis;
 	const { instantiateStreaming } = WebAssembly;
 	globalThis.fetch = (async () => new Response(wasm)) as never;
@@ -18,7 +20,9 @@ async function loaded(change: Record<string, Function> = {}) {
 		const { exports } = new WebAssembly.Instance(module, imports);
 		return {
 			module,
-			instance: { exports: { ...exports, ...change } } as never,
+			instance: {
+				exports: { ...exports, ...change(exports as Exports) },
+			} as never,
 		};
 	};
 	try {
@@ -98,20 +102,35 @@ describe('dav1d.wasm', () => {
 		expect(seen).toEqual([7]);
 	});
 
-	test('a context that threw is not touched again', async () => {
+	test('after a throw nothing calls into that instance, and the next decoder has a new one', async () => {
 		const calls: string[] = [];
-		const dav1d = await loaded({
-			sf_decode: () => {
-				calls.push('decode');
-				throw new Error('waited on a thread');
+		const seen: Picture[] = [];
+		const sink = { output: (pic) => seen.push(pic) } as DecoderSink;
+		let fails = false;
+		const dav1d = await loaded((x) => ({
+			sf_decode: (...a) => {
+				if (fails) throw new Error('waited on a thread');
+				return x.sf_decode(...a);
 			},
 			sf_close: () => calls.push('close'),
-		});
+			sf_release: () => calls.push('release'),
+		}));
 		calls.length = 0;
-		const decoder = dav1d.open({} as DecoderSink);
-		expect(() => decoder.decode(first, true, 7)).toThrow('waited on a thread');
-		expect(() => decoder.decode(first, true, 8)).toThrow('decoder closed');
-		decoder.close();
-		expect(calls).toEqual(['decode']);
+		const [decoder, other] = [dav1d.open(sink), dav1d.open(sink)];
+		decoder.decode(first, true, 7);
+		fails = true;
+		expect(() => decoder.decode(first, true, 8)).toThrow('waited on a thread');
+		for (const d of [decoder, other]) {
+			expect(() => d.decode(first, true, 9)).toThrow('decoder closed');
+			d.close();
+		}
+		seen[0].close();
+		expect(calls).toEqual([]);
+		const next = dav1d.open(sink);
+		next.decode(first, true, 10);
+		expect(seen.map((pic) => pic.timestamp)).toEqual([7, 10]);
+		seen[1].close();
+		next.close();
+		expect(calls).toEqual([]);
 	});
 });
