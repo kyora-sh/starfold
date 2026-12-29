@@ -1,3 +1,6 @@
+import re
+import sys
+
 import update as u
 
 
@@ -32,6 +35,21 @@ bump("NPM_VERSION", "npm", same_major("NPM_VERSION", npm["versions"]), "npm/cli"
 for name in ("twine", "auditwheel"):
     release = u.api(f"https://pypi.org/pypi/{name}/json")
     bump(name.upper() + "_VERSION", name, release["info"]["version"], f"pypa/{name}")
+
+# last: the archive is downloaded without the token
+gnu = "https://ftp.gnu.org/gnu/binutils/"
+old = u.versions["BINUTILS_VERSION"]
+new = max(re.findall(r'"binutils-([0-9]+\.[0-9]+(?:\.[0-9]+)?)\.tar\.xz"', u.get(gnu)), key=u.number)
+if u.number(new) > u.number(old):
+    u.drop_token()
+    archive = f"{gnu}binutils-{new}.tar.xz"
+    u.change("binutils", old, new, archive)
+    u.pin("BINUTILS_VERSION", new)
+    sha = u.download(archive, u.work / "binutils.tar.xz")
+    mirror = f"https://sourceware.org/pub/binutils/releases/binutils-{new}.tar.xz"
+    if u.download(mirror, u.work / "binutils-mirror.tar.xz") != sha:
+        sys.exit("binutils: the two sources differ")
+    u.pin("BINUTILS_SHA256", sha)
 
 if u.body:
     u.finish("pinned tools")
