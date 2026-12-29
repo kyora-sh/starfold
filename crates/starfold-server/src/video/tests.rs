@@ -4081,6 +4081,301 @@ fn a_quiet_spell_ends_the_backoff() {
     assert_eq!(gap(REFINE_QUIET * 4), 150);
 }
 
+const NEVER: u64 = 9999;
+
+/// Costly pages that stand for `stand` ms, each sharp `took` ms after its burst starts, if it
+/// stands that long: how long each one waits for its burst.
+fn page_waits(stand: &[u64], took: u64, in_time: Option<u32>) -> Vec<u64> {
+    let mut turned = Instant::now();
+    let mut b = Burst {
+        in_time,
+        ..Burst::new(3, GAP, turned)
+    };
+    let mut spent = 0;
+    let mut out = Vec::new();
+    for &stand in stand {
+        b.moved(turned);
+        let mut wait = None;
+        for ms in (0..stand).step_by(10) {
+            let now = turned + Duration::from_millis(ms);
+            b.account(now, 0, spent);
+            if wait.is_none() && b.due(now) {
+                wait = Some(ms);
+                for _ in 0..3 {
+                    b.pass(now);
+                }
+                spent += 500_000;
+            }
+            if wait.is_some_and(|w| ms >= w + took) {
+                b.done.get_or_insert(now);
+            }
+        }
+        out.push(wait.unwrap_or(NEVER));
+        turned += Duration::from_millis(stand);
+    }
+    out
+}
+
+/// A reader turns a page every three seconds, and each is sharp before the next even after the
+/// longest wait: waiting would save nothing.
+#[test]
+fn av1_pages_that_get_sharp_in_time_are_not_kept_waiting() {
+    let backs_off = [150, 150, 300, 600, 1200, 2400, 2400, 2400];
+    let av1 = |stand, took| page_waits(&[stand; 8], took, Some(0));
+    assert_eq!(av1(3000, 300), [150, 150, 300, 150, 150, 150, 150, 150]);
+    assert_eq!(page_waits(&[3000; 8], 300, None), backs_off, "x264");
+    assert_eq!(av1(3000, 700), backs_off, "the longest wait leaves no time");
+    assert_eq!(av1(2500, 300), backs_off);
+    let short = av1(1500, 300);
+    assert_eq!(short, [150, 150, 300, 600, 1200, NEVER, NEVER, NEVER]);
+    let painted_in_two = page_waits(&[20, 2980].repeat(6), 300, Some(0));
+    let pages: Vec<u64> = painted_in_two.into_iter().skip(1).step_by(2).collect();
+    assert_eq!(pages, [150, 150, 300, 150, 150, 150]);
+}
+
+/// The first page that comes too soon ends the pace. The waits go on from where they were, worn
+/// off by the time since: sharpening at a steady pace neither lengthens them nor holds them up.
+#[test]
+fn a_steady_pace_leaves_the_waits_after_it_alone() {
+    let uneven = [3000, 3000, 3000, 3000, 3000, 1000, 3000, 3000, 3000, 3000];
+    assert_eq!(
+        page_waits(&uneven, 300, Some(0)),
+        [150, 150, 300, 150, 150, 150, 300, 300, 600, 150]
+    );
+    let slow = [1500, 1500, 1500, 1500, 1500, 1500, 3000, 3000, 3000];
+    let then = [&slow[..], &[4800, 1500, 2300, 3000]].concat();
+    let waits = page_waits(&then, 300, Some(0));
+    assert_eq!(waits[9..], [150, 150, 1200, 2400]);
+    let without = page_waits(&then, 300, None);
+    assert_eq!(without[9..], [2400, NEVER, 1200, 2400]);
+    assert_eq!(waits[..9], without[..9]);
+}
+
+/// A burst costs what the one before it did, also if that was at a steady pace.
+#[test]
+fn a_cheap_steady_burst_ends_what_costly_ones_before_it_cost() {
+    let start = Instant::now();
+    let level = |last: u64| {
+        let mut b = Burst::new(1, GAP, start);
+        let bursts = [(0, 500_000), (STEADY, 500_000), (STEADY, last), (0, 0)];
+        for (s, (in_time, cost)) in (1..).zip(bursts) {
+            b.in_time = Some(in_time);
+            b.restart();
+            b.pass(start + Duration::from_secs(s));
+            b.spent += cost;
+        }
+        b.backoff
+    };
+    assert_eq!((level(0), level(500_000)), (0, 1));
+}
+
+/// Only a picture that was sharpened counts, with all the time it took: a keyframe that starts
+/// the burst over doesn't make that shorter.
+#[test]
+fn a_page_counts_with_all_its_sharpening() {
+    let start = Instant::now();
+    let at = |ms| start + Duration::from_millis(ms);
+    let counts = |bursts: &[(u64, u64)], stood: u64| {
+        let mut b = Burst {
+            in_time: Some(0),
+            ..Burst::new(3, GAP, start)
+        };
+        b.moved(start);
+        for &(from, to) in bursts {
+            b.restart();
+            b.pass(at(from));
+            b.done = Some(at(to));
+        }
+        b.moved(at(stood));
+        b.in_time == Some(1)
+    };
+    assert!(counts(&[(150, 950)], 3300));
+    assert!(!counts(&[(150, 950)], 3200));
+    assert!(!counts(&[(150, 950), (2000, 2100)], 3300));
+    assert!(counts(&[(150, 950), (2000, 2100)], 4400));
+    let mut idle = Burst {
+        in_time: Some(0),
+        ..Burst::new(3, GAP, start)
+    };
+    idle.done = Some(start);
+    idle.moved(at(60_000));
+    assert_eq!(idle.in_time, Some(0), "nothing was sharpened");
+}
+
+/// A page whose last pass is still with the encoder isn't done.
+#[test]
+fn a_page_is_done_once_its_last_pass_is_coded() {
+    let left = Arc::new(AtomicUsize::new(3));
+    let (_hub, mut eng, c, mut rx, mut t) = refining(config(), &left);
+    while eng.cohorts[0].refine.burst.left > 0 {
+        still(&mut eng, &mut t);
+        acked(&c, &mut rx);
+    }
+    let Cohort { shared, refine, .. } = &mut eng.cohorts[0];
+    for (busy, done) in [(1, None), (0, Some(t))] {
+        shared.busy.store(busy, Ordering::Release);
+        refine.update(shared, 30_000, t, false, false);
+        assert_eq!(refine.burst.done, done);
+    }
+}
+
+#[test]
+fn the_next_viewer_starts_without_a_steady_pace() {
+    let mut r = Refinement::new(&config(), true, (0, REFINE_FINEST), W, H);
+    for n in [Some(STEADY), None] {
+        r.burst.in_time = n;
+        r.reset();
+        assert_eq!(r.burst.in_time, n.map(|_| 0));
+    }
+}
+
+/// Eight costly pages, one every three seconds, and eight more after a reset. The viewer's keys
+/// change the picture `keys` ms after each page is due, the first one turning it; with none the
+/// program turns it. How long each change waits for its first pass, and all the encoder is asked
+/// for and when.
+#[cfg(any(feature = "libaom", feature = "x264"))]
+fn turned(
+    (codec, backend): (Codec, Backend),
+    keys: impl Fn(u64) -> Vec<u64>,
+    prepare: impl Fn(&mut Burst),
+) -> (Vec<u64>, Vec<(u64, Option<Refine>)>) {
+    let hub = Hub::new();
+    let left = Arc::new(AtomicUsize::new(0));
+    let seen = Refines::default();
+    let encoder = Candidate {
+        codec,
+        backend,
+        hardware: false,
+    };
+    let opts = Opts {
+        h264_refinable: Some(left.clone()),
+        refines: Some(seen.clone()),
+        ..Default::default()
+    };
+    let mut eng = engine(&hub, &[encoder], opts);
+    let (c, mut rx) = client(&hub);
+    join_v2(&hub, &c, &[codec]);
+    push(&mut eng);
+    ready(&c, &drain(&mut rx));
+    push(&mut eng);
+    acked(&c, &mut rx);
+    prepare(&mut eng.cohorts[0].refine.burst);
+    seen.lock().unwrap().clear();
+    let key = InputEvent::Key {
+        keysym: 0xff56,
+        down: true,
+    };
+    let start = Instant::now();
+    let (mut waits, mut asked) = (Vec::new(), Vec::new());
+    for page in 0..16 {
+        let due = 60_000 * (1 + page / 8) + 3000 * page;
+        if page % 8 == 0 {
+            let cohort = &mut eng.cohorts[0];
+            cohort.refine.reset();
+            cohort.refine.baseline(&cohort.shared);
+        }
+        let keys = keys(page);
+        let mut changed = None;
+        for ms in (0..3000).step_by(50) {
+            let at = start + Duration::from_millis(due + ms);
+            let pressed = keys.contains(&ms);
+            if pressed {
+                hub.note_input_at(&key, at);
+            }
+            let change = pressed || ms == 0;
+            if change {
+                left.store(3, Ordering::Relaxed);
+                changed = Some(ms);
+                waits.push(NEVER);
+            }
+            let band = change.then_some(Band { y0: 0, y1: H });
+            capture(&mut eng, W, H, band, at);
+            acked(&c, &mut rx);
+            asked.extend(seen.lock().unwrap().drain(..).map(|(r, _)| (due + ms, r)));
+            let cohort = &eng.cohorts[0];
+            if cohort.refine.passed != at {
+                continue;
+            }
+            if let Some(changed) = changed.take() {
+                *waits.last_mut().unwrap() = ms - changed;
+                let sent = &cohort.shared.paintover_bytes;
+                sent.fetch_add(40_000, Ordering::Release);
+            }
+        }
+    }
+    (waits, asked)
+}
+
+#[cfg(feature = "libaom")]
+const AOM: (Codec, Backend) = (Codec::Av1, Backend::Libaom);
+
+#[cfg(feature = "libaom")]
+#[test]
+fn av1_pages_turned_at_a_steady_pace_are_sharpened_at_once() {
+    for keys in [vec![], vec![0]] {
+        let (waits, _) = turned(AOM, |_| keys.clone(), |_| ());
+        assert_eq!(waits[..8], [150, 150, 300, 150, 150, 150, 150, 150]);
+        assert_eq!(waits[8..], waits[..8], "keys: {keys:?}");
+    }
+}
+
+/// Another key 0.3 to 1.1 s after the one that turned the page: no two pictures in a row stand
+/// long, and the encoder is asked for the same at the same times as without the rule.
+#[cfg(feature = "libaom")]
+#[test]
+fn av1_pages_that_change_again_are_sharpened_as_ever() {
+    let again = |page| vec![0, 300 + 50 * (page * 7 % 17)];
+    let without = |b: &mut Burst| b.in_time = None;
+    let ruled = turned(AOM, again, |_| ());
+    assert!(ruled.0.contains(&2400), "{:?}", ruled.0);
+    assert_eq!(ruled, turned(AOM, again, without));
+    let steady = |_| vec![0];
+    assert_ne!(turned(AOM, steady, |_| ()), turned(AOM, steady, without));
+}
+
+#[cfg(feature = "x264")]
+#[test]
+fn x264_keeps_its_waits() {
+    let x264 = (Codec::H264, Backend::X264);
+    let (waits, _) = turned(x264, |_| vec![], |b| assert_eq!(b.in_time, None));
+    assert_eq!(waits[..8], [150, 150, 300, 600, 1200, 2400, 2400, 2400]);
+    assert_eq!(waits[8..], waits[..8]);
+}
+
+/// A page is done when the encoder has nothing left that it may sharpen now: the finest passes
+/// wait for whoever turned it with a key. The next change starts over.
+#[test]
+fn a_page_is_done_before_the_finest_passes() {
+    let left = Arc::new(AtomicUsize::new(30));
+    let (hub, mut eng, c, mut rx, t) = refining(config(), &left);
+    eng.cohorts[0].refine.burst.first = 20;
+    let key = crate::input::InputEvent::Key {
+        keysym: 0xff56,
+        down: true,
+    };
+    let t = t + Duration::from_secs(60);
+    let at = |ms| t + Duration::from_millis(ms);
+    hub.note_input_at(&key, t);
+    capture(&mut eng, W, H, Some(Band { y0: 0, y1: H }), t);
+    acked(&c, &mut rx);
+    assert_eq!(eng.cohorts[0].refine.burst.done, None);
+    for ms in (20..1500).step_by(20) {
+        capture(&mut eng, W, H, None, at(ms));
+        acked(&c, &mut rx);
+    }
+    assert_eq!(left.load(Ordering::Relaxed), 3, "the finest are to come");
+    let done = eng.cohorts[0].refine.burst.done.expect("done for now");
+    assert!(done < at(1500));
+    for ms in (1500..4000).step_by(20) {
+        capture(&mut eng, W, H, None, at(ms));
+        acked(&c, &mut rx);
+    }
+    assert_eq!(left.load(Ordering::Relaxed), 0);
+    assert_eq!(eng.cohorts[0].refine.burst.done, Some(done));
+    capture(&mut eng, W, H, Some(Band { y0: 0, y1: H }), at(4000));
+    assert_eq!(eng.cohorts[0].refine.burst.done, None);
+}
+
 /// The picture keeps stopping for less than the gap: a burst every `REFINE_QUIET` or so
 /// goes through anyway, and once the stops end the picture converges within the longest
 /// gap, however much was spent.

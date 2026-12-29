@@ -1213,6 +1213,14 @@ impl Engine {
             log::info!("cohort {}: up to {fps} fps (--high-fps)", shared.id);
         }
         let qps = (first_qp(cand.backend), shared.finest);
+        let mut refine = Refinement::new(
+            &self.cfg,
+            qp_refinement(&self.cfg, cand.backend),
+            qps,
+            self.w,
+            self.h,
+        );
+        refine.burst.in_time = ends_waits(cand.backend).then_some(0);
         Ok(Cohort {
             shared,
             tx: Some(tx),
@@ -1221,13 +1229,7 @@ impl Engine {
             skipped: None,
             active: false,
             viewers: Vec::new(),
-            refine: Refinement::new(
-                &self.cfg,
-                qp_refinement(&self.cfg, cand.backend),
-                qps,
-                self.w,
-                self.h,
-            ),
+            refine,
             pace: Pace::new(fps),
             last_take: None,
         })
@@ -2185,15 +2187,24 @@ struct Refiner {
 /// moment, none while it keeps changing. New damage starts them over. With an encoder that
 /// refines by QP they go on until the picture is as sharp as it gets. A burst then waits longer
 /// after costly ones close together, and for its share of the bitrate, but isn't dropped, so
-/// the picture still converges once the stops end. Any other encoder takes plain passes after
-/// the fixed delay.
+/// the picture still converges once the stops end. libaom doesn't wait longer where pictures stand
+/// long enough to get sharp all the same. Any other encoder takes plain passes after the fixed
+/// delay.
 struct Burst {
     len: u32,
     delay: Duration,
     left: u32,
     last_motion: Instant,
     backoff: u32,
+    /// The last burst that counts towards backing off.
     last_burst: Option<Instant>,
+    /// When this picture's first burst began, and when nothing was left to sharpen for now.
+    began: Option<Instant>,
+    done: Option<Instant>,
+    /// How many pictures in a row were done, and stood long enough for it after the longest wait
+    /// too. Changes no further apart than the shortest wait are one. None: the encoder backs off
+    /// regardless.
+    in_time: Option<u32>,
     /// Paint-over bytes sent so far, and when the last burst started.
     spent: u64,
     spent_at_start: u64,
@@ -2251,6 +2262,12 @@ fn first_qp(backend: encoder::Backend) -> u8 {
     }
 }
 
+/// Whether pictures that get sharp in time end the longer waits. x264 makes a coarse page readable
+/// without them, and keeps its waits.
+fn ends_waits(backend: encoder::Backend) -> bool {
+    backend.name() == "libaom"
+}
+
 /// The most of the bitrate cap a pass may take. What is typed while one is on its way waits
 /// behind it.
 const REFINE_PASS_MS: usize = 200;
@@ -2279,6 +2296,8 @@ fn pass_bytes(target: u32, stripes: usize, run: bool) -> usize {
 /// A burst this cheap (a cursor, a typed glyph) doesn't count towards backing off.
 const REFINE_CHEAP_BYTES: u64 = 32 * 1024;
 const REFINE_MAX_BACKOFF: u32 = 4;
+/// This many pictures sharpened with time to spare make a steady pace.
+const STEADY: u32 = 3;
 /// Each step of backing off wears off after this long without a burst, so a stream that
 /// keeps stopping still gets one about this often.
 const REFINE_QUIET: Duration = Duration::from_secs(5);
@@ -2306,6 +2325,9 @@ impl Burst {
             last_motion: now,
             backoff: 0,
             last_burst: None,
+            began: None,
+            done: None,
+            in_time: None,
             spent: 0,
             spent_at_start: 0,
             tokens: f64::INFINITY,
@@ -2320,12 +2342,21 @@ impl Burst {
         }
     }
     fn moved(&mut self, now: Instant) {
+        let stood = now.saturating_duration_since(self.last_motion);
+        if stood > self.delay {
+            let longest = self.delay * (1 << REFINE_MAX_BACKOFF);
+            let took = self.began.zip(self.done).map(|(from, to)| to - from);
+            let spare = took.is_some_and(|t| stood > longest + t);
+            self.in_time = self.in_time.map(|n| if spare { n + 1 } else { 0 });
+        }
+        self.began = None;
         self.restart();
         self.last_motion = now;
     }
     /// All passes again, without the picture having moved.
     fn restart(&mut self) {
         self.left = self.len;
+        self.done = None;
         self.early = 0;
         self.tail = false;
     }
@@ -2348,9 +2379,14 @@ impl Burst {
         });
         self.backoff.saturating_sub(quiet)
     }
+    /// Whether bursts count towards backing off. Where every picture gets sharp anyway, a longer
+    /// wait saves no bytes.
+    fn backs_off(&self) -> bool {
+        self.by_qp && self.in_time < Some(STEADY)
+    }
     /// How long the picture must stay still before a burst.
     fn gap(&self, now: Instant) -> Duration {
-        match self.by_qp {
+        match self.backs_off() {
             true => self.delay * (1 << self.level(now)),
             false => self.delay,
         }
@@ -2397,9 +2433,12 @@ impl Burst {
             return;
         }
         if self.by_qp && self.left == self.len && !self.tail {
-            let costly = self.spent - self.spent_at_start >= REFINE_CHEAP_BYTES;
-            self.backoff = (self.level(now) + costly as u32).min(REFINE_MAX_BACKOFF);
-            self.last_burst = Some(now);
+            if self.backs_off() {
+                let costly = self.spent - self.spent_at_start >= REFINE_CHEAP_BYTES;
+                self.backoff = (self.level(now) + costly as u32).min(REFINE_MAX_BACKOFF);
+                self.last_burst = Some(now);
+            }
+            self.began.get_or_insert(now);
             self.spent_at_start = self.spent;
             self.left -= self.early;
         }
@@ -2471,6 +2510,7 @@ impl Refinement {
             by_qp: b.by_qp,
             finest: b.finest,
             first: b.first,
+            in_time: b.in_time.map(|_| 0),
             ..Burst::new(b.len, b.delay, Instant::now())
         };
         (self.settling, self.waiting) = (false, false);
@@ -2535,6 +2575,9 @@ impl Refinement {
             }
         }
         self.waiting &= self.burst.left == 0;
+        if self.burst.left == 0 && !self.settling {
+            self.burst.done.get_or_insert(now);
+        }
         if self.waiting && !busy {
             self.waiting = false;
             self.burst.more();
