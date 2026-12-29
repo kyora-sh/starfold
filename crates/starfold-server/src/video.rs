@@ -762,15 +762,8 @@ fn sample(
     n: usize,
 ) -> Result<StreamConfig, String> {
     let mut enc = open(ecfg)?;
-    let target = if cfg.max_kbps == 0 {
-        0
-    } else {
-        stripe_share(
-            START_KBPS.min(cfg.max_kbps as f64) as u32,
-            n,
-            enc.holds_cap(),
-        )
-    };
+    let start = RateCtl::new(cfg.max_kbps as f64, cfg.min_kbps as f64).target;
+    let target = stripe_share(start as u32, n, enc.holds_cap());
     enc.set_rate(keyframe_rate(cfg.crf, target, ecfg.fps))?;
     let (w, h) = (ecfg.width as usize, ecfg.height as usize);
     let (y, uv) = (
@@ -2038,11 +2031,16 @@ struct RateCtl {
 const START_KBPS: f64 = 8000.0;
 
 impl RateCtl {
+    /// With a cap the target is never under 1: encoders take 0 for no cap.
     fn new(max: f64, min: f64) -> Self {
-        let min = if max > 0.0 { min.min(max) } else { min };
+        let min = if max > 0.0 {
+            min.max(1.0).min(max)
+        } else {
+            min
+        };
         let past = Instant::now() - Duration::from_secs(10);
         RateCtl {
-            target: START_KBPS.min(max),
+            target: START_KBPS.max(min).min(max),
             max,
             min,
             last_eval: past,
