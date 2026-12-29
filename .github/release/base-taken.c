@@ -1,5 +1,5 @@
-// Preloaded into Wine by wine-moved.sh: takes the address a 64-bit exe asks for, so that Wine has
-// to move it.
+// Preloaded into Wine by wine-moved.sh: takes 0x140000000, the address a 64-bit exe asks
+// for unless its linker is told another, so that Wine has to move it.
 #define _GNU_SOURCE
 #include <stdio.h>
 #include <stdlib.h>
