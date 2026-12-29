@@ -38,6 +38,7 @@ jobs:
           aptq() { local limit=$1; shift; sudo timeout -k 10 "$limit" env DEBIAN_FRONTEND=noninteractive apt-get -q -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 "$@"; }
           deps() { aptq 180 update && aptq 720 install -y mingw-w64 nasm cmake ninja-build perl pkg-config libclang-dev esbuild zip unzip jq; }
           deps || { echo "::warning::package install failed or stalled; repairing and retrying once"; sudo timeout -k 10 180 env DEBIAN_FRONTEND=noninteractive dpkg --configure -a || true; deps; }
+      - uses: ./.github/actions/mingw-ld
       - uses: actions/cache/restore@v6
         with:
           path: .vcpkg-cache

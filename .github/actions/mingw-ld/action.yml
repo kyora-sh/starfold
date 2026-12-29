@@ -1,0 +1,7 @@
+name: GNU ld for MinGW
+description: Puts the pinned GNU ld in place of the package's for x86_64-w64-mingw32-gcc; run it after installing mingw-w64
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: .github/release/mingw-ld.sh

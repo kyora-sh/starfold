@@ -213,6 +213,8 @@ case $1 in
 */npm) echo '{"versions":{"11.99.0":{},"12.0.0":{},"11.99.1-rc":{}}}' ;;
 */twine/json) echo '{"info":{"version":"98.4.0"}}' ;;
 */auditwheel/json) echo '{"info":{"version":"98.5.0"}}' ;;
+*/gnu/binutils/) echo '<a href="binutils-2.9.1.tar.xz">a</a> <a href="binutils-98.6.tar.xz">b</a> <a href="binutils-98.6.tar.xz.sig">c</a>' ;;
+*/binutils-98.6.tar.xz) echo "$1" >"$out" ;;
 *) exit 22 ;;
 esac
 CURL
@@ -865,8 +867,11 @@ if grep -Eq '^[-+]RUST_TOOLCHAIN=' "$diff"; then fail "tools changed the Rust pi
 sed -i.bak 's/^RUST_TOOLCHAIN=.*/RUST_TOOLCHAIN=98.0.0/' "$pins"
 bad_diff tools "unexpected content in $pins"
 git restore "$pins"
+sed -i.bak "s/^BINUTILS_SHA256=.*/$(grep '^BINUTILS_SHA256=' "$root/seed/$pins")/" "$pins"
+bad_diff tools "inconsistent binutils pins"
+git restore "$pins"
 for pin in UV_VERSION=98.1.0 BUN_VERSION=98.2.0 NODE_VERSION=24.99.0 \
-	CARGO_ABOUT=98.3.0 NPM_VERSION=11.99.0 TWINE_VERSION=98.4.0 AUDITWHEEL_VERSION=98.5.0; do
+	CARGO_ABOUT=98.3.0 NPM_VERSION=11.99.0 TWINE_VERSION=98.4.0 AUDITWHEEL_VERSION=98.5.0 BINUTILS_VERSION=98.6; do
 	has "+$pin" "$diff"
 done
 open_pr tools

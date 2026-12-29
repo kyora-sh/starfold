@@ -128,8 +128,17 @@ def validate():
 
     if source in ("tools", "rust"):
         keys = [key for key in tools if (key == "RUST_TOOLCHAIN") == (source == "rust")]
-        values = assignments(pins, dict.fromkeys(keys, semver))
+        rules = dict.fromkeys(keys, semver)
+        if source == "tools":
+            rules |= {"BINUTILS_VERSION": r"[0-9]+\.[0-9]+(?:\.[0-9]+)?", "BINUTILS_SHA256": sha256}
+        values = assignments(pins, rules)
         changed = []
+        if source == "tools":
+            (old, new), (before, sha) = values.pop("BINUTILS_VERSION"), values.pop("BINUTILS_SHA256")
+            require((old != new) == (before != sha), "inconsistent binutils pins")
+            if old != new:
+                change("binutils", old, new, f"https://ftp.gnu.org/gnu/binutils/binutils-{new}.tar.xz")
+                changed.append(f"BINUTILS_VERSION={new}")
         for key, (old, new) in values.items():
             if old == new:
                 continue
