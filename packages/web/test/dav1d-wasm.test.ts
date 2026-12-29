@@ -133,4 +133,34 @@ describe('dav1d.wasm', () => {
 		next.close();
 		expect(calls).toEqual([]);
 	});
+
+	for (const name of ['sf_open', 'sf_close', 'sf_release'])
+		test(`a throw from ${name} ends that instance too`, async () => {
+			const seen: number[] = [];
+			const sink = {
+				output: (pic) => {
+					seen.push(pic.timestamp);
+					pic.close();
+				},
+			} as DecoderSink;
+			let fails = false;
+			const dav1d = await loaded((x) => ({
+				[name]: (...a) => {
+					if (fails) throw new Error('waited on a thread');
+					return x[name](...a);
+				},
+			}));
+			const decoder = dav1d.open(sink);
+			fails = true;
+			if (name === 'sf_open')
+				expect(() => dav1d.open(sink)).toThrow('waited on a thread');
+			if (name === 'sf_release') decoder.decode(first, true, 7);
+			decoder.close();
+			seen.length = 0;
+			const next = dav1d.open(sink);
+			next.decode(first, true, 8);
+			next.decode(first, true, 9);
+			next.close();
+			expect(seen).toEqual([8, 9]);
+		});
 });

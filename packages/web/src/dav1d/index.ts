@@ -77,8 +77,12 @@ class YuvPicture implements Picture {
 		);
 	}
 	close() {
-		if (this.pic && !this.wasm.threw) this.wasm.x.sf_release(this.pic);
+		const { pic, wasm } = this;
 		this.pic = 0;
+		if (pic && !wasm.threw)
+			try {
+				wasm.x.sf_release(pic);
+			} catch {}
 	}
 }
 
@@ -100,13 +104,7 @@ class Dav1dDecoder implements StripeDecoder {
 		const buf = x.sf_alloc(data.length);
 		if (!buf) return this.fail('out of memory');
 		new Uint8Array(x.memory.buffer, buf, data.length).set(data);
-		let pic = 0;
-		try {
-			pic = x.sf_decode(this.ctx, buf, data.length, err);
-		} catch (e) {
-			this.wasm.threw = true;
-			throw e;
-		}
+		const pic = x.sf_decode(this.ctx, buf, data.length, err);
 		const code = new Int32Array(x.memory.buffer, err, 1)[0];
 		if (pic)
 			this.sink.output(new YuvPicture(this.wasm, this.r, pic, timestamp));
@@ -118,19 +116,40 @@ class Dav1dDecoder implements StripeDecoder {
 		queueMicrotask(() => sink.error(new Error(`dav1d: ${s}`)));
 	}
 	close() {
-		if (this.ctx && !this.wasm.threw) this.wasm.x.sf_close(this.ctx);
+		const { ctx, wasm } = this;
 		this.ctx = 0;
+		if (ctx && !wasm.threw)
+			try {
+				wasm.x.sf_close(ctx);
+			} catch {}
 	}
 }
 
+/** Initializes an instance; each of its functions marks it when it throws. */
 function start(instance: WebAssembly.Instance): Wasm {
-	const x = instance.exports as unknown as Exports;
+	const marking =
+		(f: (...a: number[]) => number) =>
+		(...a: number[]) => {
+			try {
+				return f(...a);
+			} catch (e) {
+				wasm.threw = true;
+				throw e;
+			}
+		};
+	const x = Object.fromEntries(
+		Object.entries(instance.exports).map(([name, f]) => [
+			name,
+			typeof f === 'function' ? marking(f as never) : f,
+		])
+	) as unknown as Exports;
+	const wasm: Wasm = { x, err: 0, threw: false };
 	x['_initialize']();
-	const err = x.sf_alloc(4);
+	wasm.err = x.sf_alloc(4);
 	const probe = x.sf_open();
-	if (!err || !probe) throw new Error('dav1d: initialization failed');
+	if (!wasm.err || !probe) throw new Error('dav1d: initialization failed');
 	x.sf_close(probe);
-	return { x, err, threw: false };
+	return wasm;
 }
 
 async function load(wasmUrl: string): Promise<Dav1d> {
