@@ -1,4 +1,5 @@
 import re
+import sys
 
 import update as u
 
@@ -44,7 +45,11 @@ if u.number(new) > u.number(old):
     archive = f"{gnu}binutils-{new}.tar.xz"
     u.change("binutils", old, new, archive)
     u.pin("BINUTILS_VERSION", new)
-    u.pin("BINUTILS_SHA256", u.download(archive, u.work / "binutils.tar.xz"))
+    sha = u.download(archive, u.work / "binutils.tar.xz")
+    mirror = f"https://sourceware.org/pub/binutils/releases/binutils-{new}.tar.xz"
+    if u.download(mirror, u.work / "binutils-mirror.tar.xz") != sha:
+        sys.exit("binutils: the two sources differ")
+    u.pin("BINUTILS_SHA256", sha)
 
 if u.body:
     u.finish("pinned tools")
