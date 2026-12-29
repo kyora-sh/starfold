@@ -11,7 +11,6 @@ code=0
 LD_PRELOAD=/base-taken.so WINEDEBUG=trace+module /usr/lib/wine/wine64 "$@" 2>"$log" || code=$?
 at=$(sed -n "s/.*mapping PE file .*$(basename "$1")\" at \(0x[0-9a-f]*\)-.*/\1/p" "$log" | sort -u)
 echo "exit code $code, asked for $wanted, loaded at ${at:-no address found}" >&2
-[ "$code" = 0 ] || tail -5 "$log" >&2
 if [ -z "$at" ] || grep -qx "$wanted" <<<"$at"; then
 	echo "::error::Wine didn't move $1: the check shows nothing" >&2
 	exit 1
