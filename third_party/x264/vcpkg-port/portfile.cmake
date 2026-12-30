@@ -41,6 +41,7 @@ vcpkg_from_gitlab(
         0015-Copy-still-macroblocks-that-a-forced-QP-cannot-impro.patch
         0016-Let-the-caller-hold-back-constant-macroblocks.patch
         0017-Let-the-caller-limit-what-constant-macroblocks-take.patch
+        0018-Keep-the-motion-vectors-over-a-picture-at-a-forced-Q.patch
 )
 
 function(mark_modified path)

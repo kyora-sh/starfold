@@ -173,14 +173,14 @@ fn unchanged(p: &Picture, last: &[u8]) -> Vec<u8> {
     blocks.map(|(x, y)| same(x, y) as u8).collect()
 }
 
-fn digest(luma: &[u8], chroma: &[u8]) -> u64 {
+pub(super) fn digest(luma: &[u8], chroma: &[u8]) -> u64 {
     let mut h = DefaultHasher::new();
     (luma, chroma).hash(&mut h);
     h.finish()
 }
 
 /// Of x264's reconstruction, in the plane order decoders give.
-unsafe fn digest_image(img: &ffi::x264_image_t, w: usize, h: usize) -> u64 {
+pub(super) unsafe fn digest_image(img: &ffi::x264_image_t, w: usize, h: usize) -> u64 {
     let plane = |i: usize, h: usize| {
         let stride = img.i_stride[i] as usize;
         let row = |y| unsafe { std::slice::from_raw_parts(img.plane[i].add(y * stride), w) };

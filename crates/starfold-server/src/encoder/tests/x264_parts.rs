@@ -45,6 +45,31 @@ fn letters(seed: u32) -> Picture {
     p
 }
 
+/// Lines of words over the left two thirds of a page, scrolled down by `top` rows.
+fn lines(top: usize) -> Picture {
+    let hash = |n: usize| {
+        let mut h = n as u32;
+        for _ in 0..2 {
+            h = (h ^ (h >> 15)).wrapping_mul(0x85eb_ca6b);
+            h = (h ^ (h >> 13)).wrapping_mul(0xc2b2_ae35);
+        }
+        h ^ (h >> 16)
+    };
+    let mut p = Picture::new(W, H);
+    for (i, v) in p.y.iter_mut().enumerate() {
+        let (x, y) = (i % W, i / W + top);
+        let (dot, line, row, col) = (x % 8, y % 24 / 2, y / 24, x / 8);
+        let cell = row * 256 + col;
+        let letter = hash(hash(cell) as usize % 60 + 1000);
+        let written = row % 5 != 0
+            && (4..60 + hash(row) as usize % 100).contains(&col)
+            && !hash(cell + 7).is_multiple_of(6);
+        let ink = dot < 6 && line < 8 && letter.rotate_right((line * 6 + dot) as u32) & 1 != 0;
+        *v = if written && ink { 30 } else { 250 };
+    }
+    p
+}
+
 /// A page nothing of which was on screen before, as a link of `kbps` first shows it.
 fn turned(kbps: u32) -> Refining {
     let mut s = Refining::sized(open(&capped(kbps)).unwrap(), W, H);
@@ -364,4 +389,88 @@ fn x264_a_block_left_out_of_a_pass_keeps_its_pixels() {
         eprintln!("{threads} thread(s): {coded} of {left} coded again");
         assert!(left > 0 && coded * 100 < left);
     }
+}
+
+/// A page scrolls, and after every step a pass finds nothing left to sharpen. The next step is coded
+/// as if there had been none: the vectors it predicts its motion from are those of the last step.
+#[test]
+fn x264_a_pass_between_scroll_steps_leaves_the_motion_to_the_next() {
+    let scroll = |passes: bool| {
+        let mut enc = X264::new(&capped(2000)).unwrap();
+        let mut pts = 0;
+        let mut step = |enc: &mut X264, pic: &Picture, ms: i64, refine: Option<Refine>| {
+            let still = |b: usize| refine.is_some() || b % W.div_ceil(16) == W / 16 - 1;
+            let mut map: Vec<u8> = (0..W.div_ceil(16) * H.div_ceil(16))
+                .map(|b| still(b) as u8)
+                .collect();
+            pts += ms;
+            let opts = EncodeOptions {
+                pts_ms: pts,
+                static_mbs: Some(&mut map),
+                refine,
+                ..Default::default()
+            };
+            let aus = enc.encode(&pic.view(), opts).unwrap();
+            aus.iter().map(|a| a.data.len()).sum::<usize>()
+        };
+        step(&mut enc, &lines(0), 67, None);
+        while enc.refinable(12) {
+            step(&mut enc, &lines(0), 67, Some(planned(2000)));
+        }
+        let mut bytes = Vec::new();
+        for n in 1..=10 {
+            let page = lines(n * 48);
+            bytes.push(step(&mut enc, &page, if passes { 34 } else { 67 }, None));
+            if passes {
+                enc.sharpness.qp.fill(52);
+                let coarser = Refine {
+                    qp: 45,
+                    max_bytes: Some(4096),
+                };
+                let pass = step(&mut enc, &page, 33, Some(coarser));
+                assert!((1..100).contains(&pass), "a pass of {pass} bytes");
+            }
+        }
+        bytes
+    };
+    assert_eq!(scroll(true), scroll(false));
+}
+
+/// Passes sharpen a page in parts between the steps of a scroll. Decoders show every picture as
+/// x264 does.
+#[test]
+fn x264_a_scroll_among_passes_decodes_as_it_was_coded() {
+    if without_ffmpeg("x264_a_scroll_among_passes_decodes_as_it_was_coded") {
+        return;
+    }
+    let mut enc = X264::new(&capped(8000)).unwrap();
+    let (mut pts, mut stream, mut coded, mut large) = (0, Vec::new(), Vec::new(), 0);
+    let mut show = |page: &Picture, refine: Option<Refine>| {
+        let mut map = vec![refine.is_some() as u8; W.div_ceil(16) * H.div_ceil(16)];
+        pts += 17;
+        let opts = EncodeOptions {
+            pts_ms: pts,
+            static_mbs: Some(&mut map),
+            refine,
+            ..Default::default()
+        };
+        for au in enc.encode(&page.view(), opts).unwrap() {
+            large += (refine.is_some() && au.data.len() > 1000) as usize;
+            coded.push(unsafe { x264_kept::digest_image(&enc.coded.unwrap(), W, H) });
+            stream.extend_from_slice(&au.data);
+        }
+    };
+    for n in 0..12 {
+        show(&lines(n * 48), None);
+        for qp in [24, 16] {
+            let max_bytes = Some(20_000);
+            show(&lines(n * 48), Some(Refine { qp, max_bytes }));
+        }
+    }
+    assert!(large >= 12, "{large} passes that sharpen");
+    let mut decoded = Vec::new();
+    decode_each(&stream, Codec::H264, |luma, chroma| {
+        decoded.push(x264_kept::digest(luma, chroma))
+    });
+    assert_eq!(decoded, coded);
 }
