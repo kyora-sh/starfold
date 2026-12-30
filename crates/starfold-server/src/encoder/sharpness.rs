@@ -200,15 +200,15 @@ impl Sharpness {
             .flat_map(move |y| (x..(x + area).min(cols)).map(move |x| y * cols + x))
     }
 
-    /// A picture went out coded at `qps`, each macroblock's in the low 7 bits. They hold for the
-    /// macroblocks `static_mbs` marks and, without it, for all: one that moved may be a copy of
-    /// something coarser.
+    /// A picture went out coded at `qps`, each macroblock's in the low 7 bits. One that x264 only
+    /// moved has the QP at which nothing was left to add, so it is no coarser than that. One that
+    /// changed, as `static_mbs` says, and took a residual (the high bit) counts a step coarser:
+    /// another look at the same QP still brings it closer.
     #[cfg(feature = "x264")]
     pub(crate) fn coded(&mut self, qps: &[u8], static_mbs: Option<&[u8]>) {
         for (i, (q, &c)) in self.qp.iter_mut().zip(qps).enumerate() {
-            if static_mbs.is_none_or(|m| m[i] != 0) {
-                *q = (c & 0x7f).min(UNKNOWN_QP as u8);
-            }
+            let changed = static_mbs.is_some_and(|m| m[i] == 0);
+            *q = ((c & 0x7f) + (changed as u8 & c >> 7)).min(UNKNOWN_QP as u8);
         }
         self.settle();
     }

@@ -275,6 +275,57 @@ fn x264_says_when_a_page_can_be_read() {
     }
 }
 
+/// What moved counts at the QP it came out at. A sharp page that scrolls can still be read, and x264
+/// says so. Whenever it does, every line of the page can be, on links that hold the page sharp and on
+/// ones that don't.
+#[test]
+fn x264_says_whether_a_page_can_be_read_while_it_scrolls() {
+    if without_ffmpeg("x264_says_whether_a_page_can_be_read_while_it_scrolls") {
+        return;
+    }
+    for (kbps, by, readable) in [(8000, 16, 5..=8), (2000, 16, 1..=7), (1000, 48, 0..=0)] {
+        let mut s = Refining::sized(open(&capped(kbps)).unwrap(), W, H);
+        s.pic = lines(0);
+        s.step(true, None);
+        while s.enc.refinable(12) {
+            s.step(false, Some(planned(kbps)));
+        }
+        let first = s.frames;
+        let mut said = Vec::new();
+        for step in 1..=8 {
+            s.pic = lines(step * by);
+            assert!(s.step(false, None).0 > 0);
+            said.push((s.pic.clone(), s.enc.coarse(32)));
+        }
+        let mut n = 0usize;
+        let mut worst = Vec::new();
+        decode_each(&s.stream, Codec::H264, |y, _| {
+            if let Some((pic, _)) = n.checked_sub(first).and_then(|i| said.get(i)) {
+                let bands = (0..H).step_by(16).map(|top| band_psnr(y, pic, top));
+                worst.push(bands.fold(f64::MAX, f64::min));
+            }
+            n += 1;
+        });
+        let says: Vec<_> = said.iter().map(|(_, coarse)| *coarse).collect();
+        let at = format!("{kbps} kbit/s, by {by}: too coarse {says:?}, worst line {worst:.0?}");
+        assert_eq!(worst.len(), said.len(), "{at}");
+        let fine = says.iter().filter(|&&c| c == Some(false)).count();
+        assert!(readable.contains(&fine), "{at}");
+        for (says, worst) in says.iter().zip(&worst) {
+            assert!(*says == Some(true) || *worst > 30.0, "{at}");
+        }
+    }
+}
+
+/// The luma PSNR of the 16 rows from `top` on, or of those the page still has.
+fn band_psnr(y: &[u8], pic: &Picture, top: usize) -> f64 {
+    let rows = top * W..(top + 16).min(H) * W;
+    let error = (y[rows.clone()].iter().zip(&pic.y[rows.clone()]))
+        .map(|(&a, &b)| (a as f64 - b as f64).powi(2))
+        .sum::<f64>();
+    10.0 * (255.0f64.powi(2) * rows.len() as f64 / error.max(1.0)).log10()
+}
+
 /// A page that went out sharp can still be read after a picture that doesn't say what moved.
 #[test]
 fn x264_the_next_picture_leaves_a_sharp_page_readable() {

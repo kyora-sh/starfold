@@ -390,3 +390,38 @@ fn an_empty_pass_lets_the_next_take_more() {
     };
     assert_eq!((passes(true), passes(false)), (3, 7));
 }
+
+/// Another pass at the QP of a macroblock that changed brings it closer if it took a residual.
+#[cfg(feature = "x264")]
+#[test]
+fn what_changed_and_took_a_residual_gets_a_pass_at_its_own_qp() {
+    let mut s = at(24, BLOCKS);
+    let mut picture = |qp: u8, changed: std::ops::Range<usize>| {
+        s.moved(UNKNOWN_QP, Some(&map(changed.clone())));
+        s.coded(&[qp; COLS * ROWS], Some(&map(changed)));
+        s.refinable(20)
+    };
+    assert!(!picture(20, 0..3), "nothing left to add");
+    assert!(picture(0x80 | 20, 0..3));
+    assert!(!picture(0x80 | 20, 0..0), "still, so a pass had its go");
+    assert!(!picture(0x80 | 19, 0..3), "finer than the pass");
+}
+
+/// Where a link leaves x264 too few bits it codes above 51, and a pass at 51 has something to do.
+#[cfg(feature = "x264")]
+#[test]
+fn a_picture_coded_above_51_gets_a_pass_at_51() {
+    let mut s = at(24, BLOCKS);
+    let last = Refine {
+        qp: 51,
+        max_bytes: None,
+    };
+    for (qp, gets) in [(51, false), (60, true)] {
+        s.moved(UNKNOWN_QP, None);
+        s.coded(&[qp; COLS * ROWS], None);
+        assert_eq!(s.refinable(51), gets, "{qp}");
+    }
+    assert!(s.pass(last).is_some());
+    s.refined(51, 100);
+    assert!(!s.refinable(51));
+}

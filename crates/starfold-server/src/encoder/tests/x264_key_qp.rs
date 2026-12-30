@@ -163,7 +163,7 @@ fn x264_a_still_block_coded_again_counts_at_its_new_qp() {
     for (i, &q) in qps.iter().enumerate() {
         let (x, y) = (i % cols, i / cols);
         match still(i) {
-            false => assert_eq!(q, 52, "{x}, {y}"),
+            false => assert!((13..52).contains(&q), "{x}, {y}: {q}"),
             true if (x, y) == corner => assert!((13..52).contains(&q), "{x}, {y}: {q}"),
             true => assert!(q <= 12, "{x}, {y}: {q}"),
         }

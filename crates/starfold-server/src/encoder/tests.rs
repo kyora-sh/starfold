@@ -1942,15 +1942,19 @@ fn x264_cavlc_passes_below_12_end_once_they_bring_nothing() {
     assert!(s.psnr() > motion + 3.0, "{motion} -> {}", s.psnr());
 }
 
-/// Motion counts as unknown, above 51: with --paintover-crf=51 a pass at 51 still runs after it,
-/// and then counts as settled.
+/// Where x264 doesn't say how coarse motion came out, it counts as unknown, above 51: with
+/// --paintover-crf=51 a pass at 51 still runs after it, and then counts as settled. Where x264 says
+/// so, such a pass has nothing to sharpen.
 #[cfg(feature = "x264")]
 #[test]
-fn x264_motion_still_gets_a_pass_at_51() {
+fn x264_motion_gets_a_pass_at_51_unless_it_is_known_to_be_finer() {
     let mut s = Refining::on(Backend::X264, 1, 30);
     s.enc.set_rate(RateConfig::new(24.0, 500, 30)).unwrap();
     s.scroll(10);
-    assert!(s.enc.refinable(51));
+    assert_eq!(s.enc.refinable(51), !cfg!(x264_coded_qp));
+    if cfg!(x264_coded_qp) {
+        return;
+    }
     let (n, key) = s.pass(51, None);
     assert!(n > 0 && !key, "{n} bytes");
     assert!(!s.enc.refinable(51));
