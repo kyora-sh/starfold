@@ -8,6 +8,7 @@
 //! - `gate`: one spell of flow control holding frames back for a viewer: when it began,
 //!   how long it lasted, why (`count` or `age`), the oldest unacknowledged frame when it
 //!   began and the largest age seen during it.
+//! - `ask`: a ping because the answer to the newest picture on a WebSocket is late.
 
 use crate::hub::Client;
 use parking_lot::Mutex;

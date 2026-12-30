@@ -1469,6 +1469,12 @@ pub async fn shut_down(hub: &Hub, sockets: Duration, release: Duration) {
 /// meanwhile is handled.
 const CLOSE_GRACE: Duration = Duration::from_secs(1);
 
+/// Every page answers it with the time in it, which gives the round trip. One with 0 only asks for
+/// an answer.
+fn ping(us: u64) -> Out {
+    Out::Text(format!("{{\"t\":\"ping\",\"s\":{us}}}"))
+}
+
 async fn handle_socket(socket: WebSocket, s: AppState) {
     use futures_util::{SinkExt, StreamExt};
     let (mut sink, mut stream) = socket.split();
@@ -1487,9 +1493,16 @@ async fn handle_socket(socket: WebSocket, s: AppState) {
     if let Some(c) = s.hub.cursor.lock().clone() {
         client.send(Out::Bin(c));
     }
+    let viewer = Arc::downgrade(&client);
     let mut writer = tokio::spawn(async move {
         let dbg = crate::compat::is_set("STARFOLD_DEBUG_MARKER");
+        let mut asked = None;
+        let unanswered = |asked| {
+            let due = viewer.upgrade().and_then(|c| c.answer_due());
+            due.filter(|&(sent, _)| asked != Some(sent))
+        };
         loop {
+            let due = unanswered(asked);
             let m = tokio::select! {
                 biased;
                 Ok(e) = &mut close_rx => {
@@ -1505,6 +1518,19 @@ async fn handle_socket(socket: WebSocket, s: AppState) {
                     Some(m) => m,
                     None => break,
                 },
+                _ = tokio::time::sleep_until(due.map_or_else(Instant::now, |d| d.1).into()),
+                    if due.is_some() =>
+                {
+                    let Some((sent, _)) = unanswered(asked).filter(|d| d.1 <= Instant::now())
+                    else {
+                        continue;
+                    };
+                    asked = Some(sent);
+                    crate::trace::emit(
+                        || serde_json::json!({"e": "ask", "at": crate::trace::wall_ms()}),
+                    );
+                    ping(0)
+                }
             };
             if let Out::Close(code, reason) = m {
                 let _ = closed_tx.send(());
@@ -1557,8 +1583,7 @@ async fn handle_socket(socket: WebSocket, s: AppState) {
             let mut iv = tokio::time::interval(Duration::from_millis(500));
             loop {
                 iv.tick().await;
-                let t = epoch.elapsed().as_micros() as u64;
-                c.send(Out::Text(format!("{{\"t\":\"ping\",\"s\":{t}}}")));
+                c.send(ping(epoch.elapsed().as_micros() as u64));
             }
         })
     };
@@ -1921,7 +1946,7 @@ fn handle_text(s: &AppState, c: &Arc<Client>, t: &str, rtts: &mut std::collectio
             }
         }
         "po" => {
-            if let Some(sent) = num::<u64>(&mut it) {
+            if let Some(sent) = num::<u64>(&mut it).filter(|&us| us > 0) {
                 let now = s.epoch.elapsed().as_micros() as u64;
                 let rtt = (now.saturating_sub(sent) / 1000) as u32;
                 rtts.push_back(rtt.max(1));
@@ -2282,6 +2307,20 @@ mod tests {
         assert_eq!(c.inflight.lock().len(), 1);
         assert_eq!(input_rx.try_iter().count(), 0);
         assert!(!c.video.load(Ordering::Relaxed) && !c.slow.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn the_answer_to_a_ping_without_the_time_is_no_round_trip() {
+        let hub = Hub::new();
+        let s = app(&hub, false, None);
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let c = hub.add_client(tx);
+        let mut rtts = std::collections::VecDeque::new();
+        for (m, n) in [("po,0", 0), ("po,1", 1)] {
+            let m = Message::Text(m.into());
+            handle_message(&s, &c, m, &mut rtts, &mut Inbox::default());
+            assert_eq!(rtts.len(), n);
+        }
     }
 
     #[test]
@@ -3035,6 +3074,44 @@ mod tests {
             on_tcp.close(None).await.unwrap();
             closed(&mut media).await;
             on_ws.close(None).await.unwrap();
+            gone(&hub).await;
+            tasks.iter().for_each(|t| t.abort());
+        }
+
+        /// How many pings without the time come within `ms`.
+        async fn asks(ws: &mut Viewer, ms: u64) -> usize {
+            let mut n = 0;
+            let _ = tokio::time::timeout(Duration::from_millis(ms), async {
+                loop {
+                    n += (raw(ws).await == Ws::Text(r#"{"t":"ping","s":0}"#.into())) as usize;
+                }
+            })
+            .await;
+            n
+        }
+
+        /// TCP finds out about a lost picture only from something that arrives after it.
+        #[tokio::test]
+        async fn a_picture_on_the_websocket_without_its_answer_is_followed_by_one_ping() {
+            let (hub, port, _, tasks) = server().await;
+            let mut ws = viewer(port).await;
+            let c = hub.clients.lock()[0].clone();
+            let m = Bytes::from_static(&[0x03, 2]);
+            let picture = |usual| {
+                c.delay.lock().base_ms = usual;
+                mid_stream(&c);
+                c.send_media(m.clone());
+            };
+            for _ in 0..2 {
+                picture(30.0);
+                assert_eq!(asks(&mut ws, 300).await, 1, "no answer");
+                c.on_ack(1);
+            }
+            picture(500.0);
+            assert_eq!(next(&mut ws).await, Ws::Binary(m.clone()));
+            c.on_ack(1);
+            assert_eq!(asks(&mut ws, 800).await, 0, "answered in time");
+            ws.close(None).await.unwrap();
             gone(&hub).await;
             tasks.iter().for_each(|t| t.abort());
         }

@@ -522,9 +522,6 @@ impl VideoEncoder for X264 {
                     self.sharpness.moved(UNKNOWN_QP, map);
                     if let Some(qps) = coded {
                         self.sharpness.turned(qps, map);
-                    }
-                    // x264 may code a still block beside a moving one again.
-                    if let Some(qps) = coded.filter(|_| key || map.is_some()) {
                         self.sharpness.coded(qps, map);
                     }
                 }
