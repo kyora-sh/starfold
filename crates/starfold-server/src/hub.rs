@@ -256,6 +256,11 @@ impl DelayEst {
 
 /// How long a pass may keep the link busy. Whatever is typed meanwhile waits for it.
 pub(crate) const PASS_MS: f64 = 40.0;
+/// A picture on a WebSocket that is still without an answer so long after the usual time is
+/// followed by a ping. TCP only notices that a packet was lost once a later one has arrived, and
+/// after a key the next picture may be 100 ms away. It is a message to the page, not a ping of the
+/// WebSocket: those end at a proxy, and the loss may be behind it.
+const NO_ANSWER: Duration = Duration::from_millis(10);
 /// No pass is planned smaller than this, however slow the link, except [`PASS_PROBE`].
 pub(crate) const PASS_LEAST: usize = 4096;
 /// A pass so small that its time is the distance, on any link.
@@ -611,6 +616,17 @@ impl Client {
             r => r,
         };
         rtt as f64 + 80.0
+    }
+
+    /// When the newest frame was sent, if it went over its WebSocket and has no answer yet, and when
+    /// that has taken [`NO_ANSWER`] longer than usual.
+    pub(crate) fn answer_due(&self) -> Option<(Instant, Instant)> {
+        if !matches!(*self.media.lock(), crate::media::Slot::Ws) {
+            return None;
+        }
+        let sent = self.inflight.lock().back()?.sent;
+        let usual = Duration::try_from_secs_f64(self.delay.lock().base_ms / 1000.0).ok()?;
+        Some((sent, sent + usual + NO_ANSWER))
     }
 
     /// When the oldest frame in flight was sent that the bitrate control follows.
