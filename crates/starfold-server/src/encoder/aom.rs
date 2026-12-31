@@ -51,6 +51,10 @@ const FINEST_QP: u8 = 12;
 
 // Limit the loss of detail on a page coming back under rate control.
 const RETURN_MAX_Q: u32 = 50;
+/// The coarsest quantizer of the first picture after a still screen, on a fast link. libaom takes
+/// most of them for a scene change and codes those at the coarsest there is, too soft to read: it
+/// compares each with the pictures before, and passes over a still screen count as no change.
+const FIRST_MAX_Q: u32 = 32;
 const LAST: usize = 0;
 const LAST2: usize = 1;
 const GOLDEN: usize = 3;
@@ -89,6 +93,15 @@ pub(crate) fn screen_hash(p: &FrameView<'_>) -> u64 {
 /// nothing did); with no map, every one did.
 fn most_changed(static_mbs: Option<&[u8]>) -> bool {
     static_mbs.is_none_or(|m| m.iter().filter(|&&s| s == 0).count() * 2 > m.len())
+}
+
+/// The same without the blocks that `along` only takes along to sharpen them.
+fn mostly_new(static_mbs: Option<&[u8]>, along: Option<&[u8]>) -> bool {
+    let (Some(still), Some(along)) = (static_mbs, along) else {
+        return most_changed(static_mbs);
+    };
+    let new = still.iter().zip(along).filter(|&(&s, &a)| s == 0 && a == 0);
+    new.count() * 2 > still.len()
 }
 
 /// The screens kept in slots 1 to [`SCREENS`]: each one's hash (0 when empty) and when it
@@ -174,6 +187,9 @@ pub struct Aom {
     pub(super) photo_keys: bool,
     /// The target rate and the whole picture's pixels.
     target: (u32, u64),
+    roomy: bool,
+    /// The last picture was a pass: the screen stood still.
+    stood: bool,
     announced: bool,
     fresh: bool,
     capped: bool,
@@ -327,6 +343,8 @@ impl Aom {
                 speed,
                 photo_keys: speed == SPEED,
                 target: (0, 0),
+                roomy: false,
+                stood: false,
                 announced: false,
                 fresh: true,
                 capped: false,
@@ -789,8 +807,11 @@ impl Aom {
         {
             self.last_plan = plan;
         }
-        let ceiling = RETURN_MAX_Q.max(self.cfg.rc_min_quantizer);
-        if plan.cap && ceiling < self.cfg.rc_max_quantizer {
+        let turned = !key && fixed.is_none() && mostly_new(still, along);
+        let first = self.stood && self.roomy && turned;
+        let ceiling = if first { FIRST_MAX_Q } else { RETURN_MAX_Q };
+        let ceiling = ceiling.max(self.cfg.rc_min_quantizer);
+        if (plan.cap || first) && ceiling < self.cfg.rc_max_quantizer {
             let mut cfg = *self.cfg;
             cfg.rc_max_quantizer = ceiling;
             self.configure(cfg, "quantizer ceiling")?;
@@ -852,6 +873,7 @@ impl Aom {
             return Ok(out);
         }
         self.fresh = false;
+        self.stood = fixed.is_some();
         let whole = out.iter().any(|a| a.keyframe);
         if let Some(kept) = &mut self.kept {
             kept.coded(self.pts, plan, key || whole);
@@ -910,6 +932,10 @@ impl VideoEncoder for Aom {
 
     fn set_target(&mut self, kbps: u32, pixels: u64) {
         self.target = (kbps, pixels);
+    }
+
+    fn set_roomy(&mut self, roomy: bool) {
+        self.roomy = roomy;
     }
 
     fn drain(&mut self) -> Result<Vec<AccessUnit>, EncodeError> {

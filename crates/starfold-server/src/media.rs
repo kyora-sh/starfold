@@ -436,6 +436,7 @@ fn switched(hub: &Hub, c: &Client, on: &str) {
 /// Tells the viewer that its media comes on `on` from here.
 fn moved(c: &Client, on: &str) {
     c.quiet.store(false, Ordering::Relaxed);
+    c.link.lock().moved(Instant::now());
     c.send(Out::Text(format!(r#"{{"t":"media","on":"{on}"}}"#)));
 }
 

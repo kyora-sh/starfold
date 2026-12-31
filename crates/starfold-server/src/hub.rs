@@ -273,6 +273,8 @@ pub(crate) struct Link {
     seen: VecDeque<Seen>,
     /// The last passes that came back. Their acks may come again, and late.
     passed: VecDeque<u32>,
+    /// When the media last moved to another connection.
+    moved: Option<Instant>,
 }
 
 const LINK_MEMORY: Duration = Duration::from_secs(10);
@@ -282,6 +284,8 @@ const LINK_FRAMES: usize = 64;
 const LINK_TELLS_MS: f64 = 30.0;
 /// A frame's time tells the speed only beside that of one this many times smaller.
 const LINK_SMALLER: usize = 4;
+/// A larger first picture may come this much later (ms).
+const ROOMY_MS: f64 = 10.0;
 
 fn keep<T>(last: &mut VecDeque<T>, new: T) {
     if last.len() == LINK_FRAMES {
@@ -351,6 +355,32 @@ impl Link {
             }
         }
         fits
+    }
+
+    /// Whether `bytes` more take the link at most [`ROOMY_MS`], by the fastest of its last frames that
+    /// were at least as large, if the newest took at most twice that. They are measured against a
+    /// small one that came about as soon as `rtt` (ms) allows: one that waited would make any link
+    /// look fast. Without such a one a frame can only show that the link is slow, and so can one
+    /// that wasn't alone: the viewer may have got a later one instead.
+    pub(crate) fn roomy(&self, now: Instant, bytes: usize, rtt: f64) -> bool {
+        let moved = self.moved.map(|at| now.saturating_duration_since(at));
+        let within = moved.map_or(LINK_MEMORY, |ago| ago.min(LINK_MEMORY));
+        let (mut fastest, mut newest) = (f64::MAX, f64::MAX);
+        for s in self.recent(now, within).filter(|s| s.bytes >= bytes) {
+            let near = self.nearest(now, within, s.bytes / LINK_SMALLER);
+            let near = near.filter(|near| near.ms <= rtt + ROOMY_MS);
+            let (ms, less) = near.map_or((rtt, 0), |near| (near.ms, near.bytes));
+            newest = (s.ms - ms) * bytes as f64 / (s.bytes - less) as f64;
+            if near.is_some() && s.alone && s.ms >= ms {
+                fastest = fastest.min(newest);
+            }
+        }
+        fastest <= ROOMY_MS && newest <= 2.0 * ROOMY_MS
+    }
+
+    /// The frames from here on take another way.
+    pub(crate) fn moved(&mut self, now: Instant) {
+        self.moved = Some(now);
     }
 
     /// The size of the next pass. Without a small frame lately there is nothing to compare with,
