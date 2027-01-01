@@ -62,6 +62,10 @@ mod x264;
 #[cfg(feature = "x265")]
 mod x265;
 
+/// How sharp libaom gets a picture first: below this a page of text costs it several times the
+/// bytes, for sharpness few see.
+pub(crate) const AOM_FIRST_QP: u8 = 20;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Codec {

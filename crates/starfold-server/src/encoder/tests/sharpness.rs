@@ -9,18 +9,21 @@ const BLOCKS: Parts = Parts {
     area: Some(1),
     steps: 4,
     whole_at: None,
+    first: 0,
     ends: false,
 };
 const TILES: Parts = Parts {
     area: Some(4),
     steps: UNKNOWN_QP,
     whole_at: Some(12),
+    first: 20,
     ends: false,
 };
 const WHOLE: Parts = Parts {
     area: None,
     steps: 1,
     whole_at: None,
+    first: 0,
     ends: false,
 };
 
@@ -173,6 +176,161 @@ fn an_encoder_that_codes_areas_whole_gets_them_whole() {
     assert_eq!(taken(&s), Vec::from_iter(tile));
 }
 
+/// Finer parts beside coarse ones make no page readable.
+#[test]
+fn a_page_too_large_for_a_frame_gets_sharp_all_over_before_any_part_gets_finer() {
+    let mut s = at(48, TILES);
+    let mut asked = Vec::new();
+    while s.refinable(12) {
+        let qp = s.pass(budget(20_000)).unwrap();
+        s.refined(qp, 0);
+        assert!(qp >= 20 || s.qp.iter().all(|&q| q <= 20), "{qp}");
+        asked.push(qp);
+    }
+    assert!(asked.starts_with(&[20, 20, 20]), "{asked:?}");
+    assert_eq!(asked.last(), Some(&12));
+    assert_eq!(at(48, TILES).pass(budget(1_000_000)), Some(12), "it fits");
+    let mut s = at(12, TILES);
+    s.moved(48, Some(&map(0..4)));
+    assert_eq!(s.pass(budget(3_000)), Some(12), "so does a small change");
+}
+
+/// A page that came up readable needs no stop on the way, however coarse the one before it was. One
+/// that was dropped came up as nothing.
+#[test]
+fn a_page_that_can_be_read_goes_straight_to_the_finest() {
+    for qp in 21..=51 {
+        let stop = if qp <= 45 { 12 } else { 20 };
+        assert_eq!(at(qp, TILES).pass(budget(1000)), Some(stop), "from {qp}");
+        for before in [21, 51] {
+            let mut s = at(12, TILES);
+            for page in [before, qp] {
+                s.went_out(page, false);
+                s.moved(UNKNOWN_QP, None);
+            }
+            assert_eq!(s.pass(budget(1000)), Some(stop), "{qp} after {before}");
+            s.moved(UNKNOWN_QP, None);
+            assert_eq!(s.pass(budget(1000)), Some(20), "dropped after {qp}");
+        }
+    }
+}
+
+/// A letter on a busy link can take a whole page along to be sharpened. That blurs nothing but what
+/// is around the letter.
+#[cfg(feature = "libaom")]
+#[test]
+fn a_page_that_a_coarse_picture_takes_along_needs_no_stop() {
+    let along = Vec::from_iter((0..COLS * ROWS).map(|i| (i > 0) as u8));
+    let mut s = at(28, TILES);
+    s.went_out(51, false);
+    s.took(UNKNOWN_QP, Some(&vec![0; COLS * ROWS]), Some(&along));
+    assert_eq!(s.pass(budget(20_000)), Some(12));
+}
+
+/// Sharpens `s` from QP `from` in passes of `max_bytes`, where each step costs what `price` says for the
+/// QPs above 20 and below: the QP and size of every pass.
+fn page(s: &mut Sharpness, from: i32, max_bytes: usize, price: (f64, f64)) -> Vec<(i32, usize)> {
+    s.moved(from, None);
+    let mut sent = Vec::new();
+    while s.refinable(12) {
+        let before = s.qp.clone();
+        let qp = s.pass(budget(max_bytes)).unwrap();
+        let steps = (taken(s).into_iter()).flat_map(|i| qp + 1..=before[i] as i32);
+        let cost = steps.map(|q| match q > 20 {
+            true => price.0 * ((53 - q) as f64 / 24.0).min(1.0),
+            false => price.1,
+        });
+        sent.push((qp, cost.sum::<f64>() as usize));
+        s.refined(qp, sent.last().unwrap().1);
+        assert!(sent.len() < 200, "still at it: {sent:?}");
+    }
+    sent
+}
+
+/// The steps below 20 cost several times those above. That makes no pass far too large, and none
+/// over the next page a small one, whatever the pages before it went out as.
+#[test]
+fn what_the_finest_steps_cost_says_nothing_about_the_next_page() {
+    let coarse = |sent: &[(i32, usize)]| sent.iter().filter(|p| p.0 >= 20).count();
+    for whole in [0, 3] {
+        let mut s = at(48, TILES);
+        for _ in 0..whole {
+            assert_eq!(page(&mut s, 48, 1_000_000, (1.0, 4.0)).len(), 1);
+        }
+        let pages = [(); 3].map(|_| page(&mut s, 48, 10_000, (1.0, 4.0)));
+        for sent in &pages {
+            assert!((1..=coarse(&pages[0])).contains(&coarse(sent)), "{pages:?}");
+            assert!(sent.iter().all(|p| p.1 <= 15_000), "{pages:?}");
+        }
+    }
+}
+
+/// Passes over both kinds of steps don't make the coarse ones look cheap: nobody knows which of the
+/// two cost less than thought. Down from QP 26, where a page starts on a fast link, the first steps
+/// are almost free.
+#[test]
+fn readable_pages_make_no_pass_over_a_blurred_one_too_large() {
+    let mut s = at(26, TILES);
+    for _ in 0..5 {
+        assert_eq!(page(&mut s, 26, 1_000_000, (0.1, 4.0)).len(), 1);
+    }
+    let sent = page(&mut s, 51, 10_000, (5.0, 5.0));
+    assert!(sent.iter().all(|p| p.1 <= 15_000), "{sent:?}");
+}
+
+/// What is blurred goes first, wherever it is in its row, and whether the rest can be read or is
+/// almost sharp.
+#[test]
+fn one_blurred_area_does_not_wait_for_those_beside_it() {
+    let last = COLS - 1;
+    for beside in [20, 30, 45] {
+        let mut s = at(beside, TILES);
+        s.went_out(51, false);
+        s.moved(UNKNOWN_QP, Some(&map(last..COLS)));
+        assert_eq!(s.pass(budget(4_000)), Some(12));
+        assert!(taken(&s).contains(&last), "beside {beside}");
+    }
+}
+
+/// The finest steps of one page can cost fifteen times those of the next. At the budget the default
+/// bitrate floor gives, that slows the next page and no more.
+#[test]
+fn a_page_with_the_dearest_steps_slows_only_the_next() {
+    let floor = 1500 * 200 / 8 * 55 / 100;
+    let passes = |s: &mut Sharpness, fine: f64| page(s, 48, floor, (1.0, fine)).len();
+    let usual = passes(&mut at(48, TILES), 1.0);
+    let mut s = at(48, TILES);
+    passes(&mut s, 15.0);
+    let after = [(); 3].map(|_| passes(&mut s, 1.0));
+    assert!(
+        after[1] <= usual + 1 && after[2] <= usual,
+        "{after:?}, usually {usual}"
+    );
+}
+
+/// A cursor that blinks before every pass, on a page that went out coarse, holds up nothing.
+#[test]
+fn a_page_gets_sharp_beside_what_never_stands_still() {
+    let mut s = at(20, TILES);
+    s.went_out(48, true);
+    for _ in 0..200 {
+        s.moved(UNKNOWN_QP, Some(&map(0..1)));
+        let qp = s.pass(budget(4_000)).unwrap();
+        s.refined(qp, 0);
+    }
+    assert!(s.qp.iter().all(|&q| q == 12));
+}
+
+/// One block that nobody can vouch for asks for the pass over everything.
+#[test]
+fn a_picture_that_came_back_is_done_after_one_pass() {
+    let mut s = at(12, TILES);
+    s.went_out(48, true);
+    s.qp[0] = UNKNOWN_QP as u8;
+    assert_eq!(s.pass(budget(110)), Some(12));
+    assert_eq!(taken(&s).len(), COLS * ROWS);
+}
+
 /// Frames smear the edges of blocks they leave out, so the last pass is over everything.
 #[test]
 fn the_last_pass_of_an_encoder_that_smears_takes_the_whole_picture() {
@@ -184,6 +342,7 @@ fn the_last_pass_of_an_encoder_that_smears_takes_the_whole_picture() {
     };
     assert_eq!(s.pass(first), Some(20));
     assert_eq!(taken(&s).len(), 32, "not the last one yet");
+    s.refined(20, 0);
     assert_eq!(s.pass(budget(1)), Some(12));
     assert_eq!(taken(&s).len(), 16, "one of two areas");
     s.refined(12, 0);

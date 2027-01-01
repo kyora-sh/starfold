@@ -221,6 +221,7 @@ impl X264 {
                         area: holds.then_some(1),
                         steps: if holds { PASS_STEPS } else { 1 },
                         whole_at: None,
+                        first: 0,
                         ends: holds,
                     },
                 ),
