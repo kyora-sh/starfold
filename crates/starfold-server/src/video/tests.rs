@@ -6105,6 +6105,17 @@ fn a_paint_over_doubles_the_cap_only_where_it_is_a_ceiling() {
     assert_eq!(job(true).cap(true), 4000, "holds its cap: the area share");
     assert_eq!(job(false).cap(false), 8000);
     assert_eq!(job(true).cap(false), 16000, "a ceiling: twice its share");
+    for target in [1, 1500, 2000] {
+        for paintover in [false, true] {
+            let one = StripeJob {
+                target,
+                stripes: 1,
+                ..job(paintover)
+            };
+            let caps = [one.cap(true), one.cap(false).min(target)];
+            assert_eq!(caps, [target; 2], "one stripe: the whole target");
+        }
+    }
 }
 
 #[test]
@@ -6303,22 +6314,27 @@ fn rates_of_motion(
     (kbps, fps)
 }
 
-/// With the target down to 2000, an encoder that spends its cap gets that for a picture that moves
-/// and not twice it, with one stripe or two. The keyframes a viewer asks for keep their budget, and
-/// so does everything while the target is higher.
+/// With the target down to 2000, encoders that spend their cap get that between them for a picture
+/// that moves and not twice it, however many stripes there are. The keyframes a viewer asks for
+/// keep their budget, and so does everything while the target is higher.
 #[test]
 fn an_encoder_that_spends_its_cap_gets_no_more_than_a_low_target() {
-    for (cfg, stripes) in [(config as fn() -> VideoConfig, 1), (two_stripes, 2)] {
+    for stripes in [1, 2, 3] {
         for (kbps, limit) in [(2000, true), (2200, false)] {
-            let [(ours, _), (usual, _)] = [true, false]
-                .map(|spends| rates_of_motion(cfg(), (spends, kbps as f64, false), 33));
-            let share = stripe_share(kbps, stripes, false);
-            assert_eq!(usual[1].len(), stripes);
+            let [(ours, _), (usual, _)] = [true, false].map(|spends| {
+                let cfg = VideoConfig {
+                    stripes,
+                    ..config()
+                };
+                rates_of_motion(cfg, (spends, kbps as f64, false), 33)
+            });
+            let share = kbps * 2 / stripes;
+            assert_eq!(usual[1].len(), stripes as usize);
             assert!(
                 usual[1].iter().all(|k| near(k.unwrap(), share)),
                 "{usual:?}"
             );
-            let want = if limit { share.min(kbps) } else { share };
+            let want = if limit { kbps / stripes } else { share };
             assert!(
                 ours[1].iter().all(|k| near(k.unwrap(), want)),
                 "{ours:?} {want}"

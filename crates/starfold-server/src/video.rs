@@ -3203,7 +3203,8 @@ impl StripeJob {
     /// gets twice it on one that doesn't: there its finer quality sets the frame's size and
     /// the cap only clips it, unless the encoder
     /// [spends it](encoder::VideoEncoder::spends_cap). One that holds its cap spends all of it on
-    /// any picture, so twice the cap would be twice the bytes.
+    /// any picture, so twice the cap would be twice the bytes. One that spends it counts as such
+    /// while the target is low.
     fn cap(&self, holds: bool) -> u32 {
         let share = stripe_share(self.target, self.stripes, holds);
         if self.paintover && !holds {
@@ -3368,7 +3369,7 @@ fn stripe_worker(
         } else {
             let spends = s.enc.spends_cap();
             let cap = match spends && job.low {
-                true => cap.min(job.target),
+                true => job.cap(true),
                 false => cap,
             };
             let fps = match spends && job.late {
