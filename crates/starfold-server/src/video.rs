@@ -293,6 +293,8 @@ struct Shared {
     idr_inflight: AtomicBool,
     /// Adaptive bitrate cap (kbit/s).
     target: AtomicU32,
+    /// Every viewer's link has room for a sharper first picture.
+    roomy: AtomicBool,
     /// The most consecutive failed encodes of any stripe; at FAIL_AFTER the cohort is
     /// given up.
     failures: AtomicU32,
@@ -629,6 +631,22 @@ struct View {
     tap_key: bool,
 }
 
+/// What the first picture of a page of text has more at a fine quantizer than at the coarsest: a byte
+/// for so many pixels, about 50 kB at 1080p.
+const ROOMY_PIXELS: usize = 40;
+/// It may take this much of the target rate (ms): at 1080p that needs 4.2 Mbit/s.
+const ROOMY_BUDGET_MS: u64 = 100;
+
+/// The bytes a sharper first picture has more.
+fn sharper(w: u32, h: u32) -> usize {
+    w as usize * h as usize / ROOMY_PIXELS
+}
+
+/// Whether the target rate (kbit/s, 0 = uncapped) has room for `bytes` more in one picture.
+fn affords(kbps: u32, bytes: usize) -> bool {
+    kbps == 0 || bytes as u64 * 8 <= kbps as u64 * ROOMY_BUDGET_MS
+}
+
 impl View {
     /// Whether anyone takes this cohort's frames: its viewers or a recording.
     fn watched(&self) -> bool {
@@ -643,6 +661,16 @@ impl View {
             (silent, c.link.lock().pass(now))
         });
         sizes.min().map(|(_, bytes)| bytes)
+    }
+
+    /// Whether `bytes` more take none of the viewers' links long. One that hasn't answered for a
+    /// while may have become slow.
+    fn roomy(&self, now: Instant, bytes: usize) -> bool {
+        let roomy = |c: &Arc<Client>| {
+            let rtt = c.min_rtt_ms.load(Ordering::Relaxed) as f64;
+            c.backlog().1 < REFINE_DRAIN_MS && c.link.lock().roomy(now, bytes, rtt)
+        };
+        !self.clients.is_empty() && self.clients.iter().all(roomy)
     }
 }
 
@@ -1177,6 +1205,7 @@ impl Engine {
             busy: AtomicUsize::new(0),
             idr_inflight: AtomicBool::new(false),
             target: AtomicU32::new(rc.target as u32),
+            roomy: AtomicBool::new(false),
             failures: AtomicU32::new(0),
             last_error: Mutex::new(None),
             last_key: Mutex::new(Instant::now() - RETRY_EVERY),
@@ -1664,6 +1693,8 @@ impl Engine {
                 c.refine.update(&c.shared, share, now, busy, run);
                 let planned = || (kbps as usize * PASS_MS as usize / 8).max(PASS_LEAST);
                 c.refine.fits = v.pass(now).unwrap_or_else(planned);
+                let roomy = v.roomy(now, sharper(c.shared.w, c.shared.h));
+                c.shared.roomy.store(roomy, Ordering::Relaxed);
             }
         }
     }
@@ -3126,6 +3157,7 @@ struct StripeJob {
     /// the worker takes its share from them with the encoder it has at the time.
     target: u32,
     stripes: usize,
+    roomy: bool,
     paintover: bool,
     refine: Option<Refine>,
     /// The QP the picture can be read from.
@@ -3321,6 +3353,7 @@ fn stripe_worker(
             }
         }
         s.enc.set_target(job.target, buf.y.len() as u64);
+        s.enc.set_roomy(job.roomy);
         let suv = buf.stride_uv();
         let frame = FrameView {
             width: buf.width as u32,
@@ -3534,6 +3567,8 @@ fn encode_loop(
                 }
             }),
         });
+        let target = if uncapped { 0 } else { target };
+        let roomy = sh.roomy.load(Ordering::Relaxed) && affords(target, sharper(sh.w, sh.h));
         // Persistent per-stripe workers keep each encoder's state warm in one core's cache.
         let mut pending = 0;
         for (i, &on) in selected.iter().enumerate() {
@@ -3544,8 +3579,9 @@ fn encode_loop(
                     force_idr,
                     boost,
                     crf: want_crf,
-                    target: if uncapped { 0 } else { target },
+                    target,
                     stripes: n,
+                    roomy,
                     paintover: job.paintover,
                     refine,
                     readable: sh.finest.max(REFINE_READABLE),

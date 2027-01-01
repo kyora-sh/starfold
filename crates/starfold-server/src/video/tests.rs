@@ -3569,6 +3569,7 @@ fn a_change_of_threads_leaves_the_answer_to_the_encoder_that_made_the_picture() 
                 crf: 23.0,
                 target: 0,
                 stripes: 1,
+                roomy: false,
                 paintover: false,
                 refine: None,
                 readable: REFINE_READABLE,
@@ -3637,6 +3638,7 @@ fn a_page_taken_along_with_a_letter_can_still_be_read() {
             crf: if rest.is_some() { 50.0 } else { 20.0 },
             target: 20_000,
             stripes: 1,
+            roomy: false,
             paintover: rest == Some(ALONG),
             refine: None,
             readable: REFINE_READABLE,
@@ -4803,6 +4805,129 @@ fn knows(c: &Client, now: Instant, fits: usize, away: f64) {
     link.acked(now, 2 * fits + 100, away + 2.0 * PASS_MS, true);
 }
 
+/// A link takes a larger first picture if a large frame of the last seconds came about as soon as a
+/// small one, for its size. One late frame doesn't change that, one that tells a slow link does.
+#[test]
+fn a_link_is_roomy_if_a_large_frame_came_soon() {
+    let now = Instant::now();
+    let after = |frames: &[(usize, f64)], rtt: f64, secs: u64| {
+        let mut link = Link::default();
+        for &(bytes, ms) in frames {
+            link.acked(now, bytes, ms, true);
+        }
+        link.roomy(now + Duration::from_secs(secs), 50_000, rtt)
+    };
+    let roomy = |frames: &[(usize, f64)]| after(frames, 2.0, 3);
+    let (small, large) = ((300, 4.0), (60_000, 9.0));
+    assert!(roomy(&[small, large]));
+    assert!(roomy(&[small, (140_000, 28.0)]), "as fast for its size");
+    assert!(roomy(&[small, large, (60_000, 20.0)]), "one was late");
+    assert!(!after(&[small, large], 2.0, 11), "too long ago");
+    assert!(!roomy(&[]), "nothing known");
+    assert!(!roomy(&[small, (40_000, 5.0)]), "none was large");
+    assert!(!roomy(&[large]), "nothing to compare with");
+    assert!(!roomy(&[small, (60_000, 28.0)]), "20 Mbit/s");
+    assert!(!roomy(&[small, large, (60_000, 28.0)]), "20 Mbit/s by now");
+    assert!(
+        !roomy(&[small, large, (300_000, 124.0)]),
+        "the same, by more"
+    );
+    assert!(!roomy(&[small, large, (60_000, 244.0)]), "2 Mbit/s by now");
+    assert!(
+        !roomy(&[(300, 22.0), (60_000, 28.0)]),
+        "the small one waited"
+    );
+    assert!(!roomy(&[(300, 32.0), (60_000, 28.0)]), "and longer");
+    assert!(!roomy(&[(300, 10.0), (60_000, 8.0)]), "and a little");
+    assert!(after(&[(300, 44.0), (60_000, 49.0)], 40.0, 3), "far away");
+    let without_small = [(16_000, 4.0), (80_000, 10.0), (60_000, 244.0)];
+    assert!(roomy(&without_small[..2]));
+    assert!(
+        !roomy(&without_small),
+        "slow by now, with none small enough"
+    );
+}
+
+/// A viewer that got a later frame instead answers for both: that tells nothing of the first.
+#[test]
+fn a_frame_that_was_not_answered_itself_shows_no_room() {
+    let now = Instant::now();
+    let roomy = |alone: bool| {
+        let mut link = Link::default();
+        link.acked(now, 300, 4.0, true);
+        link.acked(now, 200_000, 30.0, alone);
+        link.roomy(now, 50_000, 2.0)
+    };
+    assert!(roomy(true) && !roomy(false));
+}
+
+/// Another connection may take another way: what the last one carried says nothing.
+#[test]
+fn a_link_is_measured_again_after_a_move() {
+    let now = Instant::now();
+    let later = |secs| now + Duration::from_secs(secs);
+    let mut link = Link::default();
+    let large = |link: &mut Link, secs| {
+        link.acked(later(secs), 300, 4.0, true);
+        link.acked(later(secs), 60_000, 9.0, true);
+        link.roomy(later(secs), 50_000, 2.0)
+    };
+    assert!(large(&mut link, 0));
+    link.moved(later(1));
+    assert!(!link.roomy(later(2), 50_000, 2.0));
+    link.acked(later(2), 60_000, 9.0, true);
+    assert!(!link.roomy(later(2), 50_000, 2.0), "the small one is older");
+    assert!(large(&mut link, 3));
+}
+
+/// The first picture after a still screen may be larger only if every viewer's link has room for it.
+/// One that doesn't answer may have become slow.
+#[test]
+fn a_larger_first_picture_needs_room_everywhere() {
+    let roomy = |fits: &[usize], waits: bool| {
+        let hub = Hub::new();
+        let opts = Opts::default();
+        let mut eng = Engine::new(config(), hub.clone(), W, H, &[H264], fakes(opts)).unwrap();
+        let viewers: Vec<_> = fits.iter().map(|_| client(&hub)).collect();
+        for (c, _) in &viewers {
+            join_legacy(&hub, c);
+        }
+        push(&mut eng);
+        let now = Instant::now();
+        for ((c, _), &fits) in viewers.iter().zip(fits) {
+            knows(c, now, fits, 5.0);
+            let mut sent = c.inflight.lock();
+            sent.truncate(waits as usize);
+            for f in sent.iter_mut() {
+                f.sent = now - Duration::from_secs(2);
+            }
+        }
+        let views = eng.views();
+        eng.update_refinement(&views, now);
+        eng.cohorts[0].shared.roomy.load(Ordering::Relaxed)
+    };
+    let more = sharper(W, H);
+    let (fast, slow) = (5 * more, 3 * more);
+    assert!(roomy(&[fast], false));
+    assert!(roomy(&[fast, fast], false));
+    assert!(!roomy(&[slow], false));
+    assert!(!roomy(&[fast, slow], false));
+    assert!(!roomy(&[fast], true), "no answer for 2 s");
+    let opts = Opts::default();
+    let eng = Engine::new(config(), Hub::new(), W, H, &[H264], fakes(opts)).unwrap();
+    let recording = &eng.views()[0];
+    assert!(!recording.roomy(Instant::now(), more), "nobody to ask");
+}
+
+/// At 1080p a larger first picture needs 4.2 Mbit/s of target rate.
+#[test]
+fn a_low_target_rate_has_no_room_for_a_larger_picture() {
+    let more = sharper(1920, 1080);
+    assert!(affords(8000, more) && affords(4200, more) && affords(0, more));
+    assert!(!affords(4100, more) && !affords(1000, more));
+    assert!(affords(u32::MAX, sharper(15360, 8640)));
+}
+
 /// Where passes are sized by the link the next one goes out when the last should be through, not a
 /// round trip later. Never behind two, and never on a guess without a cap or for other encoders.
 #[test]
@@ -5894,6 +6019,7 @@ fn a_paint_over_doubles_the_cap_only_where_it_is_a_ceiling() {
         crf: 24.0,
         target: 8000,
         stripes: 2,
+        roomy: false,
         paintover,
         refine: None,
         readable: REFINE_READABLE,

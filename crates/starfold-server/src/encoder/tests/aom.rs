@@ -307,6 +307,71 @@ fn a_still_picture_is_sharp_after_one_pass_whose_budget_fits() {
     assert!((s.psnr() - psnr).abs() < 0.01);
 }
 
+type Before = fn(&mut Stream);
+
+/// The quantizer of a page after a sharpened one, with what `before` sends between them. By the map
+/// the first `changed` rows of blocks changed, and the first `along` only come along.
+fn next_page(roomy: bool, before: Before, changed: usize, along: usize) -> c_int {
+    let mut s = Stream::new(16_000);
+    for page in 1..=3 {
+        s.pic.texture(page << 29, 0, 0, W, H, page as usize * 3);
+        s.frame(None);
+        for qp in [20, 16, 12] {
+            s.frame(Some(Refine {
+                qp,
+                max_bytes: None,
+            }));
+        }
+    }
+    before(&mut s);
+    s.enc.set_roomy(roomy);
+    s.pic.texture(4 << 29, 0, 0, W, H, 12);
+    s.pts += 33;
+    let blocks = |rows: usize, inside: u8| -> Vec<u8> {
+        let row = |r: usize| if r < rows { inside } else { 1 - inside };
+        (0..H / 16).flat_map(|r| [row(r); W / 16]).collect()
+    };
+    let opts = EncodeOptions {
+        pts_ms: s.pts,
+        static_mbs: Some(&mut blocks(changed, 0)),
+        along: Some(&blocks(along, 1)),
+        ..Default::default()
+    };
+    assert!(!s.enc.encode(&s.pic.view(), opts).unwrap().is_empty());
+    s.enc.last_quantizer().unwrap()
+}
+
+/// libaom codes a page after a few passes at its coarsest quantizer. On a fast link the page can be
+/// read at once.
+#[test]
+fn a_page_after_a_still_screen_can_be_read_at_once_on_a_fast_link() {
+    assert_eq!(next_page(false, |_| (), H / 16, 0), 63);
+    assert!(next_page(true, |_| (), H / 16, 0) <= 32);
+}
+
+/// Half a page, blocks that only come along to be sharpened, a page in the middle of motion and one
+/// right after a key stay as they were.
+#[test]
+fn only_a_new_page_after_a_still_screen_gets_a_ceiling() {
+    let moves = |s: &mut Stream| {
+        s.pic.texture(5 << 29, 0, 0, W, H, 15);
+        s.frame(None);
+    };
+    let key = |s: &mut Stream| assert!(s.encode(None, true, None).1);
+    let nothing = |_: &mut Stream| ();
+    let cases: [(Before, usize, usize); 4] = [
+        (nothing, H / 32, 0),
+        (nothing, H / 16, H / 32),
+        (moves, H / 16, 0),
+        (key, H / 16, 0),
+    ];
+    for (n, (before, changed, along)) in cases.into_iter().enumerate() {
+        let q = next_page(false, before, changed, along);
+        assert!(q > 32, "case {n}: {q} says nothing");
+        assert_eq!(next_page(true, before, changed, along), q, "case {n}");
+    }
+}
+
 #[test]
 fn the_smallest_budget_still_sharpens_an_area() {
     let mut s = Stream::new(2000);
