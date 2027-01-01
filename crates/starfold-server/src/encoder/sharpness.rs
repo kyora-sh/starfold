@@ -14,6 +14,9 @@ const FIRST_COST: f64 = 1.0;
 const FIRST_COST_RANGE: (f64, f64) = (0.1, 15.0);
 /// A macroblock coarser than this was in no pass yet, where one goes down 4 steps or more.
 const PASSED_QP: u8 = 48;
+/// From here on a picture of text is blurred (measured with libaom at 1080p: 39 dB at 45, 31 at 51).
+/// A finer one can be read, and a pass that stops at [`Parts::first`] brings it next to nothing.
+const BLURRED_QP: i32 = 46;
 /// Passes in a row that brought nothing after which the picture is left as it is.
 const REFINE_FRUITLESS: u8 = 8;
 /// An encoder can't vouch for a macroblock at this QP: it is a step above the coarsest, 51.
@@ -34,14 +37,18 @@ pub(crate) struct Parts {
     /// Its frames touch blocks they don't code, so the pass at this QP that takes the last coarse
     /// blocks is over the whole picture.
     pub(crate) whole_at: Option<i32>,
+    /// While much of the picture is blurred, a pass that is too large for one frame stops here, so
+    /// that all of it can be read before any part gets sharper. The steps from here on have a price
+    /// of their own.
+    pub(crate) first: i32,
     /// It ends a pass at the bytes planned for it, so a guess that is too low costs nothing.
     pub(crate) ends: bool,
 }
 
 /// How coarse each macroblock still is, and what sharpening them costs. A QP step costs the
-/// same below 28 and less and less above it, down to almost nothing at 51 (1080p text,
-/// measured). A pass takes every macroblock coarser than its QP, changed or not, unless it leaves
-/// that one out.
+/// same below 28 (but see [`Parts::first`]) and less and less above it, down to almost nothing at
+/// 51 (1080p text, measured). A pass takes every macroblock coarser than its QP, changed or not,
+/// unless it leaves that one out.
 ///
 /// A picture that is at 51 nearly all over left detail out to keep to the rate, and the first
 /// steps bring that back: they are not almost free, but cost `first` each.
@@ -50,6 +57,11 @@ pub(crate) struct Sharpness {
     pub(crate) qp: Vec<u8>,
     /// The coarsest QP any picture since the last key was coded at under rate control.
     roughest: u8,
+    /// The QP of the picture under rate control that last changed each macroblock: about what it
+    /// looks like, while nobody can vouch for it.
+    shown: Vec<u8>,
+    /// The QP of the one that just went out, until [`Self::moved`] says what it changed.
+    out: Option<u8>,
     /// The QP that macroblocks were at before a frame took them along unchanged.
     before: Option<Vec<u8>>,
     /// What the last pass left out.
@@ -59,6 +71,8 @@ pub(crate) struct Sharpness {
     /// The rows of the last change.
     changed: (usize, usize),
     cost: f64,
+    /// `cost` for the steps below `parts.first`.
+    fine: f64,
     first: f64,
     starved: bool,
     /// The least all QPs came to since the picture moved, and the passes that left it there.
@@ -92,12 +106,15 @@ impl Sharpness {
         Sharpness {
             qp: vec![qp as u8; cols * rows],
             roughest: UNKNOWN_QP as u8,
+            shown: vec![UNKNOWN_QP as u8; cols * rows],
+            out: None,
             before: None,
             held: vec![false; cols * rows],
             cols,
             parts,
             changed: (0, 0),
             cost: REFINE_COST,
+            fine: REFINE_COST,
             first: FIRST_COST,
             starved: false,
             lowest: u64::MAX,
@@ -115,7 +132,9 @@ impl Sharpness {
     pub(crate) fn moved(&mut self, qp: i32, static_mbs: Option<&[u8]>) {
         (self.lowest, self.fruitless) = (u64::MAX, 0);
         self.changed = (0, 0);
+        let shown = self.out.take().unwrap_or(UNKNOWN_QP as u8);
         let Some(m) = static_mbs.filter(|m| m.len() == self.qp.len()) else {
+            self.shown.fill(shown);
             return self.qp.fill(qp as u8);
         };
         let area = self.parts.area.unwrap_or(1);
@@ -124,9 +143,9 @@ impl Sharpness {
             let (x, y) = (i % self.cols, i / self.cols);
             rows = (rows.0.min(y), y);
             // An area is as coarse all over.
-            if self.qp[i] != qp as u8 {
+            if (self.qp[i], self.shown[i]) != (qp as u8, shown) {
                 for i in self.area(x / area * area, y / area * area, area) {
-                    self.qp[i] = qp as u8;
+                    (self.qp[i], self.shown[i]) = (qp as u8, shown);
                 }
             }
         }
@@ -165,6 +184,7 @@ impl Sharpness {
 
     /// A picture went out under rate control, no part of it coarser than `qp`.
     pub(crate) fn went_out(&mut self, qp: i32, key: bool) {
+        self.out = Some(qp as u8);
         self.roughest = match key {
             true => qp as u8,
             false => self.roughest.max(qp as u8),
@@ -231,7 +251,11 @@ impl Sharpness {
 
     /// What a macroblock at each QP costs to sharpen to `qp`, in bytes.
     fn bytes(&self, qp: i32) -> [f64; 53] {
-        let mut c = costs(qp).map(|c| c * self.cost);
+        let c = costs(qp);
+        let mut c = std::array::from_fn(|q| {
+            let fine = c[q.min(self.parts.first as usize)];
+            (c[q] - fine) * self.cost + fine * self.fine
+        });
         if self.starved {
             for (q, c) in c.iter_mut().enumerate().skip(PASSED_QP as usize + 1) {
                 *c = c.max(self.first * (q as i32 - qp).max(0) as f64);
@@ -285,8 +309,12 @@ impl Sharpness {
         }
         self.lowest = self.lowest.min(self.sum());
         let want = r.qp as i32;
-        let least = want.max(self.top() - self.parts.steps);
+        let top = self.top();
+        let mut least = want.max(top - self.parts.steps);
         let most = r.max_bytes.map_or(f64::INFINITY, |b| b as f64);
+        if self.much_is_blurred(want, most) {
+            least = least.max(self.parts.first);
+        }
         let mut blocks = [0; 53];
         self.qp.iter().for_each(|&q| blocks[q as usize] += 1);
         let whole = (want..=least).find(|&qp| {
@@ -307,9 +335,31 @@ impl Sharpness {
         Some(qp)
     }
 
-    /// Holds back every area after the ones that cost `most` together: the rows of the last
-    /// change come first, then those next to them, and among equals the upper ones. Whether that
-    /// left out anything coarse.
+    /// Whether macroblock `i` looks blurred. Unlike [`Self::legible`], this may be wrong: it only
+    /// decides what is sharpened first.
+    fn blurred(&self, i: usize) -> bool {
+        let qp = match self.qp[i] as i32 {
+            UNKNOWN_QP => (self.before.as_ref()).map_or(self.shown[i], |b| b[i].min(self.shown[i])),
+            _ => self.qp[i],
+        };
+        self.parts.first > 0 && qp as i32 >= BLURRED_QP
+    }
+
+    /// Whether the part that is blurred is too much to get to `qp` for `most` bytes. A cursor or a
+    /// clock isn't: it would hold up all that stands still beside it.
+    fn much_is_blurred(&self, qp: i32, most: f64) -> bool {
+        let (c, area) = (self.bytes(qp), self.parts.area.unwrap_or(1));
+        let (mut blocks, mut cost) = (0, 0.0);
+        for i in (0..self.qp.len()).filter(|&i| self.blurred(i)) {
+            blocks += 1;
+            cost += c[self.qp[i] as usize];
+        }
+        blocks > area * area && cost > most
+    }
+
+    /// Holds back every area after the ones that cost `most` together: what is blurred comes first,
+    /// then the rows of the last change, then those next to them, and among equals the upper ones.
+    /// Whether that left out anything coarse.
     fn hold_rest(&mut self, qp: i32, area: usize, most: f64) -> bool {
         let c = self.bytes(qp);
         let mut bands: Vec<usize> = (0..self.qp.len() / self.cols).step_by(area).collect();
@@ -320,9 +370,13 @@ impl Sharpness {
                 .max(y.saturating_sub(last))
         });
         let (mut sum, mut full, mut rest) = (0.0, false, false);
-        for y in bands {
+        let rounds = [true, false].into_iter();
+        for (blurred, y) in rounds.flat_map(|b| bands.iter().map(move |&y| (b, y))) {
             for x in (0..self.cols).step_by(area) {
                 let blocks = self.area(x, y, area);
+                if blocks.clone().any(|i| self.blurred(i)) != blurred {
+                    continue;
+                }
                 let cost: f64 = blocks.clone().map(|i| c[self.qp[i] as usize]).sum();
                 full |= sum > 0.0 && sum + cost > most;
                 sum += cost;
@@ -344,11 +398,13 @@ impl Sharpness {
 
     /// A pass at `qp` went out. One with next to nothing to sharpen says nothing about the next,
     /// one that was to be large and came out empty lets it take more where a pass ends at its bytes.
+    /// One over many steps of both prices only raises them, as nobody knows which of the two was
+    /// cheaper.
     /// One over macroblocks of a starved picture that no pass took yet teaches `first`, and
     /// lowers `cost` only by its share of them.
     pub(crate) fn refined(&mut self, qp: i32, bytes: usize) {
         let c = costs(qp);
-        let (mut steps, mut down, mut new) = (0.0, 0, 0);
+        let (mut steps, mut fine, mut down, mut new) = (0.0, 0.0, 0, 0);
         let (mut took, mut left) = (0, 0);
         for (q, &held) in self.qp.iter_mut().zip(&self.held) {
             let untouched = (*q > PASSED_QP) as i32;
@@ -358,6 +414,7 @@ impl Sharpness {
             }
             let d = (*q as i32 - qp).max(0);
             steps += c[*q as usize];
+            fine += c[(*q as usize).min(self.parts.first as usize)];
             down += d;
             new += d * untouched;
             took += untouched;
@@ -372,6 +429,20 @@ impl Sharpness {
                 let seen = bytes as f64 / down as f64;
                 self.first = learned(self.first, seen, 1.0, FIRST_COST_RANGE);
             }
+        }
+        if fine > 0.0 {
+            let coarse = steps - fine;
+            let thought = coarse * self.cost + fine * self.fine;
+            let more = bytes as f64 / thought;
+            let learn = |of: f64, price: &mut f64| {
+                let alone = steps - of < 100.0;
+                if bytes >= 1024 && of >= 100.0 && (alone || more > 1.0) {
+                    *price = learned(*price, *price * more, 1.0, REFINE_COST_RANGE);
+                }
+            };
+            learn(coarse, &mut self.cost);
+            learn(fine, &mut self.fine);
+            return;
         }
         let empty = self.parts.ends && steps * self.cost >= 2048.0;
         if steps >= 100.0 && (bytes >= 1024 || empty) {

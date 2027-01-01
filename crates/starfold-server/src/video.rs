@@ -2284,11 +2284,10 @@ fn finest_qp(cfg: &VideoConfig, backend: encoder::Backend) -> u8 {
         .unwrap_or(REFINE_FINEST)
 }
 
-/// Where passes stop first with libaom: below this QP a page of text costs it several times the
-/// bytes, for sharpness nobody sees while typing.
+/// Where passes stop while someone types, clicks or scrolls.
 fn first_qp(backend: encoder::Backend) -> u8 {
     match backend.name() {
-        "libaom" => 20,
+        "libaom" => encoder::AOM_FIRST_QP,
         _ => 0,
     }
 }
