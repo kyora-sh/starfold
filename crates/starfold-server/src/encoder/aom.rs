@@ -939,6 +939,10 @@ impl VideoEncoder for Aom {
         self.roomy = roomy;
     }
 
+    fn spends_cap(&self) -> bool {
+        true
+    }
+
     fn drain(&mut self) -> Result<Vec<AccessUnit>, EncodeError> {
         let mut out = Vec::new();
         loop {

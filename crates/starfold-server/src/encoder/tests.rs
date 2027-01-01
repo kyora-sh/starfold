@@ -926,6 +926,27 @@ fn rate_change_without_reopen() {
     }
 }
 
+/// A moving picture that needs more than its cap gets about all of it from libaom. What a picture
+/// gets follows the rate libaom is told, 30 a second here, and not the time since the last one.
+#[cfg(feature = "libaom")]
+#[test]
+fn libaom_spends_its_cap_on_a_moving_picture() {
+    for (kbps, gap) in [(300, 33), (600, 33), (600, 100)] {
+        let mut enc = open(&config(Backend::Libaom, 640, 360, kbps)).unwrap();
+        assert!(enc.spends_cap());
+        let mut p = Picture::new(640, 360);
+        let mut bytes = 0;
+        for f in 0..90 {
+            p.video(f);
+            let au = encode_one(&mut *enc, &p, f as i64 * gap, false).remove(0);
+            bytes += if f >= 30 { au.data.len() } else { 0 };
+        }
+        let spent = bytes as f64 * 8.0 / 2000.0;
+        let share = spent / kbps as f64;
+        assert!((0.8..1.25).contains(&share), "{spent:.0} of {kbps}, {gap}");
+    }
+}
+
 #[test]
 fn short_or_wrapping_planes_are_rejected() {
     for b in backends() {

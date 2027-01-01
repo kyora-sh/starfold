@@ -260,6 +260,13 @@ pub trait VideoEncoder: Send {
     fn holds_cap(&self) -> bool {
         false
     }
+    /// Mostly spends its cap on a picture that moves: libaom's constant bitrate. What it gets above
+    /// the target shows whether the link takes more. Once the target is down to 2000 kbit/s the link
+    /// counts as full, and a stripe with such an encoder gets the whole target at most, also where
+    /// the picture sharpens on the way. The keyframe a viewer waits for gets more.
+    fn spends_cap(&self) -> bool {
+        false
+    }
 }
 
 #[cfg(not(any(feature = "x264", feature = "libaom")))]
@@ -844,5 +851,9 @@ impl VideoEncoder for Pad {
 
     fn holds_cap(&self) -> bool {
         self.inner.holds_cap()
+    }
+
+    fn spends_cap(&self) -> bool {
+        self.inner.spends_cap()
     }
 }

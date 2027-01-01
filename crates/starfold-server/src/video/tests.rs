@@ -86,6 +86,8 @@ struct Fake {
     slow_keys: Option<(usize, Duration)>,
     /// Runs at its cap whatever the picture.
     holds: bool,
+    /// Spends its cap on a picture that moves.
+    spends: bool,
     /// Which open this encoder is (0 = the sample's), and every encode's (open, rate, keyframe).
     id: usize,
     encodes: Option<Encodes>,
@@ -238,6 +240,10 @@ impl VideoEncoder for Fake {
         self.holds
     }
 
+    fn spends_cap(&self) -> bool {
+        self.spends
+    }
+
     fn set_target(&mut self, kbps: u32, pixels: u64) {
         self.target = (kbps, pixels);
     }
@@ -287,6 +293,10 @@ struct Opts {
     h264_hw_slow_keys: Option<(usize, Duration)>,
     /// Hardware H.264 encoders hold their cap.
     h264_hw_holds: bool,
+    /// Hardware H.264 spends its cap on a picture that moves.
+    h264_hw_spends: bool,
+    /// The frame rate of every rate change of hardware H.264.
+    h264_hw_rates: Option<Arc<StdMutex<Vec<u32>>>>,
     /// Which hardware H.264 opens (0 = the sample's) hold their cap, over `h264_hw_holds`.
     h264_hw_holding: Option<fn(usize) -> bool>,
     /// The hardware H.264 encoder of this open fails this one picture.
@@ -331,10 +341,11 @@ fn fakes(o: Opts) -> Open {
                 refinable: None,
                 coarse: None,
                 fill: None,
-                rates: None,
+                rates: o.h264_hw_rates.clone(),
                 delay: o.h264_hw_delay,
                 slow_keys: o.h264_hw_slow_keys,
                 holds: o.h264_hw_holding.map_or(o.h264_hw_holds, |f| f(earlier)),
+                spends: o.h264_hw_spends,
                 id: earlier,
                 encodes: o.h264_hw_encodes.clone(),
                 key_targets: None,
@@ -386,6 +397,7 @@ fn fakes(o: Opts) -> Open {
             delay: None,
             slow_keys: None,
             holds: false,
+            spends: false,
             id: 0,
             encodes: None,
             key_targets: o.key_targets.clone(),
@@ -1746,6 +1758,60 @@ fn only_a_second_of_late_pictures_is_a_slow_link() {
         (0..40).for_each(|_| a.picture(20 + behind, 12_000));
         assert_eq!(a.rc.target, 2000.0, "{behind} ms behind the fastest");
     }
+}
+
+/// The target waits for a second of late pictures before it goes below 2000. This doesn't.
+#[test]
+fn a_link_is_slow_as_soon_as_a_picture_is_late() {
+    let mut a = Answers::new();
+    a.picture(80, 12_000);
+    assert!(a.rc.low() && !a.rc.late, "in time");
+    a.late(180);
+    a.still(100);
+    assert!(a.rc.target == 2000.0 && a.rc.late);
+    a.picture(20, 100);
+    a.still(600);
+    assert!(a.rc.late, "not yet a second");
+    a.still(400);
+    assert!(!a.rc.late);
+    for (from, low) in [(8000.0, false), (2200.0, true)] {
+        let mut a = Answers::new();
+        a.rc.target = from;
+        a.late(180);
+        a.still(100);
+        assert!(a.rc.target < from, "{from}");
+        assert_eq!((a.rc.low(), a.rc.late), (low, low), "{from}");
+    }
+}
+
+/// A program that draws and uses what libaom gives it, on a link that is fast again but for one
+/// late picture every two seconds. The target gets past that because libaom gets twice it, and
+/// past the floor because it isn't budgeted for 30 pictures a second all the time.
+#[test]
+fn the_target_rises_in_spite_of_a_late_picture_now_and_then() {
+    let after = |gap: u64, twice: bool, always: bool| {
+        let mut a = Answers::new();
+        a.late(540);
+        assert!(a.rc.late);
+        for n in 1..=60_000 / gap {
+            let fps = match always || a.rc.late {
+                true => (1000 / gap as u32).max(SPENT_FPS),
+                false => 1000 / gap as u32,
+            };
+            let share = if twice && !a.rc.low() { 2.0 } else { 1.0 };
+            let bytes = share * a.rc.target * 125.0 / fps as f64;
+            let way = 20 + (bytes * 0.008 / 50.0) as u64;
+            let took = way + if n % (2000 / gap) == 0 { 180 } else { 0 };
+            a.picture(took, bytes as usize);
+            a.still(gap.saturating_sub(took));
+        }
+        a.rc.target
+    };
+    for gap in [33, 100] {
+        let (ours, once) = (after(gap, true, false), after(gap, false, false));
+        assert!(ours > 6000.0 && once < 3000.0, "{gap}: {ours} {once}");
+    }
+    assert!(after(100, true, true) < 3000.0);
 }
 
 #[test]
@@ -3570,6 +3636,8 @@ fn a_change_of_threads_leaves_the_answer_to_the_encoder_that_made_the_picture() 
                 target: 0,
                 stripes: 1,
                 roomy: false,
+                low: false,
+                late: false,
                 paintover: false,
                 refine: None,
                 readable: REFINE_READABLE,
@@ -3639,6 +3707,8 @@ fn a_page_taken_along_with_a_letter_can_still_be_read() {
             target: 20_000,
             stripes: 1,
             roomy: false,
+            low: false,
+            late: false,
             paintover: rest == Some(ALONG),
             refine: None,
             readable: REFINE_READABLE,
@@ -6020,6 +6090,8 @@ fn a_paint_over_doubles_the_cap_only_where_it_is_a_ceiling() {
         target: 8000,
         stripes: 2,
         roomy: false,
+        low: false,
+        late: false,
         paintover,
         refine: None,
         readable: REFINE_READABLE,
@@ -6186,6 +6258,90 @@ fn a_replaced_encoder_gets_the_share_of_the_new_one() {
     );
     for k in after {
         assert!(near(k, stripe_share(target, 1, false)), "{k} at {target}");
+    }
+}
+
+/// The rates a stream gives an encoder that does or doesn't spend its cap, with pictures that come
+/// every `gap`: each stripe's last in kbit/s, for keyframes and for motion, and the pictures a
+/// second last budgeted for.
+fn rates_of_motion(
+    cfg: VideoConfig,
+    (spends, target, late): (bool, f64, bool),
+    gap: u64,
+) -> ([Vec<Option<u32>>; 2], u32) {
+    let encodes = Encodes::default();
+    let rates = Arc::new(StdMutex::new(Vec::new()));
+    let hub = Hub::new();
+    let o = Opts {
+        h264_hw_spends: spends,
+        h264_hw_encodes: Some(encodes.clone()),
+        h264_hw_rates: Some(rates.clone()),
+        ..Default::default()
+    };
+    let stripes = cfg.stripes as usize;
+    let mut eng = Engine::new(cfg, hub.clone(), W, H, &[H264_HW], fakes(o)).unwrap();
+    let (c, mut rx) = client(&hub);
+    join_legacy(&hub, &c);
+    push(&mut eng);
+    acked(&c, &mut rx);
+    let mut t = Instant::now();
+    let rc = &mut eng.cohorts[0].rc;
+    rc.last_eval = t + Duration::from_secs(3600);
+    rc.target = target;
+    rc.late = late;
+    encodes.lock().unwrap().clear();
+    c.needs_keyframe.store(true, Ordering::Relaxed);
+    for _ in 0..40 {
+        t += Duration::from_millis(gap);
+        capture(&mut eng, W, H, Some(Band { y0: 0, y1: H }), t);
+        acked(&c, &mut rx);
+    }
+    let all = encodes.lock().unwrap();
+    let last = |id, key| all.iter().rfind(|e| e.0 == id && e.2 == key).map(|e| e.1);
+    let kbps = [true, false].map(|key| (1..=stripes).map(|id| last(id, key)).collect());
+    let fps = *rates.lock().unwrap().last().unwrap();
+    (kbps, fps)
+}
+
+/// With the target down to 2000, an encoder that spends its cap gets that for a picture that moves
+/// and not twice it, with one stripe or two. The keyframes a viewer asks for keep their budget, and
+/// so does everything while the target is higher.
+#[test]
+fn an_encoder_that_spends_its_cap_gets_no_more_than_a_low_target() {
+    for (cfg, stripes) in [(config as fn() -> VideoConfig, 1), (two_stripes, 2)] {
+        for (kbps, limit) in [(2000, true), (2200, false)] {
+            let [(ours, _), (usual, _)] = [true, false]
+                .map(|spends| rates_of_motion(cfg(), (spends, kbps as f64, false), 33));
+            let share = stripe_share(kbps, stripes, false);
+            assert_eq!(usual[1].len(), stripes);
+            assert!(
+                usual[1].iter().all(|k| near(k.unwrap(), share)),
+                "{usual:?}"
+            );
+            let want = if limit { share.min(kbps) } else { share };
+            assert!(
+                ours[1].iter().all(|k| near(k.unwrap(), want)),
+                "{ours:?} {want}"
+            );
+            assert_eq!(ours[0], usual[0]);
+            assert!(ours[0].iter().all(|k| k.unwrap() > want), "{ours:?}");
+        }
+    }
+}
+
+/// While pictures are late each gets what it would at 30 a second, however few come, unless the
+/// stream is capped below that. Otherwise it is budgeted for the rate they come at.
+#[test]
+fn only_while_late_an_encoder_that_spends_its_cap_budgets_for_30_pictures_a_second() {
+    for (fps, spends, late, budgeted) in [
+        (60, true, true, 30),
+        (60, true, false, 10),
+        (60, false, true, 10),
+        (15, true, true, 15),
+    ] {
+        let cfg = VideoConfig { fps, ..config() };
+        let got = rates_of_motion(cfg, (spends, 2000.0, late), 100).1;
+        assert_eq!(got, budgeted, "{fps} {spends} {late}");
     }
 }
 

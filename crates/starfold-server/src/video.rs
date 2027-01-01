@@ -295,6 +295,9 @@ struct Shared {
     target: AtomicU32,
     /// Every viewer's link has room for a sharper first picture.
     roomy: AtomicBool,
+    /// [`RateCtl::low`] and [`RateCtl::late`].
+    low: AtomicBool,
+    late: AtomicBool,
     /// The most consecutive failed encodes of any stripe; at FAIL_AFTER the cohort is
     /// given up.
     failures: AtomicU32,
@@ -458,6 +461,14 @@ struct Cohort {
 /// The slowest rate an encoder budgets frames for: no frame may take more than a tenth of a
 /// second's worth of the cap.
 pub(crate) const FPS_FLOOR: u32 = 10;
+
+/// While pictures are late, an encoder that [spends its cap](encoder::VideoEncoder::spends_cap)
+/// budgets for this many pictures a second at least, or for the cohort's cap if that is lower. The
+/// target has a floor, and the link may carry less: with the few pictures that get through, each
+/// would be sized to take longer than the gap to the next one. A program that draws 10 times a
+/// second can't have that all the time: the target only goes up from its floor while half of it is
+/// used.
+pub(crate) const SPENT_FPS: u32 = 30;
 
 /// How many of the last gaps between motion frames a raise of the budgeted rate looks at.
 const UP_GAPS: usize = 3;
@@ -1206,6 +1217,8 @@ impl Engine {
             idr_inflight: AtomicBool::new(false),
             target: AtomicU32::new(rc.target as u32),
             roomy: AtomicBool::new(false),
+            low: AtomicBool::new(false),
+            late: AtomicBool::new(false),
             failures: AtomicU32::new(0),
             last_error: Mutex::new(None),
             last_key: Mutex::new(Instant::now() - RETRY_EVERY),
@@ -1586,6 +1599,8 @@ impl Engine {
                 .or(v.recorded.then_some(c.shared.base_fps));
             c.shared.hz.store(hz.unwrap_or(u32::MAX), Ordering::Release);
             c.shared.target.store(c.rc.target as u32, Ordering::Relaxed);
+            c.shared.low.store(c.rc.low(), Ordering::Relaxed);
+            c.shared.late.store(c.rc.late, Ordering::Relaxed);
             if c.active {
                 shown = shown.max(c.rc.target as u32);
             }
@@ -2058,6 +2073,9 @@ struct RateCtl {
     /// Delivery rate observed at the last congestion: the path's likely capacity.
     ceiling: f64,
     ceiling_at: Instant,
+    /// A viewer's picture was late within [`A_WHILE`], and the target is [`low`](Self::low): the
+    /// way there may take less than the target can go down to.
+    late: bool,
 }
 
 /// Starting point for a new session's bitrate cap (kbit/s).
@@ -2082,7 +2100,13 @@ impl RateCtl {
             slow_start: true,
             ceiling: f64::MAX,
             ceiling_at: past,
+            late: false,
         }
+    }
+
+    /// The target has come down to [`SLOW_KBPS`], or --max-kbps is no higher.
+    fn low(&self) -> bool {
+        self.target <= self.max.min(SLOW_KBPS as f64)
     }
 
     fn update(&mut self, clients: &[Arc<Client>], now: Instant) {
@@ -2092,6 +2116,7 @@ impl RateCtl {
         }
         self.last_eval = now;
         let mut congested = false;
+        let mut late = false;
         let mut clear = true;
         let mut rate = f64::MAX;
         let slow = self.max.min(SLOW_KBPS as f64);
@@ -2113,6 +2138,7 @@ impl RateCtl {
                 d.late(sent, now);
             }
             if let Some(l) = d.late {
+                late |= since(l.seen) < A_WHILE;
                 calm &= since(l.seen) >= A_WHILE * 2;
                 let sent_over = l.newest.saturating_duration_since(l.first);
                 if since(l.seen) <= LATE_GAP && sent_over >= A_WHILE {
@@ -2199,6 +2225,7 @@ impl RateCtl {
                 self.last_inc = now;
             }
         }
+        self.late = late && self.low();
     }
 }
 
@@ -3157,6 +3184,8 @@ struct StripeJob {
     target: u32,
     stripes: usize,
     roomy: bool,
+    low: bool,
+    late: bool,
     paintover: bool,
     refine: Option<Refine>,
     /// The QP the picture can be read from.
@@ -3172,8 +3201,9 @@ struct StripeJob {
 impl StripeJob {
     /// This stripe's cap, on an encoder that does or doesn't `hold` its cap. A paint-over
     /// gets twice it on one that doesn't: there its finer quality sets the frame's size and
-    /// the cap only clips it. One that holds its cap spends all of it on any picture, so
-    /// twice the cap would be twice the bytes.
+    /// the cap only clips it, unless the encoder
+    /// [spends it](encoder::VideoEncoder::spends_cap). One that holds its cap spends all of it on
+    /// any picture, so twice the cap would be twice the bytes.
     fn cap(&self, holds: bool) -> u32 {
         let share = stripe_share(self.target, self.stripes, holds);
         if self.paintover && !holds {
@@ -3336,14 +3366,23 @@ fn stripe_worker(
             s.applied_kbps = None;
             Some(keyframe_rate(job.crf, cap, job.fps))
         } else {
+            let spends = s.enc.spends_cap();
+            let cap = match spends && job.low {
+                true => cap.min(job.target),
+                false => cap,
+            };
+            let fps = match spends && job.late {
+                true => job.fps.max(SPENT_FPS.min(job.max_fps)),
+                false => job.fps,
+            };
             let moved = s
                 .applied_kbps
                 .is_none_or(|a| (cap as f64 - a as f64).abs() > a as f64 * 0.04);
-            (job.crf != s.applied_crf || moved || job.fps != s.applied_fps).then(|| {
+            (job.crf != s.applied_crf || moved || fps != s.applied_fps).then(|| {
                 s.applied_crf = job.crf;
                 s.applied_kbps = Some(cap);
-                s.applied_fps = job.fps;
-                RateConfig::new(job.crf, cap, job.fps)
+                s.applied_fps = fps;
+                RateConfig::new(job.crf, cap, fps)
             })
         };
         if let Some(r) = rate {
@@ -3568,6 +3607,7 @@ fn encode_loop(
         });
         let target = if uncapped { 0 } else { target };
         let roomy = sh.roomy.load(Ordering::Relaxed) && affords(target, sharper(sh.w, sh.h));
+        let [low, late] = [&sh.low, &sh.late].map(|x| !uncapped && x.load(Ordering::Relaxed));
         // Persistent per-stripe workers keep each encoder's state warm in one core's cache.
         let mut pending = 0;
         for (i, &on) in selected.iter().enumerate() {
@@ -3581,6 +3621,8 @@ fn encode_loop(
                     target,
                     stripes: n,
                     roomy,
+                    low,
+                    late,
                     paintover: job.paintover,
                     refine,
                     readable: sh.finest.max(REFINE_READABLE),
